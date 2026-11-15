@@ -2,16 +2,54 @@
 
 #include <string>
 
-#include "imgui_internal.h"
 #include "App.Base/Modules/RenderModule.h"
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "Engine.Core/BenchmarkEngine.h"
 #include "imgui/imgui.h"
+#include "imgui/misc/imgui_stdlib.h"
 
 namespace Engine::UI
 {
     void HierarchyPanel::Draw(SceneManagerModule* sceneManager)
     {
+        const auto clearRename = [&]
+        {
+            _worldToRename = nullptr;
+            _entityToRename = InvalidEntity;
+            _renameDraft.reset();
+            _renameAfterClick = false;
+        };
+        
+        const auto displayName = [](const WorldECS& ecs, Entity entity) -> std::string
+        {
+            return ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity" + std::to_string(entity);
+        };
+        
+        const auto finishRename = [&]
+        {
+            //validate against empty strings and things like "     "
+            if (_renameDraft && _renameDraft->find_first_not_of(" \t\n\r\f\v") != std::string::npos)
+            {
+                for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); i++)
+                {
+                    World* world = sceneManager->GetWorld();
+                    if (world != _worldToRename)
+                    {
+                        continue;
+                    }
+                    
+                    auto& ecs = world->GetECS();
+                    if (ecs.IsAlive(_entityToRename) && *_renameDraft != displayName(ecs, _entityToRename))
+                    {
+                        ecs.Add<NameComponent>(_entityToRename, *_renameDraft);
+                    }
+                    break;
+                }
+            }
+            
+            clearRename();
+        };
+        
         if (!ImGui::Begin("Hierarchy"))
         {
             ImGui::End();
@@ -60,10 +98,26 @@ namespace Engine::UI
         
         const bool cutShortcut = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
         const bool pasteShortcut = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
+        const bool renameShortcut = ImGui::Shortcut(ImGuiKey_F2);
         
         World* pasteWorld = nullptr;
         Entity pasteParent = InvalidEntity;
         bool cutSourceAlive = false;
+        
+        if (_renameAfterClick)
+        {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                clearRename();
+            }
+            //if there was a double click, cancel rename request
+            else if (ImGui::IsMouseReleasedWithDelay(ImGuiMouseButton_Left, ImGui::GetIO().MouseDoubleClickTime))
+            {
+                _renameAfterClick = false;
+            }
+        }
+        
+        bool renameRowDrawn = false;
 
         for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); ++i)
         {
@@ -93,10 +147,31 @@ namespace Engine::UI
                 pasteParent = parent;
             };
             
+            const auto markToRename = [&](Entity entity, bool afterClick = false)
+            {
+                _worldToRename = world;
+                _entityToRename = entity;
+                _renameDraft.reset();
+                _renameAfterClick = afterClick;
+            };
+            
             const auto handleRow = [&](Entity entity)
             {
-                if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                const auto hoverFlags = _renameDraft ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem : ImGuiHoveredFlags_None;
+                const bool hovered = ImGui::IsItemHovered(hoverFlags);
+                const bool leftClicked = hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left);
+                if (leftClicked && entity != InvalidEntity && !_worldToRename && _selectedWorld == world && _selectedEntity == entity && ImGui::GetMouseClickedCount(ImGuiMouseButton_Left) == 1 && !ImGui::IsItemToggledOpen())
                 {
+                    markToRename(entity, true);
+                }
+                
+                if (leftClicked || (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Right)))
+                {
+                    if (_renameDraft && (_worldToRename != world || _entityToRename != entity))
+                    {
+                        finishRename();
+                    }
+                    
                     _selectedWorld = world;
                     _selectedEntity = entity;
                 }
@@ -113,6 +188,12 @@ namespace Engine::UI
                     if (ImGui::MenuItem(label, "Ctrl+V", false, canPaste(entity)))
                     {
                         queuePaste(entity);
+                    }
+                    
+                    if (entity != InvalidEntity && ImGui::MenuItem("Rename", "F2"))
+                    {
+                        _worldToRename = world;
+                        _entityToRename = entity;
                     }
                     
                     ImGui::EndPopup();
@@ -132,9 +213,18 @@ namespace Engine::UI
                 const auto childList = children.find(entity);
                 const bool hasChildren = childList != children.end();
                 
-                const std::string name = ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity " + std::to_string(entity);
+                std::string name = ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity " + std::to_string(entity);
                 
-                ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
+                const bool selected = _selectedWorld == world && _selectedEntity == entity;
+                
+                if (renameShortcut && selected && !_renameDraft)
+                {
+                    markToRename(entity);
+                }
+                
+                const bool toRename = _worldToRename == world && _entityToRename == entity && !_renameAfterClick;
+                
+                ImGuiTreeNodeFlags flags = toRename ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_SpanAvailWidth;
                 if (hasChildren)
                 {
                     flags |= ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_DefaultOpen;
@@ -142,11 +232,6 @@ namespace Engine::UI
                 else
                 {
                     flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-                }
-                
-                if (_selectedWorld == world && _selectedEntity == entity)
-                {
-                    flags |= ImGuiTreeNodeFlags_Selected;
                 }
                 
                 ImGui::PushID(static_cast<int>(entity));
@@ -157,7 +242,13 @@ namespace Engine::UI
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 }
                 
-                const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", name.c_str());
+                if (_selectedEntity == entity && _selectedWorld == world)
+                {
+                    flags |= ImGuiTreeNodeFlags_Selected;
+                }
+                
+                const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", toRename ? "" : name.c_str());
+                const bool toggledOpen = ImGui::IsItemToggledOpen();
                 
                 if (isCut)
                 {
@@ -165,6 +256,29 @@ namespace Engine::UI
                 }
                 
                 handleRow(entity);
+                
+                renameRowDrawn |= _worldToRename == world && _entityToRename == entity;
+                
+                if (toRename && toggledOpen)
+                {
+                    finishRename();
+                }
+                else if (toRename)
+                {
+                    ImGui::SameLine(0.0f, 0.0f);
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                    
+                    if (!_renameDraft)
+                    {
+                        _renameDraft = name;
+                        ImGui::SetKeyboardFocusHere();
+                    }
+                    
+                    if (ImGui::InputText("##rename", &*_renameDraft, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll) || ImGui::IsItemDeactivated())
+                    {
+                        finishRename();
+                    }
+                }
                 
                 if (open && hasChildren)
                 {
@@ -224,6 +338,11 @@ namespace Engine::UI
             }
             
             cutSourceAlive |= _cutWorld == world && ecs.IsAlive(_cutEntity);
+        }
+        
+        if (!renameRowDrawn)
+        {
+            finishRename();
         }
         
         if (pasteWorld && pasteWorld == _cutWorld && pasteWorld->SetParent(_cutEntity, pasteParent))
