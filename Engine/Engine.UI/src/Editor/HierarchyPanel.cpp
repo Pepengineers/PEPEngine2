@@ -5,6 +5,7 @@
 #include "App.Base/Modules/RenderModule.h"
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "Engine.Core/BenchmarkEngine.h"
+#include "Engine.UI/EditorUI.h"
 #include "imgui/imgui.h"
 #include "imgui/misc/imgui_stdlib.h"
 
@@ -247,8 +248,42 @@ namespace Engine::UI
                     flags |= ImGuiTreeNodeFlags_Selected;
                 }
                 
-                const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", toRename ? "" : name.c_str());
+                ImTextureID icon = ImTextureID_Invalid;
+                if (ecs.Has<CameraComponent>(entity))
+                {
+                    icon = _cameraIcon;
+                }
+                else if (ecs.Has<SplineCurveComponent>(entity))
+                {
+                    icon = _splineIcon;
+                } 
+                else if (ecs.Has<StaticMeshRenderComponent>(entity))
+                {
+                    icon = _meshIcon;
+                }
+                
+                const float iconSize = ImGui::GetFontSize();
+                const float iconSlotWidth = iconSize + ImGui::GetStyle().ItemInnerSpacing.x;
+                
+                const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", "");
                 const bool toggledOpen = ImGui::IsItemToggledOpen();
+                
+                if (ImGui::IsItemVisible())
+                {
+                    ImVec2 pos = ImGui::GetItemRectMin();
+                    pos.x += ImGui::GetTreeNodeToLabelSpacing();
+                    
+                    ImDrawList* drawList = ImGui::GetWindowDrawList();
+                    if (icon != ImTextureID_Invalid)
+                    {
+                        drawList->AddImage(icon, pos, ImVec2(pos.x + iconSize, pos.y + iconSize));
+                    }
+                    
+                    if (!toRename)
+                    {
+                        drawList->AddText(ImVec2(pos.x + iconSlotWidth, pos.y), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+                    }
+                }
                 
                 if (isCut)
                 {
@@ -265,7 +300,7 @@ namespace Engine::UI
                 }
                 else if (toRename)
                 {
-                    ImGui::SameLine(0.0f, 0.0f);
+                    ImGui::SameLine(0.0f, iconSlotWidth);
                     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
                     
                     if (!_renameDraft)
@@ -429,5 +464,12 @@ namespace Engine::UI
 
         _selectedWorld = world;
         _selectedEntity = entity.GetId();
+    }
+
+    void HierarchyPanel::LoadIcons(RenderModule& renderer)
+    {
+        _cameraIcon = LoadEditorTexture(renderer, "Assets/Editor/Icons/camera.png");
+        _splineIcon = LoadEditorTexture(renderer, "Assets/Editor/Icons/spline.png");
+        _meshIcon = LoadEditorTexture(renderer, "Assets/Editor/Icons/mesh.png");
     }
 }

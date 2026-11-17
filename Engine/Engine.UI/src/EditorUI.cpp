@@ -3,10 +3,14 @@
 #include <memory>
 #include <vector>
 
+#include "App.Base/Modules/RenderModule.h"
+#include "Engine.Core/AssetManager.h"
+#include "Engine.Core/IO/TextureLoader.h"
 #include "Engine.RendererDX12/GDX12CommandList.h"
 #include "Engine.RendererDX12/GDX12CommandQueue.h"
 #include "Engine.RendererDX12/GDX12DescriptorHeap.h"
 #include "Engine.RendererDX12/GDX12Device.h"
+#include "Engine.RendererDX12/GDX12Material.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 #include "imgui/backends/imgui_impl_dx12.h"
@@ -187,4 +191,31 @@ namespace Engine::UI
         return ImGui::GetIO().WantCaptureKeyboard;
     }
 
+    std::uint64_t LoadEditorTexture(RenderModule& renderer, const char* path)
+    {
+        if (_freeSrvIndices.empty())
+        {
+            return ImTextureID_Invalid;
+        }
+        
+        const auto pixels = Engine::Core::TextureLoader::LoadTextureAsset(path);
+        if (!pixels)
+        {
+            return ImTextureID_Invalid;
+        }
+        
+        const GPUTexture* texture = renderer.CreateTexture(path, pixels.get());
+        if (!texture || !texture->PrimaryDeviceTexture)
+        {
+            return ImTextureID_Invalid;
+        }
+        
+        const UINT index = _freeSrvIndices.back();
+        _freeSrvIndices.pop_back();
+        
+        auto* resource = texture->PrimaryDeviceTexture->GetResource()->D3DResource.Get();
+        _device->GetDevice()->CreateShaderResourceView(resource, nullptr, _srvHeap->GetCPUHandle(index));
+        
+        return _srvHeap->GetGPUHandle(index).ptr;
+    }
 }

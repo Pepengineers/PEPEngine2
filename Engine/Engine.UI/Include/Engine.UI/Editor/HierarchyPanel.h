@@ -5,6 +5,7 @@
 
 #include "Engine.Core/ECS/Entity.h"
 
+class RenderModule;
 struct SplineCurveComponent;
 class World;
 class SceneManagerModule;
@@ -16,6 +17,7 @@ namespace Engine::UI
     public:
         void Draw(SceneManagerModule* sceneManager);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
+        void LoadIcons(RenderModule& renderer);
 
     private:
         enum class CreateKind { None, Empty, Camera, Spline };
@@ -31,5 +33,9 @@ namespace Engine::UI
         
         World* _cutWorld = nullptr;
         Entity _cutEntity = InvalidEntity;
+        
+        std::uint64_t _cameraIcon = 0;
+        std::uint64_t _splineIcon = 0;
+        std::uint64_t _meshIcon = 0;
     };
 }

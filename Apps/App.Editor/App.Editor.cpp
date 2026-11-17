@@ -101,6 +101,8 @@ bool EditorApp::Initialize()
     desc.WindowHandle = GetWindow()->GetWindowHandle();
 
     Engine::UI::Initialize(desc);
+    
+    _hierarchyPanel.LoadIcons(*renderModule);
 
     //hook imgui into the render pass
     renderModule->OnImguiRender = [](GDX12CommandList* cmdList, GDX12Texture* backBuffer)

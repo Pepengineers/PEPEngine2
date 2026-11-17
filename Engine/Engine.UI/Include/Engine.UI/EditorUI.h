@@ -1,7 +1,9 @@
 ﻿#pragma once
 
+#include <cstdint>
 #include <Windows.h>
 
+class RenderModule;
 class GDX12Texture;
 class GDX12CommandList;
 class GDX12Device;
@@ -34,6 +36,7 @@ namespace Engine::UI
     bool WantCaptureMouse();
     bool WantCaptureKeyboard();
 
+    std::uint64_t LoadEditorTexture(RenderModule& renderer, const char* path);
 }
 
 
