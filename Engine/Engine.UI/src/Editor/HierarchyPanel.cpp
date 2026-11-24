@@ -1,5 +1,6 @@
 #include "Engine.UI/Editor/HierarchyPanel.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -14,6 +15,22 @@ namespace Engine::UI
 {
     void HierarchyPanel::Draw(SceneManagerModule* sceneManager)
     {
+        using Placement = World::HierarchyPlacement;
+        constexpr char dragType[] = "HIERARCHY_ENTITY";
+        struct DraggedEntity
+        {
+            World* world;
+            Entity entity;
+        };
+
+        const bool leftPressed = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        const bool leftReleased = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+        const bool leftDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+        if (leftPressed || leftDragging)
+        {
+            _pressedRow = 0;
+        }
+
         const auto clearRename = [&]
         {
             _worldToRename = nullptr;
@@ -34,7 +51,7 @@ namespace Engine::UI
             {
                 for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); i++)
                 {
-                    World* world = sceneManager->GetWorld();
+                    World* world = sceneManager->GetWorld(i);
                     if (world != _worldToRename)
                     {
                         continue;
@@ -110,9 +127,13 @@ namespace Engine::UI
         World* deleteWorld = nullptr;
         Entity deleteEntity = InvalidEntity;
 
+        DraggedEntity pendingMove{};
+        Entity moveTarget = InvalidEntity;
+        Placement movePlacement = Placement::Into;
+
         if (_renameAfterClick)
         {
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            if (leftPressed || leftDragging || ImGui::IsMouseClicked(ImGuiMouseButton_Right))
             {
                 clearRename();
             }
@@ -171,10 +192,22 @@ namespace Engine::UI
             {
                 const auto hoverFlags = _renameDraft ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem : ImGuiHoveredFlags_None;
                 const bool hovered = ImGui::IsItemHovered(hoverFlags);
-                const bool leftClicked = hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left);
-                if (leftClicked && entity != InvalidEntity && !_worldToRename && _selectedWorld == world && _selectedEntity == entity && ImGui::GetMouseClickedCount(ImGuiMouseButton_Left) == 1 && !ImGui::IsItemToggledOpen())
+                const auto row = ImGui::GetItemID();
+                if (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left))
                 {
-                    markToRename(entity, true);
+                    _pressedRow = row;
+                    if (entity != InvalidEntity && !_worldToRename &&
+                        _selectedWorld == world && _selectedEntity == entity &&
+                        ImGui::GetMouseClickedCount(ImGuiMouseButton_Left) == 1 && !ImGui::IsItemToggledOpen())
+                    {
+                        markToRename(entity, true);
+                    }
+                }
+
+                const bool leftClicked = hovered && leftReleased && _pressedRow == row;
+                if (leftClicked)
+                {
+                    _pressedRow = 0;
                 }
 
                 if (leftClicked || (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Right)))
@@ -219,11 +252,71 @@ namespace Engine::UI
                 }
             };
 
-            std::unordered_map<Entity, std::vector<Entity>> children;
-            ecs.ForEachEntity([&](Entity entity)
+            const auto handleDropTarget = [&](Entity target)
             {
-                children[world->GetParent(entity)].push_back(entity);
-            });
+                if (!ImGui::BeginDragDropTarget())
+                {
+                    return false;
+                }
+
+                bool showAfter = false;
+                const auto* payload = ImGui::GetDragDropPayload();
+                if (payload && payload->IsDataType(dragType) && payload->DataSize == static_cast<int>(sizeof(DraggedEntity)))
+                {
+                    DraggedEntity source;
+                    std::memcpy(&source, payload->Data, sizeof(source));
+                    const ImVec2 min = ImGui::GetItemRectMin();
+                    const ImVec2 max = ImGui::GetItemRectMax();
+                    const float edge = (max.y - min.y) * 0.25f;
+                    const float mouseY = ImGui::GetMousePos().y;
+                    Placement placement = Placement::Into;
+                    if (target != InvalidEntity)
+                    {
+                        if (mouseY < min.y + edge)
+                        {
+                            placement = Placement::Before;
+                        }
+                        else if (mouseY >= max.y - edge)
+                        {
+                            placement = Placement::After;
+                        }
+                    }
+
+                    if (source.world == world && world->CanMoveEntity(source.entity, target, placement))
+                    {
+                        constexpr auto flags = ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect;
+                        if (ImGui::AcceptDragDropPayload(dragType, flags))
+                        {
+                            ImDrawList* drawList = ImGui::GetWindowDrawList();
+                            const ImU32 color = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
+                            if (placement == Placement::Into)
+                            {
+                                drawList->AddRect(min, max, color);
+                            }
+                            else if (placement == Placement::Before)
+                            {
+                                drawList->AddLine(min, ImVec2(max.x, min.y), color, 2.0f);
+                            }
+                            showAfter = placement == Placement::After;
+
+                            if (leftReleased)
+                            {
+                                pendingMove = source;
+                                moveTarget = target;
+                                movePlacement = placement;
+                                if (placement == Placement::Into)
+                                {
+                                    ImGui::GetStateStorage()->SetInt(ImGui::GetItemID(), 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                ImGui::EndDragDropTarget();
+                return showAfter;
+            };
+
+            const auto children = world->GetHierarchy();
 
             ImGui::PushID(static_cast<int>(i));
 
@@ -311,6 +404,43 @@ namespace Engine::UI
                     ImGui::PopStyleColor();
                 }
 
+                if (!toRename && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers | ImGuiDragDropFlags_PayloadAutoExpire))
+                {
+                    const DraggedEntity source{world, entity};
+                    ImGui::SetDragDropPayload(dragType, &source, sizeof(source));
+                    if (icon != ImTextureID_Invalid)
+                    {
+                        ImGui::Image(icon, ImVec2(iconSize, iconSize));
+                        ImGui::SameLine();
+                        ImGui::TextUnformatted(name.c_str());
+                    }
+                    else
+                    {
+                        ImGui::BulletText("%s", name.c_str());
+                    }
+                    ImGui::EndDragDropSource();
+
+                    const ImVec2 min = ImGui::GetItemRectMin();
+                    const ImVec2 max = ImGui::GetItemRectMax();
+                    ImDrawList* drawList = ImGui::GetWindowDrawList();
+                    const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+                    for (float x = min.x; x < max.x; x += 8.0f)
+                    {
+                        const float end = (std::min)(x + 4.0f, max.x);
+                        drawList->AddLine(ImVec2(x, min.y), ImVec2(end, min.y), color);
+                        drawList->AddLine(ImVec2(x, max.y), ImVec2(end, max.y), color);
+                    }
+                    for (float y = min.y; y < max.y; y += 8.0f)
+                    {
+                        const float end = (std::min)(y + 4.0f, max.y);
+                        drawList->AddLine(ImVec2(min.x, y), ImVec2(min.x, end), color);
+                        drawList->AddLine(ImVec2(max.x, y), ImVec2(max.x, end), color);
+                    }
+                }
+
+                const ImVec2 rowMin = ImGui::GetItemRectMin();
+                const ImVec2 rowMax = ImGui::GetItemRectMax();
+                const bool showAfter = handleDropTarget(entity);
                 handleRow(entity);
 
                 renameRowDrawn |= _worldToRename == world && _entityToRename == entity;
@@ -346,6 +476,12 @@ namespace Engine::UI
                     ImGui::TreePop();
                 }
 
+                if (showAfter)
+                {
+                    const float y = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y;
+                    ImGui::GetWindowDrawList()->AddLine(ImVec2(rowMin.x, y), ImVec2(rowMax.x, y), ImGui::GetColorU32(ImGuiCol_DragDropTarget), 2.0f);
+                }
+
                 ImGui::PopID();
             };
 
@@ -358,6 +494,8 @@ namespace Engine::UI
             const std::string worldName = world->GetPath().stem().string();
             const bool worldOpen = ImGui::TreeNodeEx("World", worldFlags, "%s", worldName.c_str());
 
+            // The world row represents entities without a parent.
+            handleDropTarget(InvalidEntity);
             handleRow(InvalidEntity);
 
             if (worldOpen)
@@ -404,6 +542,20 @@ namespace Engine::UI
         if (!renameRowDrawn)
         {
             finishRename();
+        }
+
+        if (leftReleased)
+        {
+            if (_pressedRow && _renameAfterClick)
+            {
+                clearRename();
+            }
+            _pressedRow = 0;
+        }
+
+        if (pendingMove.world)
+        {
+            pendingMove.world->MoveEntity(pendingMove.entity, moveTarget, movePlacement);
         }
 
         if (pasteWorld && pasteWorld == _cutWorld && pasteWorld->SetParent(_cutEntity, pasteParent))

@@ -3,6 +3,7 @@
 
 struct ParentComponent
 {
-    explicit ParentComponent(Entity parent) : Parent(parent) {}
+    explicit ParentComponent(Entity parent, size_t siblingOrder = InvalidIndex) : Parent(parent), SiblingOrder(siblingOrder) {}
     Entity Parent;
+    size_t SiblingOrder;
 };

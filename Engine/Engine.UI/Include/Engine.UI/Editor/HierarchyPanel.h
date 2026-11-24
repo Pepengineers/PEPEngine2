@@ -25,6 +25,7 @@ namespace Engine::UI
         
         Entity _selectedEntity = InvalidEntity;
         World* _selectedWorld = nullptr;
+        std::uint32_t _pressedRow = 0;
         
         Entity _entityToRename = InvalidEntity;
         World* _worldToRename = nullptr;

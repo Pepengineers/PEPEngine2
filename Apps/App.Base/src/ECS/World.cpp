@@ -1,5 +1,8 @@
 #include "App.Base/ECS/World.h"
 
+#include <algorithm>
+#include <cassert>
+
 #include "App.Base/ECS/WorldLoader.h"
 
 bool World::Load()
@@ -77,19 +80,92 @@ bool World::SetParent(Entity child, Entity parent)
     return true;
 }
 
+bool World::CanMoveEntity(Entity child, Entity target, HierarchyPlacement placement) const
+{
+    if (!_ecs.IsAlive(child) || child == target ||
+        (target == InvalidEntity ? placement != HierarchyPlacement::Into : !_ecs.IsAlive(target)))
+    {
+        return false;
+    }
+
+    const Entity parent = placement == HierarchyPlacement::Into ? target : GetParent(target);
+    return GetParent(child) == parent || CanSetParent(child, parent);
+}
+
+bool World::MoveEntity(Entity child, Entity target, HierarchyPlacement placement)
+{
+    if (!CanMoveEntity(child, target, placement))
+    {
+        return false;
+    }
+
+    const Entity parent = placement == HierarchyPlacement::Into ? target : GetParent(target);
+    auto hierarchy = GetHierarchy();
+    auto& siblings = hierarchy[parent];
+    siblings.erase(std::remove(siblings.begin(), siblings.end(), child), siblings.end());
+    auto position = siblings.end();
+    if (placement != HierarchyPlacement::Into)
+    {
+        position = std::find(siblings.begin(), siblings.end(), target);
+        assert(position != siblings.end());
+        if (placement == HierarchyPlacement::After)
+        {
+            ++position;
+        }
+    }
+    siblings.insert(position, child);
+
+    for (size_t i = 0; i < siblings.size(); ++i)
+    {
+        const Entity sibling = siblings[i];
+        if (sibling == child || !_ecs.Has<ParentComponent>(sibling))
+        {
+            _ecs.Add<ParentComponent>(sibling, parent, i);
+        }
+        else
+        {
+            _ecs.Get<ParentComponent>(sibling).SiblingOrder = i;
+        }
+    }
+    return true;
+}
+
+std::unordered_map<Entity, std::vector<Entity>> World::GetHierarchy() const
+{
+    std::unordered_map<Entity, std::vector<Entity>> children;
+    _ecs.ForEachEntity([&](const Entity entity)
+    {
+        children[GetParent(entity)].push_back(entity);
+    });
+
+    const auto siblingOrder = [&](Entity entity)
+    {
+        return _ecs.Has<ParentComponent>(entity) ? _ecs.Get<ParentComponent>(entity).SiblingOrder : InvalidIndex;
+    };
+    const auto inOrder = [&](Entity left, Entity right)
+    {
+        const size_t leftOrder = siblingOrder(left);
+        const size_t rightOrder = siblingOrder(right);
+        return leftOrder == rightOrder ? left < right : leftOrder < rightOrder;
+    };
+    for (auto& [parent, siblings] : children)
+    {
+        if (!std::is_sorted(siblings.begin(), siblings.end(), inOrder))
+        {
+            std::sort(siblings.begin(), siblings.end(), inOrder);
+        }
+    }
+    return children;
+}
+
 std::vector<Entity> World::GetSubtree(const Entity parent) const
 {
     if (!_ecs.IsAlive(parent))
     {
         return {};
     }
-    
-    std::unordered_map<Entity, std::vector<Entity>> children;
-    _ecs.ForEachEntity([&](const Entity entity)
-    {
-        children[ GetParent(entity)].push_back(entity);
-    });
-    
+
+    const auto children = GetHierarchy();
     std::vector subtree = {parent};
     for (size_t i = 0; i < subtree.size(); i++)
     {

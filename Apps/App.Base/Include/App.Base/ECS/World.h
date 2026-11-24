@@ -1,7 +1,8 @@
 #pragma once
 #include <string>
 #include <filesystem>
-#include <cstdint>
+#include <unordered_map>
+#include <vector>
 
 #include "Engine.Core/ECS/ECSStorage.h"
 #include "App.Base/ECS/Components/CameraComponent.h"
@@ -64,6 +65,10 @@ public:
     Entity GetParent(Entity child) const;
     bool CanSetParent(Entity child, Entity parent) const;
     bool SetParent(Entity child, Entity parent);
+    enum class HierarchyPlacement { Before, After, Into };
+    bool CanMoveEntity(Entity child, Entity target, HierarchyPlacement placement) const;
+    bool MoveEntity(Entity child, Entity target, HierarchyPlacement placement);
+    std::unordered_map<Entity, std::vector<Entity>> GetHierarchy() const;
     std::vector<Entity> GetSubtree(Entity parent) const;
 
     Entity ActiveCamera = InvalidEntity;
