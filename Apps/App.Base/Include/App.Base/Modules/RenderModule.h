@@ -79,7 +79,7 @@ public:
         ListenerHandle RenderCompUpdated = 0;
     };
 
-    TransformCompGPUData& GetTransformGPUData(Entity entity);
+    TransformCompGPUData& GetTransformGPUData(const World& world, Entity entity);
 
     // this function adds listeners to new world
     void SubscribeToWorld(World& world);
@@ -141,7 +141,7 @@ private:
     ListenerHandle _worldCreatedListener = 0;
     ListenerHandle _worldDestroyedListener = 0;
     
-    std::unordered_map<Entity, TransformCompGPUData> _transformGPUData;
+    std::unordered_map<const World*, std::unordered_map<Entity, TransformCompGPUData>> _transformGPUData;
     std::unordered_map<World*, WorldRenderSubscriptions> _worldSubscriptions;
     std::vector<UINT> _renderCommandsToClear;
     RenderPipelineCommonData _RPcommonData;

@@ -409,9 +409,9 @@ void RenderModule::RenderLoadingScreen(float progress)
     _backBuffer->Present();
 }
 
-TransformCompGPUData& RenderModule::GetTransformGPUData(Entity entity)
+TransformCompGPUData& RenderModule::GetTransformGPUData(const World& world, Entity entity)
 {
-    return _transformGPUData.at(entity);
+    return _transformGPUData.at(&world).at(entity);
 }
 
 void RenderModule::SubscribeToWorld(World& world)
@@ -542,6 +542,7 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     renderCompPool.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
     renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
 
+    _transformGPUData.erase(&world);
     _worldSubscriptions.erase(it);
 }
 
@@ -602,12 +603,13 @@ bool RenderModule::SecondaryPipelineHasFlag(uint32_t flag)
 
 void RenderModule::OnTransformComponentCreated(World& world, Entity entity, TransformComponent& component)
 {
-    TransformCompGPUData gpuData;
-    _transformGPUData[entity] = gpuData;
+    TransformCompGPUData initialData;
+    auto& worldTransforms = _transformGPUData[&world];
+    auto& gpuData = worldTransforms.insert_or_assign(entity, initialData).first->second;
 
     if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
     {
-        _transformGPUData[entity].CBufferIndex = _primaryResources.FrameConstants[0]->TransformCache->GetElementCount();
+        gpuData.CBufferIndex = _primaryResources.FrameConstants[0]->TransformCache->GetElementCount();
         for (auto& constants : _primaryResources.FrameConstants)
         {
             auto& CBuffer = constants->TransformCache;
@@ -617,7 +619,7 @@ void RenderModule::OnTransformComponentCreated(World& world, Entity entity, Tran
 
     if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
     {
-        _transformGPUData[entity].CBufferIndex = _secondaryResources.FrameConstants[0]->TransformCache->GetElementCount();
+        gpuData.CBufferIndex = _secondaryResources.FrameConstants[0]->TransformCache->GetElementCount();
         for (auto& constants : _secondaryResources.FrameConstants)
         {
             auto& CBuffer = constants->TransformCache;
@@ -628,7 +630,11 @@ void RenderModule::OnTransformComponentCreated(World& world, Entity entity, Tran
 
 void RenderModule::OnTransformComponentDestroyed(World& world, Entity entity, TransformComponent& component)
 {
-    _transformGPUData.erase(entity);
+    const auto worldTransforms = _transformGPUData.find(&world);
+    if (worldTransforms != _transformGPUData.end())
+    {
+        worldTransforms->second.erase(entity);
+    }
 }
 
 void RenderModule::OnTransformComponentUpdated(World& world, Entity entity, TransformComponent& component)

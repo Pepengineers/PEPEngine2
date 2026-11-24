@@ -122,9 +122,9 @@ public:
             });
 
         ecs.ForEach<TransformComponent>(
-            [&ecs, &renderModule, &numFrames](Entity entity, TransformComponent& transform)
+            [&world, &renderModule, &numFrames](Entity entity, TransformComponent& transform)
             {
-                auto& GPUData = renderModule->GetTransformGPUData(entity);
+                auto& GPUData = renderModule->GetTransformGPUData(world, entity);
                 if (transform.DirtyFlag)
                 {
                     transform.DirtyFlag = false;
@@ -164,9 +164,9 @@ public:
             });
 
         ecs.ForEach<TransformComponent, StaticMeshRenderComponent>(
-            [&ecs, &renderModule, &numFrames](Entity entity, TransformComponent& transform, StaticMeshRenderComponent& renderer)
+            [&world, &renderModule, &numFrames](Entity entity, TransformComponent& transform, StaticMeshRenderComponent& renderer)
             {
-                auto& transformGPUData = renderModule->GetTransformGPUData(entity);
+                auto& transformGPUData = renderModule->GetTransformGPUData(world, entity);
 
                 if (renderer.DirtyFlag || transform.DirtyFlag)
                 {
