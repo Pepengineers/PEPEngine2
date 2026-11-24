@@ -72,16 +72,35 @@ bool World::SetParent(Entity child, Entity parent)
         return false;
     }
     
-    if (parent == InvalidEntity)
-    {
-        _ecs.Remove<ParentComponent>(child);
-    }
-    else
-    {
-        _ecs.Add<ParentComponent>(child, parent);
-    }
+    _ecs.Add<ParentComponent>(child, parent);
     
     return true;
+}
+
+std::vector<Entity> World::GetSubtree(const Entity parent) const
+{
+    if (!_ecs.IsAlive(parent))
+    {
+        return {};
+    }
+    
+    std::unordered_map<Entity, std::vector<Entity>> children;
+    _ecs.ForEachEntity([&](const Entity entity)
+    {
+        children[ GetParent(entity)].push_back(entity);
+    });
+    
+    std::vector subtree = {parent};
+    for (size_t i = 0; i < subtree.size(); i++)
+    {
+        const auto it = children.find(subtree[i]);
+        if (it != children.end())
+        {
+            subtree.insert(subtree.end(), it->second.begin(), it->second.end());
+        }
+    }
+    
+    return subtree;
 }
 
 WorldECS& World::GetECS()

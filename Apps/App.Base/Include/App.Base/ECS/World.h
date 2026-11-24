@@ -64,6 +64,7 @@ public:
     Entity GetParent(Entity child) const;
     bool CanSetParent(Entity child, Entity parent) const;
     bool SetParent(Entity child, Entity parent);
+    std::vector<Entity> GetSubtree(Entity parent) const;
 
     Entity ActiveCamera = InvalidEntity;
 
