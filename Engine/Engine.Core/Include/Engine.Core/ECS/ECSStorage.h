@@ -1,13 +1,10 @@
 #pragma once
 #include <tuple>
 #include <vector>
-#include <limits>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
 
-#include "App.Base/ECS/Components/ParentComponent.h"
-#include "Engine.Core/ECS/Component.h"
 #include "Engine.Core/ECS/Entity.h"
 #include "Engine.Core/ECS/Event.h"
 
