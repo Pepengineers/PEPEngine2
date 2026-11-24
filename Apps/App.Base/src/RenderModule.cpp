@@ -538,6 +538,13 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     cameraPool.OnComponentDestroyed.RemoveListener(subscriptions.CameraDestroyed);
     cameraPool.OnComponentUpdated.RemoveListener(subscriptions.CameraUpdated);
     
+    ecs.ForEach<StaticMeshRenderComponent>([this, &world](Entity entity, StaticMeshRenderComponent& component)
+    {
+        OnRenderComponentDestroyed(world, entity, component);
+        component._CBufferIndices.clear();
+        component.DirtyFlag = true;
+    });
+
     renderCompPool.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
     renderCompPool.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
     renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
