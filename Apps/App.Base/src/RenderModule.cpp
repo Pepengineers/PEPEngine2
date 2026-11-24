@@ -744,6 +744,8 @@ void RenderModule::OnRenderComponentCreated(World& world, Entity entity, StaticM
 
 void RenderModule::OnRenderComponentDestroyed(World& world, Entity entity, StaticMeshRenderComponent& component)
 {
+    _renderCommandsToClear.insert(_renderCommandsToClear.end(),
+        component._CBufferIndices.begin(), component._CBufferIndices.end());
 }
 
 void RenderModule::OnRenderComponentUpdated(World& world, Entity entity, StaticMeshRenderComponent& component)
@@ -801,6 +803,23 @@ void RenderModule::OnUpdate()
 
 void RenderModule::OnRender()
 {
+    if (!_renderCommandsToClear.empty())
+    {
+        const auto clearCommands = [this](const GDX12DeviceResources& resources)
+        {
+            resources.Device->GetCommandQueue()->Flush();
+            for (const UINT index : _renderCommandsToClear)
+            {
+                resources.IndirectCommandsCache->CopyData(index, GDX12IndirectDrawArgs{});
+            }
+        };
+
+        //todo: reuse slots for mesh creation
+        if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES)) { clearCommands(_primaryResources); }
+        if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES)) { clearCommands(_secondaryResources); }
+        _renderCommandsToClear.clear();
+    }
+
     auto primarycmdQueue = _primaryDevice->GetCommandQueue();
     auto primarycmdList = primarycmdQueue->GetCommandList();
     _primaryGPUTimer->Start(primarycmdList);

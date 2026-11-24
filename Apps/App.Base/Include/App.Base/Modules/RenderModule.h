@@ -143,6 +143,7 @@ private:
     
     std::unordered_map<Entity, TransformCompGPUData> _transformGPUData;
     std::unordered_map<World*, WorldRenderSubscriptions> _worldSubscriptions;
+    std::vector<UINT> _renderCommandsToClear;
     RenderPipelineCommonData _RPcommonData;
 
     std::unique_ptr<GDX12Device> _primaryDevice;

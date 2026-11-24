@@ -49,7 +49,11 @@ void CS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (drawIndex >= numDraws)
         return;
     
-    uint instanceID = InputCommands[drawIndex].StartInstanceLocation;
+    IndirectDrawArgs drawCommand = InputCommands[drawIndex];
+    if (drawCommand.InstanceCount == 0)
+        return;
+
+    uint instanceID = drawCommand.StartInstanceLocation;
     
     if (IsBoxVisible(instanceID))
     {
@@ -60,7 +64,7 @@ void CS(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             uint writeIndex;
             InterlockedAdd(OpaqueCounterBuffer[0], 1, writeIndex);
-            OpaqueVisibleCommands[writeIndex] = InputCommands[drawIndex];
+            OpaqueVisibleCommands[writeIndex] = drawCommand;
             return;
         }
         //transparent
@@ -68,7 +72,7 @@ void CS(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             uint writeIndex;
             InterlockedAdd(TransparentCounterBuffer[0], 1, writeIndex);
-            TransparentVisibleCommands[writeIndex] = InputCommands[drawIndex];
+            TransparentVisibleCommands[writeIndex] = drawCommand;
             return;
         }
     }

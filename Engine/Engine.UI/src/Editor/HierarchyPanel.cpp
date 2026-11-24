@@ -1,5 +1,6 @@
 #include "Engine.UI/Editor/HierarchyPanel.h"
 
+#include <cmath>
 #include <string>
 
 #include "App.Base/Modules/RenderModule.h"
@@ -279,8 +280,10 @@ namespace Engine::UI
                     icon = _meshIcon;
                 }
 
-                const float iconSize = ImGui::GetFontSize();
-                const float iconSlotWidth = iconSize + ImGui::GetStyle().ItemInnerSpacing.x;
+                const float fontSize = ImGui::GetFontSize();
+                const float iconSize = std::round(fontSize * 0.85f);
+                const float iconInset = std::floor((fontSize - iconSize) * 0.5f);
+                const float iconSlotWidth = fontSize + ImGui::GetStyle().ItemInnerSpacing.x;
 
                 const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", "");
                 const bool toggledOpen = ImGui::IsItemToggledOpen();
@@ -293,7 +296,8 @@ namespace Engine::UI
                     ImDrawList* drawList = ImGui::GetWindowDrawList();
                     if (icon != ImTextureID_Invalid)
                     {
-                        drawList->AddImage(icon, pos, ImVec2(pos.x + iconSize, pos.y + iconSize));
+                        const ImVec2 iconPos(pos.x + iconInset, pos.y + iconInset);
+                        drawList->AddImage(icon, iconPos, ImVec2(iconPos.x + iconSize, iconPos.y + iconSize));
                     }
 
                     if (!toRename)
@@ -451,8 +455,6 @@ namespace Engine::UI
         }
 
         ImGui::End();
-
-        //todo: handle mesh deletion
     }
 
     void HierarchyPanel::ApplyPendingCreate(SceneManagerModule* sceneManager)
