@@ -102,7 +102,7 @@ public:
                     field == "Render.Upscaler.EffectiveProvider" ||
                     field == "Render.Upscaler.EffectiveQuality" || field == "InternalScale" ||
                     field == "ReconstructionFallback" || field == "ComparisonEligibility" || field == "ComparisonRole" ||
-                    field == "WallSeconds" || field == "SdkCheckSeconds" || windowTiming)
+                    field == "WallSeconds" || field == "SdkCheckSeconds" || field == "ReconstructionFrameVerified" || windowTiming)
                     Write(_file, row);
                 if (field == "LastPassCSV" || (field.size() >= 13 && field.substr(field.size() - 13) == "ReusedPassCSV"))
                 {

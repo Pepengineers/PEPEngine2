@@ -713,8 +713,9 @@ void BistroComparePanel::Refresh(bool force)
         {
             auto& fields = run.ReconstructionTrials.at(id);
             constexpr auto quality = "Render.Upscaler.Quality";
-            // Earlier reports kept discovery settings and SDK failures in the trial CSV.
-            if (Value(fields, quality).empty() && !id.empty() && id.find_first_not_of("0123456789") == id.npos)
+            // Earlier reports kept discovery details in the trial CSV.
+            const bool needsDetails = Value(fields, quality).empty() || fields.find("ReconstructionFrameVerified") == fields.end();
+            if (needsDetails && !id.empty() && id.find_first_not_of("0123456789") == id.npos)
             {
                 CsvReader trial(file.parent_path() / file.stem() / ("trial-" + id + ".csv"));
                 const auto prefix = "Trial." + id + ".";
@@ -738,7 +739,10 @@ void BistroComparePanel::Refresh(bool force)
         {
             auto& group = entry.second;
             const auto verified = std::count_if(group.Participants.begin(), group.Participants.end(), [&](const auto& id) {
-                const auto& status = Value(run.ReconstructionTrials.at(id), "Status");
+                const auto& fields = run.ReconstructionTrials.at(id);
+                if (const auto flag = fields.find("ReconstructionFrameVerified"); flag != fields.end())
+                    return flag->second == "true";
+                const auto& status = Value(fields, "Status");
                 return status == "available" || status == "working frame";
             });
             group.Status = std::to_string(verified) + " of " + std::to_string(group.Participants.size()) + " verified";
