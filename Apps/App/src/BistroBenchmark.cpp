@@ -299,7 +299,8 @@ void BistroBenchmark::Update(World& world, ConsoleModule& console, RenderModule&
             Finish(world, console, pipeline, "gain unconfirmed: deadline", 0);
             return;
         }
-        if (!_legDone && CheckPlacementDeadline(world, console, pipeline, Clock::now())) return;
+        if ((!_legDone || (_stage == Stage::Placement && _trial.InspectImage)) &&
+            CheckPlacementDeadline(world, console, pipeline, Clock::now())) return;
         if (_legDone) CompleteLeg(world, console, render, pipeline);
         if (!_active || (_stage == Stage::Placement && _trial.InspectImage)) return;
 
@@ -353,10 +354,10 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
             Finish(world, console, pipeline, "interrupted: frame not presented", {}, 0, Outcome::Failed);
             return {};
         }
-        if (_stage == Stage::Placement && CheckPlacementDeadline(world, console, pipeline, pipeline.PresentCompletedAt())) return {};
-        if (_stage == Stage::Placement && _trial.InspectImage)
+        if (_stage == Stage::Placement)
         {
-            if (!_placementPreparationFence)
+            const auto presentedAt = pipeline.PresentCompletedAt();
+            if (_trial.InspectImage && _trialConfig.empty() && presentedAt < _placementDeadline)
             {
                 ObservePlacementImage(render, pipeline);
                 if (_trialReason.empty())
@@ -365,8 +366,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
                     if (!_placementPreparationFence) _trialReason = "reconstruction submission missing";
                 }
             }
-            _legDone = !_trialReason.empty() || pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
-            return {};
+            if (CheckPlacementDeadline(world, console, pipeline, presentedAt) || _trial.InspectImage) return {};
         }
         if (_stage == Stage::Placement && !_placementInitialProbesReady)
         {

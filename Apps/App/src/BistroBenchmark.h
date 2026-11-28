@@ -464,5 +464,5 @@ private:
     GDX12FrameGenerationProvider _trialFrameGeneration{};
     std::string _trialPrefix, _trialReason, _trialLastPass;
     size_t _trialCompletedPasses = 0;
-    bool _trialPending = false, _trialReconstructionFailed = false;
+    bool _trialPending = false, _trialReconstructionFailed = false, _trialSdkFrameVerified = false;
 };

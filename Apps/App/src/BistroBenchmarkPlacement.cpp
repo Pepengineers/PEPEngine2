@@ -172,6 +172,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     _trialConfig.clear();
     _trialFallback.clear();
     _trialReconstructionFailed = false;
+    _trialSdkFrameVerified = false;
     _preparationSeconds.reset();
     _trialReason.clear();
     _trialLastPass.clear();
@@ -514,7 +515,7 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
 {
     if (_trial.InspectImage)
     {
-        const auto available = _trialReason == SdkCheckBudgetStatus ? std::nullopt : std::optional{_trialReason.empty()};
+        const auto available = _trialReason == SdkCheckBudgetStatus ? std::nullopt : std::optional{_trialSdkFrameVerified};
         _placementSearch.RecordImageMode(_trial, available, _csv);
         if (!_trialConfig.empty())
         {
@@ -524,7 +525,7 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
             _csv.Config(_trialPrefix + "SdkAcceptedOnRequestedDevice", _trialPostDevice == requested &&
                 int(_trialProvider) == _trial.Settings.Provider ? "true" : "false");
         }
-        _csv.Config(_trialPrefix + "ReconstructionFrameVerified", _trialReason.empty() ? "true" : "false");
+        _csv.Config(_trialPrefix + "ReconstructionFrameVerified", _trialSdkFrameVerified ? "true" : "false");
         for (const auto& [name, value] : _trialConfig) _csv.Config(_trialPrefix + name, value);
         if (_trialReconstructionFailed) _csv.Config(_trialPrefix + "ReconstructionApplied", "Display transform fallback");
         if (!_trialFallback.empty()) _csv.Config(_trialPrefix + "ReconstructionFallback", _trialFallback);
@@ -860,7 +861,7 @@ void BistroBenchmark::WritePlacementTrialReport(BistroRenderPipeline& pipeline, 
     if (_trial.InspectImage)
     {
         _csv.Config(_trialPrefix + "SdkCheckSeconds", Csv::Number(SecondsSince(_trialStarted)));
-        _csv.Config(_trialPrefix + "ReconstructionFrameVerified", "false");
+        _csv.Config(_trialPrefix + "ReconstructionFrameVerified", _trialSdkFrameVerified ? "true" : "false");
     }
     _csv.Config(_trialPrefix + "Status", status);
     _trialPending = false;
@@ -887,6 +888,13 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         Finish(world, console, pipeline, "placement budget exhausted");
         return true;
     }
+    if (_trial.InspectImage && !_legDone)
+    {
+        _trialSdkFrameVerified = _trialReason.empty() && _placementPreparationFence &&
+            pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
+        _legDone = _trialSdkFrameVerified || !_trialReason.empty();
+    }
+
     const bool comparing = _trial.Comparison && !_trial.Reference;
     const auto deadline = comparing ? _comparisonDeadline : _phaseDeadline;
     const bool stalled = !_trial.InspectImage && _placementSearch.RemotePhase() &&
@@ -896,8 +904,7 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         _trial.Full ? 0 : PlacementFullReserve();
     if (!stalled && Seconds(now, deadline) > reserve) return false;
 
-    if (_trial.InspectImage && _placementPreparationFence &&
-        pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence))
+    if (_trial.InspectImage && _legDone)
     {
         CompletePlacementLeg(world, console, pipeline);
         return true;
