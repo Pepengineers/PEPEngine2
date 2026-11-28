@@ -738,7 +738,8 @@ void BistroComparePanel::Refresh(bool force)
         {
             auto& group = entry.second;
             const auto verified = std::count_if(group.Participants.begin(), group.Participants.end(), [&](const auto& id) {
-                return Value(run.ReconstructionTrials.at(id), "Status") == "available";
+                const auto& status = Value(run.ReconstructionTrials.at(id), "Status");
+                return status == "available" || status == "working frame";
             });
             group.Status = std::to_string(verified) + " of " + std::to_string(group.Participants.size()) + " verified";
         }

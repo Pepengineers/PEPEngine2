@@ -117,6 +117,7 @@ struct Result
     std::optional<double> ShadowTexels;
     std::array<double, 7> SectionShadowTexels{{-1, -1, -1, -1, -1, -1, -1}};
     bool Valid = false, Remote = false, EquivalentInactiveOwners = true;
+    bool MixedOwners = false;
     bool CommonPlacementsConsumed = false, CoveredExtraWindows = false;
     PlacementCosts CommonCosts;
     bool Reused = false;
@@ -156,6 +157,7 @@ public:
     const Result* Winner() const;
     void RecordImageMode(const Trial& trial, bool available, BistroBenchmarkData::Csv& csv);
     void BeginImageSearch(int owner);
+    bool NeedsImageNative() const;
     void BeginLockedPlacements();
     std::optional<Trial> NextImageTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm, bool canMeasureNative);
     bool Comparing() const { return _comparison.has_value(); }
@@ -193,6 +195,7 @@ public:
 
 private:
     enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, RaiseDetail, Done };
+    enum class ImageNativeState { Pending, Measuring, Confirmed };
 
     struct QualityProgress
     {
@@ -221,7 +224,9 @@ private:
     std::optional<Trial> InspectNextImage();
     void SeedRemotePhase();
     const ImageSteps& Steps(int owner) const;
+    bool ApplyLockedImage(Config& config) const;
     bool SupportsImage(const Config& config) const;
+    const Result* ImageNativeReference() const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv);
     void FinishComparison(BistroBenchmarkData::Csv& csv, std::string_view status);
@@ -307,7 +312,8 @@ private:
     std::map<int, ImageSteps> _images;
     std::map<int, int> _referenceProviders;
     int _imageOwner = -1;
-    bool _tuningImage = false, _imageReferenceIssued = false, _imageNativeIssued = false;
+    bool _tuningImage = false, _imageReferenceIssued = false;
+    ImageNativeState _imageNative = ImageNativeState::Pending;
     Config _imageLayout;
     struct ImageComparison
     {
