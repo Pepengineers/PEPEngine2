@@ -257,9 +257,9 @@ private:
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
-    bool StartPlacementConfirmation(World&, ConsoleModule&, BistroRenderPipeline&, BistroPlacement::Trial);
-    void ExtendPlacementBudget(double seconds);
-    void SettleComparisonPass(bool interrupted = false);
+    void SettlePlacementComparison(bool interrupted = false);
+    void ReleaseComparisonBudget(int owner);
+    void WritePlacementLegTiming(Clock::time_point now);
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementProbeCost() const { return _placementPhysics.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
@@ -382,12 +382,22 @@ private:
     BistroRender::CompletionToken _placementPreparationFence;
     unsigned _placementPhase = 0;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;
-    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _singleDeadline, _phaseDeadline;
-    double _basePlacementBudget = 0, _comparisonEstimate = 0, _activeComparisonEstimate = 0;
-    double _phaseBaseBudget = 0;
-    size_t _plannedComparisonPasses = 0;
-    std::array<double, 4> _addedPlacementBudget{};
+    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _singleDeadline,
+        _basePlacementDeadline, _phaseDeadline, _comparisonDeadline;
+    double _basePlacementBudget = 0;
+    static constexpr double ComparisonBudgetPerGpu = 300;
+    struct ComparisonBudget
+    {
+        Clock::time_point Started{};
+        double Spent = 0;
+        bool Released = false;
+    };
+    std::map<int, ComparisonBudget> _comparisonBudgets;
+    std::deque<int> _imageOwners;
+    bool _imageOwnerActive = false;
+    bool _lockedPlacementSearch = false;
     BistroRender::Id _trialPostDevice = 0;
+    std::string _trialPostLabel;
     double _placementSetupReserve = 2;
     std::array<std::function<void()>, 8> _placementPhysics;
     std::function<void()> _replayScene;

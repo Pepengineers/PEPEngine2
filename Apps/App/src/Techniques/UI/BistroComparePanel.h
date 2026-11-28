@@ -60,7 +60,8 @@ class BistroComparePanel
     struct ReconstructionComparison
     {
         std::vector<std::string> Participants;
-        std::string Mode, Status, Winner;
+        std::string Mode, Status, Winner, Owner;
+        std::vector<std::string> Skipped;
     };
     struct Run
     {
@@ -70,7 +71,8 @@ class BistroComparePanel
         std::string MapName, DisplayMode, Output, Timestamp, RunDate;
         std::set<std::string> MeasuredPeers;
         std::optional<double> SummaryFps, MinimumFps;
-        std::optional<double> BaseBudget, AddedRoutes, Budget, Elapsed;
+        std::optional<double> BaseBudget, AddedRoutes, ReconstructionBudget, Budget, Elapsed;
+        std::map<std::string, Values> ReconstructionOwners;
         struct PhaseBudget
         {
             std::optional<double> Base, Added, Total;

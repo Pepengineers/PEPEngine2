@@ -89,6 +89,10 @@ public:
             {
                 if (id != _trialId) OpenTrial(id);
                 const auto field = name.substr(dot + 1);
+                const auto windowIndexEnd = field.find('.', 7);
+                const auto detail = windowIndexEnd == field.npos ? std::string_view{} : field.substr(windowIndexEnd + 1);
+                const bool windowTiming = field.substr(0, 7) == "Window." &&
+                    (detail == "PreparationSeconds" || detail == "WarmupSeconds" || detail == "RouteSeconds");
                 if (field == "FPS" || field == "P95ms" || field == "Status" ||
                     field == "Source" || field == "Scope" || field == "Render.Display.OutputResolution" ||
                     field == "Render.Display.InternalResolution" || field == "LastPassCSV" ||
@@ -97,7 +101,8 @@ public:
                     field == "Render.Upscaler.Provider" || field == "Render.Upscaler.Quality" ||
                     field == "Render.Upscaler.EffectiveProvider" ||
                     field == "Render.Upscaler.EffectiveQuality" || field == "InternalScale" ||
-                    field == "ReconstructionFallback" || field == "ComparisonEligibility")
+                    field == "ReconstructionFallback" || field == "ComparisonEligibility" || field == "ComparisonRole" ||
+                    field == "WallSeconds" || field == "SdkCheckSeconds" || windowTiming)
                     Write(_file, row);
                 if (field == "LastPassCSV" || (field.size() >= 13 && field.substr(field.size() - 13) == "ReusedPassCSV"))
                 {

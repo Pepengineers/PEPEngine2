@@ -134,27 +134,30 @@ double BistroBenchmark::HudRemainingSeconds() const
 std::optional<double> BistroBenchmark::HudPhaseRemainingSeconds() const
 {
     if (_stage != Stage::Placement || _manualPlacement) return {};
-    return std::max(0., Seconds(Clock::now(), _phaseDeadline));
+    const auto deadline = _comparisonDeadline == Clock::time_point{} ? _phaseDeadline : _comparisonDeadline;
+    return std::max(0., Seconds(Clock::now(), deadline));
 }
 
 std::string BistroBenchmark::HudPhase() const
 {
     if (_stage != Stage::Placement) return StageName();
-    if (_trial.InspectImage) return "Checking reconstruction modes";
-    if (_trial.Comparison)
+    if (_manualPlacement) return Measuring() ? "Manual route" : "Route warmup";
+    std::string stage = _placementSearch.RemotePhase() ? "Multi-GPU / " : "Single GPU / ";
+    if (_calibrating) return stage + "Native and route checkpoints";
+    if (_trial.InspectImage) stage += "Check reference SDK";
+    else if (_trial.Reference) stage += "Confirm reference";
+    else if (_trial.Comparison) stage += _trial.Full ? "Confirm challenger" : "Probe challenger";
+    else if (_trial.Full) stage += "Confirm layout";
+    else stage += _placementSearch.RemotePhase() ? "Probe layout" : "Tune profile";
+    if (_trial.Settings.Provider)
     {
         ConsoleModule console;
-        return std::string(_placementSearch.RemotePhase() ? "Multi-GPU" : "Single GPU") + " / " +
-            std::string(console.FindConsoleVariable(L"Render.Upscaler.Quality").GetEnumValueName(_trial.Settings.Preset)) + " / " +
-            std::string(console.FindConsoleVariable(L"Render.Upscaler.Provider").GetEnumValueName(_trial.Settings.Provider)) +
-            "   |   Pass " + std::to_string(_trial.Pass) + " of " + std::to_string(_trial.PassCount);
+        stage += " / " + std::string(console.FindConsoleVariable(L"Render.Upscaler.Provider").GetEnumValueName(_trial.Settings.Provider));
+        stage += " / " + std::string(console.FindConsoleVariable(L"Render.Upscaler.Quality").GetEnumValueName(_trial.Settings.Preset));
     }
-    if (!_placementInitialProbesReady) return "Preparing scene";
-    if (_manualPlacement) return Measuring() ? "Manual route" : "Route warmup";
-    if (_calibrating) return "Single GPU / baseline and route checkpoints";
-    if (_placementSearch.RemotePhase())
-        return _trial.Full ? "Multi-GPU / full confirmation" : "Multi-GPU / placement probe";
-    return _trial.Full ? "Single GPU / full confirmation" : "Single GPU / quality probe";
+    else stage += " / Native";
+    if (!_trialPostLabel.empty()) stage += " / " + _trialPostLabel;
+    return stage;
 }
 
 int BistroBenchmark::RunPercent() const
@@ -1597,14 +1600,16 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     {
         if (_stage == Stage::Placement)
         {
+            if (!_manualPlacement) SettlePlacementComparison(true);
             WritePlacementWaits(pipeline);
             WriteLeg(status);
-            if (_trialPending) WritePlacementTrialReport(pipeline, status);
-            if (!_manualPlacement)
+            if (_trialPending)
             {
-                SettleComparisonPass(true);
-                _placementSearch.Report(_csv, status, console, _path);
+                if (!_trial.InspectImage) WritePlacementLegTiming(Clock::now());
+                _csv.Config(_trialPrefix + "WallSeconds", Csv::Number(SecondsSince(_trialStarted)));
+                WritePlacementTrialReport(pipeline, status);
             }
+            if (!_manualPlacement) _placementSearch.Report(_csv, status, console, _path);
             const auto* winner = _manualPlacement ? nullptr : _placementSearch.Winner();
             const char* finalStatus = "no confirmed result";
             if (outcome == Outcome::Cancelled) finalStatus = "cancelled";

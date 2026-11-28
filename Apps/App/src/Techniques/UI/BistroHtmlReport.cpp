@@ -80,7 +80,10 @@ std::string BistroComparePanel::ReportBody(const Run& run, const Winner* selecte
     html << std::setprecision(12);
     html << "<header><div><h1>" << Escape(run.MapName) << "</h1><p class=\"muted\">" << Escape(run.Timestamp)
          << "</p></div><a class=\"action\" href=\"#sources\">Source files &darr;</a></header>";
-    if (run.BaseBudget && run.AddedRoutes && run.Budget)
+    if (run.BaseBudget && run.ReconstructionBudget && run.Budget)
+        html << "<p>Search budget " << Decimal(*run.Budget) << " s / base " << Decimal(*run.BaseBudget)
+             << " s + GPU comparisons " << Decimal(*run.ReconstructionBudget) << " s</p>";
+    else if (run.BaseBudget && run.AddedRoutes && run.Budget)
         html << "<p>Search budget " << Decimal(*run.Budget) << " s / base " << Decimal(*run.BaseBudget)
              << " s + full reconstruction routes " << Decimal(*run.AddedRoutes) << " s</p>";
     if (run.Elapsed) html << "<p>Elapsed " << Decimal(*run.Elapsed) << " s</p>";
@@ -90,9 +93,25 @@ std::string BistroComparePanel::ReportBody(const Run& run, const Winner* selecte
         for (size_t i = 0; i < run.Phases.size(); ++i)
         {
             const auto& phase = run.Phases[i];
-            if (phase.Base && phase.Total)
+            if (phase.Base && run.ReconstructionBudget)
+                html << "<li>" << SearchPhaseLabels[i] << " / " << Decimal(*phase.Base) << " s base allocation</li>";
+            else if (phase.Base && phase.Total)
                 html << "<li>" << SearchPhaseLabels[i] << " / " << Decimal(*phase.Total) << " s total / "
                      << Decimal(*phase.Base) << " s base + " << Decimal(phase.Added.value_or(0.)) << " s full routes</li>";
+        }
+        for (const auto& [owner, fields] : run.ReconstructionOwners)
+        {
+            html << "<li>" << Escape(Value(fields, "Device")) << " / " << Escape(Value(fields, "AllocatedSeconds"))
+                 << " s allocated / " << Escape(Value(fields, "SpentSeconds")) << " s spent";
+            const auto& released = Value(fields, "ReleasedSeconds");
+            if (!released.empty()) html << " / " << Escape(released) << " s passed on";
+            const auto& unused = Value(fields, "UnusedSeconds");
+            if (!unused.empty()) html << " / " << Escape(unused) << " s unused at end";
+            const auto& provider = Value(fields, "ReferenceProvider");
+            if (!provider.empty()) html << " / reference SDK " << Escape(DisplayValue("Render.Upscaler.Provider", provider));
+            const auto& status = Value(fields, "Status");
+            if (!status.empty()) html << " / " << Escape(status);
+            html << "</li>";
         }
         html << "</ul></details>";
     }
@@ -304,7 +323,10 @@ std::string BistroComparePanel::ReportBody(const Run& run, const Winner* selecte
         for (const auto& entry : groups)
         {
             const auto& group = entry.second;
-            html << "<details><summary>" << Escape(group.Mode) << " / " << Escape(group.Status)
+            html << "<details><summary>";
+            if (const auto owner = run.ReconstructionOwners.find(group.Owner); owner != run.ReconstructionOwners.end())
+                html << Escape(Value(owner->second, "Device")) << " / ";
+            html << Escape(group.Mode) << " / " << Escape(group.Status)
                  << "</summary><div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"" << Escape(group.Mode)
                  << "\"><table class=\"reconstruction\"><thead><tr>";
             for (size_t col : columns)
@@ -320,7 +342,14 @@ std::string BistroComparePanel::ReportBody(const Run& run, const Winner* selecte
                          << Escape(row[col]) << (col == 0 ? "</th>" : "</td>");
                 html << "</tr>";
             }
-            html << "</tbody></table></div></details>";
+            html << "</tbody></table></div>";
+            if (!group.Skipped.empty())
+            {
+                html << "<ul>";
+                for (const auto& skipped : group.Skipped) html << "<li>" << Escape(skipped) << "</li>";
+                html << "</ul>";
+            }
+            html << "</details>";
         }
     };
     writeReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");

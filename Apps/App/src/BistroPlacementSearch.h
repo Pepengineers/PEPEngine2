@@ -135,7 +135,10 @@ struct Trial
     bool Full = false;
     bool RequireLive = false;
     bool InspectImage = false;
-    size_t Comparison = 0, Pass = 0, PassCount = 0;
+    size_t Comparison = 0;
+    bool Reference = false;
+    bool ExtendedWindows = false;
+    Size ExpectedRender{};
 };
 
 class Search
@@ -151,12 +154,14 @@ public:
 
     Size Output() const { return _output; }
     const Result* Winner() const;
-    void RecordImageMode(const Trial& trial, bool available);
-    Trial CompareImageMode(Trial trial, BistroBenchmarkData::Csv& csv);
-    std::optional<Trial> SavedComparison();
-    std::optional<Trial> NextComparisonTrial();
-    size_t PendingComparisonPasses() const { return _comparisonTrials.size(); }
-    void InterruptComparison(BistroBenchmarkData::Csv& csv) const;
+    void RecordImageMode(const Trial& trial, bool available, BistroBenchmarkData::Csv& csv);
+    void BeginImageSearch(int owner);
+    void BeginLockedPlacements();
+    std::optional<Trial> NextImageTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm, bool canMeasureNative);
+    bool Comparing() const { return _comparison.has_value(); }
+    int ImageOwner() const { return _imageOwner; }
+    std::optional<Trial> NextComparisonTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm);
+    void InterruptComparison(BistroBenchmarkData::Csv& csv, const Trial& trial) const;
     const auto& Candidates() const { return _placements; }
     Config EffectiveConfig(Config config) const { return Canonical(std::move(config)); }
     int QualityValue(size_t technique, Level level) const { return _values[technique][level]; }
@@ -164,8 +169,8 @@ public:
     ConsoleVariablePatch Patch(const Config& config) const;
     ConsoleVariablePatch ControlledSettings() const { return Patch(_high); }
 
-    bool LowFirst() const { return _profile == Performance && !RemotePhase(); }
-    bool HighFirst() const { return _profile == Quality && !RemotePhase(); }
+    bool LowFirst() const { return _profile == Performance && !RemotePhase() && !Upscaled(); }
+    bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
     Trial Calibration();
     bool NeedsPhase(unsigned phase) const;
@@ -212,16 +217,16 @@ private:
         std::deque<std::pair<Config, std::string>> Full;
     };
 
-    using ImageMode = std::tuple<int, int, int>;
-    using ImageSteps = std::vector<std::pair<int, std::vector<int>>>;
+    using ImageSteps = std::vector<int>;
     std::optional<Trial> InspectNextImage();
-    void QueueDiscovery(int owner);
     void SeedRemotePhase();
     const ImageSteps& Steps(int owner) const;
     bool SupportsImage(const Config& config) const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
-    static Config ComparisonKey(Config config);
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv);
+    void FinishComparison(BistroBenchmarkData::Csv& csv, std::string_view status);
+    std::optional<Trial> NextImageQualityProbe();
+    Config OnImageLayout(Config config) const;
     size_t Step(const Config& settings) const;
     std::vector<Config> AtStep(const Config& base, size_t step) const;
     const Result* SavedPreset(bool upscaled) const;
@@ -293,15 +298,26 @@ private:
     size_t _nextId = 0;
     bool _allowUpscalers = false;
     Size _output{};
-    std::deque<ImageMode> _inspect;
     std::map<int, int> _preferredProviders;
+    std::map<int, Result> _nativePlacements;
+    std::map<int, Config> _lockedImages;
+    std::set<std::tuple<int, int, int>> _unavailableModes;
+    std::vector<int> _discoveryProviders;
+    size_t _discoveryProvider = 0, _discoveryStep = 0;
     std::map<int, ImageSteps> _images;
-    std::deque<Trial> _comparisonTrials;
-    std::set<Config> _compared;
-    std::optional<Result> _savedCalibration, _comparisonWinner;
+    std::map<int, int> _referenceProviders;
+    int _imageOwner = -1;
+    bool _tuningImage = false, _imageReferenceIssued = false, _imageNativeIssued = false;
+    Config _imageLayout;
+    struct ImageComparison
+    {
+        Result Reference, ReferenceProbe;
+        std::optional<Result> Challenger, Upgraded;
+        size_t NextProvider = 0;
+        bool CheckedHigher = false;
+    };
+    std::optional<ImageComparison> _comparison;
     size_t _nextComparison = 0;
-    bool _comparisonOpen = false;
-    bool _seedRemoteAfterDiscovery = false, _comparedSavedCalibration = false;
     std::string _windAlgorithm;
     std::mt19937 _random{20261122};
     Config _high, _minimum;
@@ -336,7 +352,7 @@ private:
     std::map<Config, Result> _short;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
-    std::vector<Result> _confirmed, _comparedResults;
+    std::vector<Result> _confirmed, _supersededImages;
     std::vector<Result> _references;
     std::filesystem::path _baselineFile;
     std::string _conditions;

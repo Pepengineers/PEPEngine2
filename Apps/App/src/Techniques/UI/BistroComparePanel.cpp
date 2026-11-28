@@ -585,6 +585,13 @@ void BistroComparePanel::Refresh(bool force)
                 }
                 else if (key == "BaseBudgetSeconds") run.BaseBudget = Number(value);
                 else if (key == "AddedFullRouteSeconds") run.AddedRoutes = Number(value);
+                else if (key == "ReconstructionBudgetSeconds") run.ReconstructionBudget = Number(value);
+                else if (key.rfind("ReconstructionOwner.", 0) == 0)
+                {
+                    constexpr auto start = std::string_view("ReconstructionOwner.").size();
+                    const auto dot = key.find('.', start);
+                    if (dot != key.npos) run.ReconstructionOwners[key.substr(start, dot - start)][key.substr(dot + 1)] = value;
+                }
                 else if (key == "BudgetSeconds") run.Budget = Number(value);
                 else if (key == "ElapsedSeconds") run.Elapsed = Number(value);
                 else if (key.size() > 14 && key.rfind("SearchPhase.", 0) == 0 && key[12] >= '0' && key[12] <= '3' && key[13] == '.')
@@ -606,6 +613,14 @@ void BistroComparePanel::Refresh(bool force)
                     const auto name = key.substr(dot + 1);
                     if (name == "Mode") group.Mode = value;
                     else if (name == "Status") group.Status = value;
+                    else if (name == "Owner") group.Owner = value;
+                    else if (name == "SkippedBudget" || name == "UnavailablePreset")
+                    {
+                        const auto split = value.find(' ');
+                        group.Skipped.push_back(DisplayValue("Render.Upscaler.Provider", value.substr(0, split)) +
+                            (split == value.npos ? std::string{} : value.substr(split)) +
+                            (name == "SkippedBudget" ? " / budget" : " / unavailable"));
+                    }
                     else if (name == "Participant")
                     {
                         const auto split = value.find(' ');
@@ -1840,7 +1855,32 @@ std::array<std::string, 8> BistroComparePanel::ReconstructionRow(const Run& run,
     auto status = id == group.Winner ? std::string("Winner") : Value(fields, "Status");
     if (status.empty()) status = "pending";
     if (const auto& eligibility = Value(fields, "ComparisonEligibility"); !eligibility.empty()) status = eligibility;
+    if (const auto& role = Value(fields, "ComparisonRole"); !role.empty()) status = role + " / " + status;
     if (const auto& fallback = Value(fields, "ReconstructionFallback"); !fallback.empty()) status += " / " + fallback;
+    const auto seconds = [](double value) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.2f s", value);
+        return std::string(text);
+    };
+    if (const auto check = Number(Value(fields, "SdkCheckSeconds"))) status += " / SDK check " + seconds(*check);
+    else if (const auto wall = Number(Value(fields, "WallSeconds"))) status += " / " + seconds(*wall);
+    constexpr std::array<std::string_view, 3> timingFields{"PreparationSeconds", "WarmupSeconds", "RouteSeconds"};
+    constexpr std::array timingLabels{"Preparation", "Warmup", "Route"};
+    std::array<std::optional<double>, timingFields.size()> times{};
+    for (const auto& [name, value] : fields)
+        if (name.rfind("Window.", 0) == 0)
+        {
+            const auto field = std::string_view(name).substr(name.find_last_of('.') + 1);
+            const auto it = std::find(timingFields.begin(), timingFields.end(), field);
+            if (it != timingFields.end())
+                if (const auto time = Number(value))
+                {
+                    auto& total = times[std::distance(timingFields.begin(), it)];
+                    total = total.value_or(0.) + *time;
+                }
+        }
+    for (size_t i = 0; i < times.size(); ++i)
+        if (times[i]) status += " / " + std::string(timingLabels[i]) + " " + seconds(*times[i]);
     const auto provider = [&](const char* key) {
         const auto& value = Value(fields, key);
         return value.empty() ? std::string{} : DisplayValue("Render.Upscaler.EffectiveProvider", value);
@@ -1848,7 +1888,10 @@ std::array<std::string, 8> BistroComparePanel::ReconstructionRow(const Run& run,
     auto resolution = Value(fields, "Render.Display.InternalResolution");
     if (const auto& scale = Value(fields, "InternalScale"); !scale.empty()) resolution += " (" + scale + ")";
     const auto& applied = Value(fields, "ReconstructionApplied");
-    return {id, provider("Render.Upscaler.Provider"),
+    auto requestedMode = provider("Render.Upscaler.Provider");
+    if (const auto& preset = Value(fields, "Render.Upscaler.Quality"); !preset.empty())
+        requestedMode += " " + DisplayValue("Render.Upscaler.Quality", preset);
+    return {id, std::move(requestedMode),
         applied.empty() ? provider("Render.Upscaler.EffectiveProvider") : applied,
         device.empty() || device == requested ? requested : requested + " -> " + device,
         std::move(resolution), Value(fields, "FPS"), Value(fields, "P95ms"), std::move(status)};
@@ -2138,13 +2181,32 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         ImGui::Text("Target   %.0f FPS   /   %s", target, run.TargetStatus(timing.Fps, winner));
     if (run.BaseBudget && ImGui::TreeNode("Search phases"))
     {
-        if (run.AddedRoutes && run.Budget)
+        if (run.ReconstructionBudget && run.Budget)
+        {
+            ImGui::TextWrapped("Search budget %.1f s  /  base %.1f s  +  GPU comparisons %.1f s",
+                *run.Budget, *run.BaseBudget, *run.ReconstructionBudget);
+            for (const auto& [owner, fields] : run.ReconstructionOwners)
+            {
+                const auto& provider = Value(fields, "ReferenceProvider");
+                const auto& status = Value(fields, "Status");
+                ImGui::TextWrapped("%s  /  %s s allocated  /  %s s spent  /  %s s passed on",
+                    Value(fields, "Device").c_str(), Value(fields, "AllocatedSeconds").c_str(),
+                    Value(fields, "SpentSeconds").c_str(), Value(fields, "ReleasedSeconds").empty() ?
+                        "0" : Value(fields, "ReleasedSeconds").c_str());
+                if (!provider.empty())
+                    ImGui::TextWrapped("Reference SDK %s", DisplayValue("Render.Upscaler.Provider", provider).c_str());
+                if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
+            }
+        }
+        else if (run.AddedRoutes && run.Budget)
             ImGui::TextWrapped("Search budget %.1f s  /  base %.1f s  +  full reconstruction routes %.1f s",
                 *run.Budget, *run.BaseBudget, *run.AddedRoutes);
         for (size_t i = 0; i < run.Phases.size(); ++i)
         {
             const auto& phase = run.Phases[i];
-            if (phase.Base && phase.Total)
+            if (phase.Base && run.ReconstructionBudget)
+                ImGui::TextWrapped("%s   %.1f s base allocation", SearchPhaseLabels[i], *phase.Base);
+            else if (phase.Base && phase.Total)
                 ImGui::TextWrapped("%s   %.1f s total  /  %.1f s base + %.1f s full routes",
                     SearchPhaseLabels[i], *phase.Total, *phase.Base, phase.Added.value_or(0.));
         }
@@ -2160,7 +2222,9 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         for (const auto& entry : groups)
         {
             const auto& group = entry.second;
-            const auto title = group.Mode + " / " + group.Status + "##Reconstruction" + std::to_string(index++);
+            const auto owner = run.ReconstructionOwners.find(group.Owner);
+            const auto device = owner == run.ReconstructionOwners.end() ? std::string{} : Value(owner->second, "Device") + " / ";
+            const auto title = device + group.Mode + " / " + group.Status + "##Reconstruction" + std::to_string(index++);
             if (!ImGui::TreeNode(title.c_str())) continue;
             if (ImGui::BeginTable("Participants", int(columns.size()), ImGuiTableFlags_BordersInnerH |
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
@@ -2179,6 +2243,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
                 }
                 ImGui::EndTable();
             }
+            for (const auto& skipped : group.Skipped)
+                ImGui::TextWrapped("%s", skipped.c_str());
             ImGui::TreePop();
         }
         ImGui::PopID();
