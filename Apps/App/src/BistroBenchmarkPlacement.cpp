@@ -516,12 +516,14 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
     {
         const auto available = _trialReason == SdkCheckBudgetStatus ? std::nullopt : std::optional{_trialReason.empty()};
         _placementSearch.RecordImageMode(_trial, available, _csv);
-        const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
-        const auto requested = owner < 0 ? 0 : BistroRender::Id(owner + 1);
-        const auto& submissions = pipeline.BenchmarkSubmissions();
-        _csv.Config(_trialPrefix + "EffectivePostDevice", submissions.AdapterLabel(_trialPostDevice));
-        _csv.Config(_trialPrefix + "SdkAcceptedOnRequestedDevice", _trialPostDevice == requested &&
-            int(_trialProvider) == _trial.Settings.Provider ? "true" : "false");
+        if (!_trialConfig.empty())
+        {
+            const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
+            const auto requested = owner < 0 ? 0 : BistroRender::Id(owner + 1);
+            _csv.Config(_trialPrefix + "EffectivePostDevice", pipeline.BenchmarkSubmissions().AdapterLabel(_trialPostDevice));
+            _csv.Config(_trialPrefix + "SdkAcceptedOnRequestedDevice", _trialPostDevice == requested &&
+                int(_trialProvider) == _trial.Settings.Provider ? "true" : "false");
+        }
         _csv.Config(_trialPrefix + "ReconstructionFrameVerified", _trialReason.empty() ? "true" : "false");
         for (const auto& [name, value] : _trialConfig) _csv.Config(_trialPrefix + name, value);
         if (_trialReconstructionFailed) _csv.Config(_trialPrefix + "ReconstructionApplied", "Display transform fallback");
@@ -856,7 +858,10 @@ void BistroBenchmark::WritePlacementTrialReport(BistroRenderPipeline& pipeline, 
     const auto requiredPasses = _trial.Full ? 1u : _trialWindowCount;
     _csv.Config(_trialPrefix + "Partial", _trialCompletedPasses < requiredPasses ? "true" : "false");
     if (_trial.InspectImage)
+    {
         _csv.Config(_trialPrefix + "SdkCheckSeconds", Csv::Number(SecondsSince(_trialStarted)));
+        _csv.Config(_trialPrefix + "ReconstructionFrameVerified", "false");
+    }
     _csv.Config(_trialPrefix + "Status", status);
     _trialPending = false;
 }
@@ -891,6 +896,13 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         _trial.Full ? 0 : PlacementFullReserve();
     if (!stalled && Seconds(now, deadline) > reserve) return false;
 
+    if (_trial.InspectImage && _placementPreparationFence &&
+        pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence))
+    {
+        CompletePlacementLeg(world, console, pipeline);
+        return true;
+    }
+
     _trialReason = stalled ? "remote publication did not become ready" : _trial.InspectImage ? SdkCheckBudgetStatus :
         _trial.Full ? "phase budget exhausted" : "time reserved for full route";
     if (_calibrating)
@@ -919,8 +931,7 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         {
             const double minimum = local ? PlacementFullReserve() : probeAndFull;
             const double nextMinimum = probeAndFull + PlacementDiscoveryReserve() + (local ? 0. : PlacementFullReserve());
-            const double preferred = std::max(budget / 2., minimum);
-            budget = budget >= minimum + nextMinimum ? std::min(preferred, budget - nextMinimum) : preferred;
+            budget = std::max(minimum, std::min(budget / 2., budget - nextMinimum));
         }
         _phaseDeadline = std::min(deadline, now + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(budget)));
         const auto prefix = "SearchPhase." + std::to_string(_placementPhase) + ".";
