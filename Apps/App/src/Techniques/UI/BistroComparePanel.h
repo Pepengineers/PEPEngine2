@@ -1,13 +1,12 @@
 #pragma once
 
+#include "../../BistroBenchmarkStorage.h"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <ios>
-#include <future>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,7 +17,6 @@ struct ImFont;
 class BistroComparePanel
 {
   public:
-    void UpdateHistory(const std::filesystem::path& latestCompleted, bool force = false);
     void DrawHistory(const std::filesystem::path& latestCompleted, std::filesystem::path& pendingPreset, ImFont* headingFont);
     bool CanToggleHistory() const { return !_runs.empty() && !_showComparison; }
     void DrawHistoryToggle(float size);
@@ -35,15 +33,19 @@ class BistroComparePanel
         // Reports store aggregate FPS as sample count divided by total present-interval time.
         double MeanMs() const { return Fps > 0 ? 1000. / Fps : -1.; }
     };
+    using Values = std::map<std::string, std::string>;
     struct Pass
     {
-        std::filesystem::path Path;
-        std::string Label, Mask;
+        std::int64_t Id;
+        std::string Label, Status, Mode;
         Window Range;
-        std::streamoff InlineOffset = -1;
         FrameTiming Timing;
+        size_t Frames;
+        unsigned Mask;
+        double CpuMeanMs, CpuP95Ms;
+        Values Settings;
+        bool AfterRender;
     };
-    using Values = std::map<std::string, std::string>;
     struct PlacementResult
     {
         Values Fields, Techniques, GpuSettings;
@@ -65,12 +67,12 @@ class BistroComparePanel
     };
     struct Run
     {
-        std::filesystem::path Path;
-        std::filesystem::file_time_type Modified;
-        std::string Label, Mode, Profile, MapId, RouteId, FinalStatus, SelectedImage;
-        std::string MapName, DisplayMode, Output, Timestamp, RunDate;
-        std::set<std::string> MeasuredPeers;
-        std::optional<double> SummaryFps, MinimumFps;
+        std::filesystem::path PresetAnchor;
+        std::string Id, Label, Mode, Profile, MapId, RouteId, FinalStatus, SelectedImage;
+        std::string MapName, DisplayMode, Output, Timestamp, DetailsError;
+        double SaveSeconds = 0;
+        std::optional<double> PresetSaveSeconds;
+        std::optional<double> SummaryFps, MinimumFps, TargetFps;
         std::optional<double> BaseBudget, AddedRoutes, ReconstructionBudget, Budget, Elapsed;
         std::map<std::string, Values> ReconstructionOwners;
         struct PhaseBudget
@@ -81,21 +83,25 @@ class BistroComparePanel
         std::map<unsigned, ReconstructionComparison> Reconstructions;
         std::map<std::pair<std::string, std::string>, ReconstructionComparison> ReconstructionDiscovery;
         std::map<std::string, Values> ReconstructionTrials;
-        double Target() const { return Profile == "Performance" ? 60. : Profile == "Quality" ? 30. : 0.; }
+        std::map<std::string, BistroBenchmarkData::TrialTiming> ReconstructionTimes;
+        double Target() const { return TargetFps.value_or(0.); }
         const char* TargetStatus(double fps, const Winner* winner) const;
-        std::filesystem::path ArchiveStem() const;
-        bool AfterRender = false;
-        Values Settings, Before, TrialPasses, MaskBits, Adapters;
+        bool DetailsLoaded = false;
+        Values Settings, Before, MaskBits;
         std::array<Winner, 2> Winners;
-        std::string FinalMask, StopReason, ManualReconstructionFallback;
+        std::string FinalMask, FastestMask, StopReason, FailureReason, ManualReconstructionFallback;
         std::vector<Pass> Passes;
+        std::vector<BistroBenchmarkData::ReusedWindow> ReusedWindows;
+        int DisplayPass() const;
     };
     struct Selection
     {
         int RunIndex = -1, PassIndex = -1;
-        std::string Mode, Error;
+        std::int64_t PassId = 0;
+        std::string RunId, Mode, Status, Error, DetailsError, ReplayScene;
+        size_t FrameCount = 0;
         Window Range;
-        bool AfterRender = false;
+        bool AfterRender = false, DetailsLoaded = false, TraceLoaded = false;
         PlacementResult Observed;
         Values Settings;
         struct Sample
@@ -109,6 +115,7 @@ class BistroComparePanel
         FrameTiming Timing;
         double MaxMs = 0, MaxFps = 0;
         double ScopeMeanMs = -1, ScopeP95Ms = -1;
+        std::optional<double> PreparationSeconds, WarmupSeconds, RouteSeconds;
     };
     struct PlotLine
     {
@@ -118,20 +125,21 @@ class BistroComparePanel
     };
     using PlotLines = std::array<PlotLine, 2>;
     using PlotSamples = std::array<const Selection::Sample*, 2>;
-    static bool ComparableFrames(const PlotLines& lines);
-    static constexpr auto FrameDeltaNote = "Delta requires matching route, measured window and timing method.";
-    PlotLines RunLines(const Winner* placement, const Selection& current, std::array<Selection, 2>& cache);
-    FrameTiming SummaryTiming(const Winner* winner, const Selection& selection) const;
-    std::string ReportBody(const Run& run, const Winner* placement, const Selection& selection,
-        std::vector<std::filesystem::path>& measuredPasses, std::vector<std::filesystem::path>& completedPasses);
-    void DrawExportStatus(const Run& run, const Winner* placement, const Selection& selection, bool requested);
-    std::future<std::filesystem::path> _exportJob;
-    std::filesystem::path _exportRun, _exportPath;
-    std::string _exportError;
-    void Refresh(bool force);
+    static bool ComparableFrames(const Selection& a, const Selection& b);
+    static bool EquivalentWorkload(const Selection& a, const Selection& b);
+    PlotLines RunLines(const Winner* placement, Selection& current);
+    static FrameTiming SummaryTiming(const Winner* winner, const Selection& selection);
+    void UpdateHistory(const std::filesystem::path& latestCompleted);
+    void Refresh();
+    void ReadRunFields(Run& run, const BistroBenchmarkData::RunSummary& data);
+    void LinkWinners(Run& run) const;
+    void LoadRunDetails(Run& run);
+    size_t PassCount() const;
     bool _upscaled = false;
     ImFont* _headingFont = nullptr;
     void Select(Selection &, int run, int pass);
+    void LoadPassDetails(Selection& selection);
+    void LoadTrace(Selection& selection);
     void DrawSelection(Selection &, size_t index);
     Selection SuggestComparison(const Selection& reference);
     struct PlotView
@@ -152,10 +160,11 @@ class BistroComparePanel
         void ZoomTime(double factor);
     };
     PlotView _plotView;
-    void DrawPlot(const PlotLines& lines, bool& fps, double target, bool comparable);
+    void DrawPlots(const PlotLines& lines, bool& fps, double target);
+    void DrawPlot(const PlotLines& lines, bool& fps, double target);
     static void DrawPlotLegend(const PlotLines& lines, bool fps, double target);
     static PlotSamples DrawFrameTraces(const PlotLines& lines, bool fps, double target, PlotView* view = nullptr, float reservedHeight = 0);
-    static void DrawPlotInspector(const PlotLines& lines, const PlotSamples& samples, PlotView& view, bool fps, bool comparable, int columns);
+    static void DrawPlotInspector(const PlotLines& lines, const PlotSamples& samples, PlotView& view, bool fps, int columns);
     static void DrawRouteMetrics(const FrameTiming& timing, ImFont* headingFont);
     static void DrawComparedTimings(const FrameTiming& a, const FrameTiming& b, const char* left, const char* right, bool comparable);
     static std::array<std::string, 8> ReconstructionRow(const Run&, const ReconstructionComparison&, const std::string&);
@@ -169,20 +178,25 @@ class BistroComparePanel
     static void DrawTechniques(const PlacementResult& before, const PlacementResult& after,
         const char* title, const char* left, const char* right);
     void DrawRun(int index, std::filesystem::path& pendingPreset);
+    void DrawReusedWindows(const Run& run);
     bool MatchesHistoryFilters(const Run& run) const;
     int DrawRunList(bool compact);
     void DrawComparison();
     Selection _lastPass;
     std::array<Selection, 2> _placementPasses;
-    std::filesystem::path _historyPath, _imageRun;
-    bool _showHistory = false, _showComparison = false, _runFps = false;
+    std::string _historyRun, _imageRun, _drawnCard;
+    BistroBenchmarkData::PassId _historyPass = 0;
+    bool _showHistory = true, _showComparison = false, _runFps = false;
     bool _loadComparison = false, _comparisonBChosen = false;
-    std::string _openError;
     std::vector<Run> _runs;
+    std::map<std::int64_t, std::pair<int, int>> _passLocations;
     std::array<std::vector<std::string>, 3> _filterOptions;
     std::array<std::string, 3> _filters;
     std::array<Selection, 2> _selected;
     bool _fps = false, _indexed = false;
+    double _historyReadMs = 0;
+    bool _historyDrawPending = false;
+    size_t _traceRowsRead = 0;
     std::filesystem::path _latestCompleted;
     std::string _notice;
 };

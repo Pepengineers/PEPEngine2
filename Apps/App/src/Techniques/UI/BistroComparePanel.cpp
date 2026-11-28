@@ -1,30 +1,24 @@
 #include "BistroComparePanel.h"
 #include "BistroReportValues.h"
-#include "BistroReportCsvReader.h"
 #include "BistroIniMigration.h"
 #include "BistroPlot.h"
-#include "BistroReportArchive.h"
 #include "BistroBenchmarkLaunch.h"
 #include "BistroPlacementSearch.h"
 #include "Techniques/CloudPictureQuality.h"
 #include "Common/RuntimePaths.h"
 #include "Engine.Core/BenchmarkEngine.h"
-#include "Engine.Core/ConsoleModule.h"
+#include "Engine.Core/Logging/Logger.h"
+#include "Engine.RendererDX12/GDX12LocalLights.h"
 #include <imgui/imgui.h>
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <shellapi.h>
 #include <chrono>
 #include <ctime>
 #include <algorithm>
+#include <cfloat>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
+#include <numeric>
 #include <optional>
-#include <sstream>
 #include <tuple>
 
 namespace fs = std::filesystem;
@@ -39,7 +33,7 @@ std::optional<double> Number(const std::string &s)
     return v;
 }
 
-// Compare archived and current reports using the same setting names at every entry point.
+// Use the same setting names for captured values and presets.
 std::string ReportSettingName(const std::string& name)
 {
     if (name == "OutputResolution") return "Render.Display.OutputResolution";
@@ -56,7 +50,8 @@ void ReadSetting(Settings &settings, const std::string &field, const std::string
 {
     const auto name = ReportSettingName(field);
     static const std::array keys{"PaintingHoldSeconds", "RouteSeconds", "WarmupSeconds", "RouteVersion", "MeasurementVersion"};
-    if (name.rfind("Render.", 0) == 0 || name.rfind("App.", 0) == 0 || std::find(keys.begin(), keys.end(), name) != keys.end())
+    if (name.rfind("Render.", 0) == 0 || name.rfind("App.", 0) == 0 || name.rfind("Jobs.", 0) == 0 ||
+        std::find(keys.begin(), keys.end(), name) != keys.end())
         settings[name] = value;
 }
 const std::string& Value(const Settings& settings, const std::string& key)
@@ -460,405 +455,387 @@ std::string RunMode(const std::string &mode)
     return "Unknown";
 }
 
-std::string CompactName(std::string_view name)
+const char* PassModeName(BistroBenchmarkData::RunMode mode)
 {
-    std::string compact;
-    for (unsigned char c : name)
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80)
-            compact += char(c);
-    return compact;
-}
-
-std::string ShortGpuName(std::string label)
-{
-    if (const auto end = label.find("] "); !label.empty() && label.front() == '[' && end != label.npos)
-        label.erase(0, end + 2);
-    for (const std::string_view mark : {"(TM)", "(R)"})
-        if (const auto pos = label.find(mark); pos != label.npos) label.erase(pos, mark.size());
-    if (const auto pos = label.find("Radeon RX "); pos != label.npos) label.erase(pos, 7);
-    std::istringstream words(label);
-    std::string result;
-    for (std::string word; words >> word; )
-        if (word != "NVIDIA" && word != "GeForce" && word != "AMD" && word != "ATI" &&
-            word != "Intel" && word != "Qualcomm" && word != "GPU")
-            result += CompactName(word);
-    return result.empty() ? "GPU" : result;
-}
-}
-
-void BistroComparePanel::Refresh(bool force)
-{
-    std::array<std::pair<fs::path, std::streamoff>, 2> previous;
-    for (size_t i = 0; i < previous.size(); ++i)
+    using Mode = BistroBenchmarkData::RunMode;
+    switch (mode)
     {
-        const auto &s = _selected[i];
-        if (s.PassIndex >= 0)
+    case Mode::Manual: return "Manual";
+    case Mode::Async: return "Async";
+    case Mode::SingleGPU: return "Single GPU";
+    case Mode::MultiGPU: return "MGPU";
+    }
+    return "Unknown";
+}
+
+using ResultsClock = std::chrono::steady_clock;
+
+const fs::path& ResultsRoot()
+{
+    static const auto root = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
+    return root;
+}
+
+double MillisecondsSince(ResultsClock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(ResultsClock::now() - start).count();
+}
+
+std::string QueueAssignments(unsigned mask, const Settings& bits)
+{
+    std::string text;
+    for (const auto& [index, key] : bits)
+    {
+        unsigned bit{};
+        const auto parsed = std::from_chars(index.data(), index.data() + index.size(), bit);
+        if (parsed.ec != std::errc{} || parsed.ptr != index.data() + index.size() || bit >= 32) continue;
+        if (!text.empty()) text += "  /  ";
+        constexpr std::string_view suffix = ".AsyncCompute";
+        auto name = std::string_view(key);
+        if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix)
+            name.remove_suffix(suffix.size());
+        text += SettingLabel(name) + (mask & (1u << bit) ? " on COMPUTE" : " on DIRECT");
+    }
+    return text;
+}
+}
+
+int BistroComparePanel::Run::DisplayPass() const
+{
+    for (int index = int(Passes.size()) - 1; index >= 0; --index)
+        if (Passes[index].Status == "completed" && Passes[index].Frames) return index;
+    return int(Passes.size()) - 1;
+}
+
+void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunSummary& data)
+{
+    const auto previousFps = run.SummaryFps;
+    run.ReconstructionOwners.clear();
+    run.ReconstructionTrials.clear();
+    run.ReconstructionTimes.clear();
+    run.ReconstructionDiscovery.clear();
+    run.Reconstructions.clear();
+    run.Winners = {};
+    Values adapterLabels;
+    for (const auto& [key, value] : data.Fields)
+    {
+        if (key == "Mode")
         {
-            const auto& pass = _runs[s.RunIndex].Passes[s.PassIndex];
-            previous[i] = {pass.Path, pass.InlineOffset};
+            run.Mode = RunMode(value);
+            if (value == "manual_search") run.DisplayMode = "Manual queue search";
+            if (value == "automatic_search") run.DisplayMode = "Automatic queue search";
+            if (value == "exhaustive_search") run.DisplayMode = "Exhaustive queue search";
+        }
+        else if (key == "Profile")
+            run.Profile = value;
+        else if (key == "MapId") run.MapId = value;
+        else if (key == "RequestedOutput") run.Output = value;
+        else if (key == "PrimaryAdapter")
+        {
+            adapterLabels["-1"] = value;
+            run.Settings[key] = value;
+        }
+        else if (key == "EligiblePeer")
+        {
+            // The report labels each GPU as "[DXGI hardware index] model".
+            const auto end = value.find(']');
+            if (!value.empty() && value.front() == '[' && end != value.npos)
+                adapterLabels[value.substr(1, end - 1)] = value;
+        }
+        else if (key == "BaseBudgetSeconds") run.BaseBudget = Number(value);
+        else if (key == "AddedFullRouteSeconds") run.AddedRoutes = Number(value);
+        else if (key == "ReconstructionBudgetSeconds") run.ReconstructionBudget = Number(value);
+        else if (key.rfind("ReconstructionOwner.", 0) == 0)
+        {
+            constexpr auto start = std::string_view("ReconstructionOwner.").size();
+            const auto dot = key.find('.', start);
+            if (dot != key.npos) run.ReconstructionOwners[key.substr(start, dot - start)][key.substr(dot + 1)] = value;
+        }
+        else if (key == "BudgetSeconds") run.Budget = Number(value);
+        else if (key.size() > 14 && key.rfind("SearchPhase.", 0) == 0 && key[12] >= '0' && key[12] <= '3' && key[13] == '.')
+        {
+            auto& budget = run.Phases[key[12] - '0'];
+            const auto field = key.substr(14);
+            if (field == "BaseSeconds") budget.Base = Number(value);
+            else if (field == "AddedFullRouteSeconds") budget.Added = Number(value);
+            else if (field == "BudgetSeconds") budget.Total = Number(value);
+        }
+        else if (key.rfind("ReconstructionComparison.", 0) == 0)
+        {
+            constexpr auto start = std::string_view("ReconstructionComparison.").size();
+            const auto dot = key.find('.', start);
+            if (dot == key.npos) continue;
+            const auto id = Number(key.substr(start, dot - start));
+            if (!id || *id < 1 || *id > UINT32_MAX || *id != std::floor(*id)) continue;
+            auto& group = run.Reconstructions[unsigned(*id)];
+            const auto name = key.substr(dot + 1);
+            if (name == "Mode") group.Mode = value;
+            else if (name == "Status") group.Status = value;
+            else if (name == "Owner") group.Owner = value;
+            else if (name == "SkippedBudget" || name == "UnavailablePreset")
+            {
+                const auto split = value.find(' ');
+                group.Skipped.push_back(DisplayValue("Render.Upscaler.Provider", value.substr(0, split)) +
+                    (split == value.npos ? std::string{} : value.substr(split)) +
+                    (name == "SkippedBudget" ? " / budget" : " / unavailable"));
+            }
+            else if (name == "Participant")
+            {
+                const auto split = value.find(' ');
+                const auto trial = value.substr(0, split);
+                group.Participants.push_back(trial);
+                if (split != value.npos) run.ReconstructionTrials[trial]["Render.Upscaler.Provider"] = value.substr(split + 1);
+            }
+            else if (name == "WinningTrial") group.Winner = value;
+        }
+        else if (key == "MinimumFps") run.MinimumFps = Number(value);
+        else if (key == "TargetFps") run.TargetFps = Number(value);
+        else if (key == "RouteId") run.RouteId = value;
+        else if (key == "FinalStatus") run.FinalStatus = value;
+        else if (key == "SelectedImage") run.SelectedImage = value;
+        else if (key == "StopReason") run.StopReason = value;
+        else if (key == "FailureReason") run.FailureReason = value;
+        else if (key == "PresetSaveSeconds") run.PresetSaveSeconds = Number(value);
+        else if (key == "FinalMask" || key == "FastestMask")
+        {
+            const auto mask = Number(value);
+            if (mask && *mask >= 0 && *mask <= UINT32_MAX && *mask == std::floor(*mask))
+                (key == "FinalMask" ? run.FinalMask : run.FastestMask) = std::to_string(uint32_t(*mask));
+        }
+        else if (key.rfind("Before.", 0) == 0) run.Before[ReportSettingName(key.substr(7))] = value;
+        else if (key.rfind("MaskBit", 0) == 0) run.MaskBits[key.substr(7)] = ReportSettingName(value);
+        else if (key.rfind("Native.", 0) == 0 || key.rfind("Upscaled.", 0) == 0)
+        {
+            const bool upscaled = key.front() == 'U';
+            const auto prefix = (upscaled ? "Upscaled." : "Native.") + run.Profile + ".";
+            if (key.rfind(prefix, 0) != 0) continue;
+            const auto field = key.substr(prefix.size());
+            auto& winner = run.Winners[upscaled];
+            const bool splitPlacement = field.rfind("SingleGPU.", 0) == 0 || field.rfind("MultiGPU.", 0) == 0;
+            auto& placement = splitPlacement ? winner.Placements[field.front() == 'M'] : static_cast<PlacementResult&>(winner);
+            const auto key = splitPlacement ? field.substr(field.find('.') + 1) : field;
+            if (!splitPlacement && key == "ImprovedSetting") winner.Improvements.push_back(value);
+            else if (key == "Technique")
+            {
+                const auto split = value.find('=');
+                if (split != value.npos) placement.Techniques[value.substr(0, split)] = value.substr(split + 1);
+            }
+            else if (const auto dot = key.rfind('.'); dot != key.npos && key.compare(dot, key.npos, ".EffectiveOwner") == 0)
+            {
+                const auto& label = Value(adapterLabels, value);
+                placement.GpuSettings[ReportSettingName(key.substr(0, dot))] = label.empty() ? value : label;
+            }
+            else if (dot != key.npos && key.compare(dot, key.npos, ".Effective") == 0)
+                placement.GpuSettings[ReportSettingName(key.substr(0, dot))] = value;
+            else if (!splitPlacement && key.rfind("Preset.", 0) == 0) winner.Settings[ReportSettingName(key.substr(7))] = value;
+            else if (key.find('.') == key.npos) placement.Fields[key] = value;
+        }
+        else ReadSetting(run.Settings, key, value);
+    }
+    for (const auto& trial : data.Trials)
+    {
+        const auto id = std::to_string(trial.Id);
+        if (trial.Timing) run.ReconstructionTimes.emplace(id, *trial.Timing);
+        auto& fields = run.ReconstructionTrials[id];
+        for (const auto& [key, value] : trial.Fields) fields[key] = value;
+        if (run.Mode == "Manual" && !Value(fields, "ReconstructionFallback").empty())
+            run.ManualReconstructionFallback = Value(fields, "ReconstructionFallback");
+        if (Value(fields, "Scope") != "image mode discovery") continue;
+        constexpr auto quality = "Render.Upscaler.Quality";
+        const auto& device = Value(fields, "RequestedPostDevice");
+        const auto& preset = Value(fields, quality);
+        auto& group = run.ReconstructionDiscovery[{device, preset}];
+        group.Mode = (device.empty() ? "Post device unavailable" : device) + " / " +
+            (preset.empty() ? "Mode unavailable" : DisplayValue(quality, preset));
+        group.Participants.push_back(id);
+    }
+    for (auto& entry : run.ReconstructionDiscovery)
+    {
+        auto& group = entry.second;
+        const auto verified = std::count_if(group.Participants.begin(), group.Participants.end(), [&](const auto& id) {
+            const auto& fields = run.ReconstructionTrials.at(id);
+            if (const auto flag = fields.find("ReconstructionFrameVerified"); flag != fields.end())
+                return flag->second == "true";
+            const auto& status = Value(fields, "Status");
+            return status == "available" || status == "working frame";
+        });
+        group.Status = std::to_string(verified) + " of " + std::to_string(group.Participants.size()) + " verified";
+    }
+    if (run.DisplayMode.empty()) run.DisplayMode = run.Profile.empty() ? run.Mode : run.Profile + " search";
+    const auto& native = run.Winners[0].Fields;
+    const auto& upscaled = run.Winners[1].Fields;
+    const Settings* selected = nullptr;
+    if (run.SelectedImage == "Native" || (run.SelectedImage.empty() && Value(upscaled, "Trial").empty()))
+        selected = &native;
+    else if (run.SelectedImage == "Upscaled" || (run.SelectedImage.empty() && Value(native, "Trial").empty()))
+        selected = &upscaled;
+    if (selected && !Value(*selected, "Trial").empty())
+    {
+        run.SummaryFps = Number(Value(*selected, "FPS"));
+        if (run.Output.empty()) run.Output = Value(*selected, "Output");
+    }
+    if (!run.SummaryFps) run.SummaryFps = previousFps;
+    if (run.Output.empty()) run.Output = Value(run.Settings, "Render.Display.OutputResolution");
+}
+
+void BistroComparePanel::LinkWinners(Run& run) const
+{
+    for (auto& winner : run.Winners)
+    {
+        if (winner.Confirmed())
+        {
+            winner.Settings["Render.Display.OutputResolution"] = Value(winner.Fields, "Output");
+            winner.Settings["Render.Display.InternalResolution"] = Value(winner.Fields, "Render");
+            winner.Settings["Render.Upscaler.EffectiveProvider"] = Value(winner.Fields, "Provider");
+        }
+        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
+        {
+            if (!result->Confirmed()) continue;
+            std::int64_t id{};
+            const auto& value = Value(result->Fields, "PassId");
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), id);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) continue;
+            const auto pass = _passLocations.find(id);
+            if (pass != _passLocations.end())
+                std::tie(result->RunIndex, result->PassIndex) = pass->second;
         }
     }
-    std::map<fs::path, Run> cached;
-    if (!force)
-        for (auto& run : _runs) cached.try_emplace(run.Path, std::move(run));
-    _runs.clear();
-    _notice.clear();
-    const auto root = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-         !ec && it != end; it.increment(ec))
+}
+
+void BistroComparePanel::LoadRunDetails(Run& run)
+{
+    if (run.DetailsLoaded) return;
+    run.DetailsLoaded = true;
+    try
     {
-        const auto &file = it->path();
-        const auto name = file.filename().u8string();
-        if (it.depth() == 0 && name == "Exports")
-        {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (name.rfind("bistro-", 0) != 0) continue;
-        if (it->is_directory(ec))
-        {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (file.extension() != ".csv") continue;
-        std::error_code timeError;
-        const auto modified = it->last_write_time(timeError);
-        const auto old = cached.find(file);
-        if (!timeError && old != cached.end() && old->second.Modified == modified)
-        {
-            _runs.push_back(std::move(old->second));
-            continue;
-        }
+        BistroBenchmarkData::RunSummary data{};
+        data.Id = run.Id;
+        BistroBenchmarkData::LoadRunDetails(ResultsRoot(), data);
+        run.ReusedWindows = std::move(data.ReusedWindows);
+        ReadRunFields(run, data);
+        LinkWinners(run);
+    }
+    catch (const std::exception& e) { run.DetailsError = e.what(); }
+}
+
+void BistroComparePanel::Refresh()
+{
+    const auto started = ResultsClock::now();
+    std::vector<BistroBenchmarkData::RunSummary> history;
+    _notice.clear();
+    try { history = BistroBenchmarkData::LoadHistory(ResultsRoot()); }
+    catch (const std::exception& e)
+    {
+        _notice = e.what();
+        return;
+    }
+    _runs.clear();
+    _passLocations.clear();
+    _filterOptions = {};
+    _placementPasses = {};
+    _lastPass = {};
+    _drawnCard.clear();
+    for (const auto& data : history)
+    {
         Run run;
-        run.Path = file;
-        run.Modified = modified;
-        Values adapterLabels;
-        CsvReader csv(file);
-        std::streamoff inlineOffset = csv.Position();
-        bool inlineFrames = false;
-        std::vector<std::string> discoveryTrials;
-        const auto appendPass = [&](fs::path path, std::string label, std::streamoff offset)
-        {
-            Window range{Number(csv.Get("window_start")).value_or(-1), Number(csv.Get("window_end")).value_or(-1),
-                         csv.Get("section")};
-            // Earlier writers used the first frame's section even for a complete route.
-            if (range.Begin == 0 && range.End > 0 && Number(Value(run.Settings, "RouteSeconds")) == range.End)
-                range.Section = "Full route";
-            const auto& stage = csv.Get("stage");
-            if (!stage.empty()) label += "  /  " + stage;
-            if (!range.Section.empty() && range.Section != stage) label += "  /  " + range.Section;
-            // Older inline summary rows contain CPU scope P95. Only a pass row records present-interval P95.
-            FrameTiming timing;
-            if (csv.Get("type") == "pass")
-                timing = {Number(csv.Get("fps")).value_or(-1.), Number(csv.Get("p95_ms")).value_or(-1.)};
-            run.Passes.push_back({std::move(path), std::move(label), csv.Get("mask"), std::move(range), offset, timing});
-            if (run.Mode == "Manual") run.SummaryFps = Number(csv.Get("fps"));
-        };
-        while (csv.Next())
-        {
-            const auto &key = csv.Get("name");
-            const auto &value = csv.Get("value");
-            if (csv.Get("type") == "config")
-            {
-                if (key == "Mode")
-                {
-                    run.Mode = RunMode(value);
-                    run.AfterRender = run.Mode == "Async" || value == "manual_run";
-                    if (value == "manual_search") run.DisplayMode = "Manual queue search";
-                    if (value == "automatic_search") run.DisplayMode = "Automatic queue search";
-                    if (value == "exhaustive_search") run.DisplayMode = "Exhaustive queue search";
-                }
-                else if (key == "Profile")
-                    run.Profile = value;
-                else if (key == "MapId") run.MapId = value;
-                else if (key == "RunDate") run.RunDate = value;
-                else if (key == "RequestedOutput") run.Output = value;
-                else if (key == "PrimaryAdapter") adapterLabels["-1"] = value;
-                else if (key == "MeasuredPeer" && !value.empty()) run.MeasuredPeers.insert(value);
-                else if (key == "EligiblePeer")
-                {
-                    // The report labels each GPU as "[DXGI hardware index] model".
-                    const auto end = value.find(']');
-                    if (!value.empty() && value.front() == '[' && end != value.npos)
-                        adapterLabels[value.substr(1, end - 1)] = value;
-                }
-                else if (key == "BaseBudgetSeconds") run.BaseBudget = Number(value);
-                else if (key == "AddedFullRouteSeconds") run.AddedRoutes = Number(value);
-                else if (key == "ReconstructionBudgetSeconds") run.ReconstructionBudget = Number(value);
-                else if (key.rfind("ReconstructionOwner.", 0) == 0)
-                {
-                    constexpr auto start = std::string_view("ReconstructionOwner.").size();
-                    const auto dot = key.find('.', start);
-                    if (dot != key.npos) run.ReconstructionOwners[key.substr(start, dot - start)][key.substr(dot + 1)] = value;
-                }
-                else if (key == "BudgetSeconds") run.Budget = Number(value);
-                else if (key == "ElapsedSeconds") run.Elapsed = Number(value);
-                else if (key.size() > 14 && key.rfind("SearchPhase.", 0) == 0 && key[12] >= '0' && key[12] <= '3' && key[13] == '.')
-                {
-                    auto& budget = run.Phases[key[12] - '0'];
-                    const auto field = key.substr(14);
-                    if (field == "BaseSeconds") budget.Base = Number(value);
-                    else if (field == "AddedFullRouteSeconds") budget.Added = Number(value);
-                    else if (field == "BudgetSeconds") budget.Total = Number(value);
-                }
-                else if (key.rfind("ReconstructionComparison.", 0) == 0)
-                {
-                    constexpr auto start = std::string_view("ReconstructionComparison.").size();
-                    const auto dot = key.find('.', start);
-                    if (dot == key.npos) continue;
-                    const auto id = Number(key.substr(start, dot - start));
-                    if (!id || *id < 1 || *id > UINT32_MAX || *id != std::floor(*id)) continue;
-                    auto& group = run.Reconstructions[unsigned(*id)];
-                    const auto name = key.substr(dot + 1);
-                    if (name == "Mode") group.Mode = value;
-                    else if (name == "Status") group.Status = value;
-                    else if (name == "Owner") group.Owner = value;
-                    else if (name == "SkippedBudget" || name == "UnavailablePreset")
-                    {
-                        const auto split = value.find(' ');
-                        group.Skipped.push_back(DisplayValue("Render.Upscaler.Provider", value.substr(0, split)) +
-                            (split == value.npos ? std::string{} : value.substr(split)) +
-                            (name == "SkippedBudget" ? " / budget" : " / unavailable"));
-                    }
-                    else if (name == "Participant")
-                    {
-                        const auto split = value.find(' ');
-                        const auto trial = value.substr(0, split);
-                        group.Participants.push_back(trial);
-                        if (split != value.npos) run.ReconstructionTrials[trial]["Render.Upscaler.Provider"] = value.substr(split + 1);
-                    }
-                    else if (name == "WinningTrial") group.Winner = value;
-                }
-                else if (key == "MinimumFps") run.MinimumFps = Number(value);
-                else if (key == "RouteId") run.RouteId = value;
-                else if (key == "FinalStatus") run.FinalStatus = value;
-                else if (key == "SelectedImage") run.SelectedImage = value;
-                else if (key == "StopReason") run.StopReason = value;
-                else if (key == "FastestMask")
-                {
-                    const auto mask = Number(value);
-                    if (mask && *mask >= 0 && *mask <= UINT32_MAX && *mask == std::floor(*mask))
-                        run.FinalMask = std::to_string(uint32_t(*mask));
-                }
-                else if (key.rfind("Before.", 0) == 0) run.Before[ReportSettingName(key.substr(7))] = value;
-                else if (key.rfind("MaskBit", 0) == 0) run.MaskBits[key.substr(7)] = ReportSettingName(value);
-                else if (key.rfind("Trial.", 0) == 0)
-                {
-                    auto dot = key.find('.', 6);
-                    if (dot == key.npos) continue;
-                    const auto id = key.substr(6, dot - 6);
-                    const auto field = key.substr(dot + 1);
-                    if (field == "LastPassCSV") run.TrialPasses[id] = value;
-                    if (run.Mode == "Manual" && field == "ReconstructionFallback")
-                        run.ManualReconstructionFallback = value;
-                    if (field == "ReconstructionComparison") run.ReconstructionTrials.try_emplace(id);
-                    if (field == "Scope" && value == "image mode discovery")
-                    {
-                        discoveryTrials.push_back(id);
-                        run.ReconstructionTrials.try_emplace(id);
-                    }
-                    if (const auto trial = run.ReconstructionTrials.find(id); trial != run.ReconstructionTrials.end())
-                        trial->second[field] = value;
-                }
-                else if (key.rfind("Native.", 0) == 0 || key.rfind("Upscaled.", 0) == 0)
-                {
-                    const bool upscaled = key.front() == 'U';
-                    const auto prefix = (upscaled ? "Upscaled." : "Native.") + run.Profile + ".";
-                    if (key.rfind(prefix, 0) != 0) continue;
-                    const auto field = key.substr(prefix.size());
-                    auto& winner = run.Winners[upscaled];
-                    const bool splitPlacement = field.rfind("SingleGPU.", 0) == 0 || field.rfind("MultiGPU.", 0) == 0;
-                    auto& placement = splitPlacement ? winner.Placements[field.front() == 'M'] : static_cast<PlacementResult&>(winner);
-                    const auto key = splitPlacement ? field.substr(field.find('.') + 1) : field;
-                    if (!splitPlacement && key == "ImprovedSetting") winner.Improvements.push_back(value);
-                    else if (key == "Technique")
-                    {
-                        const auto split = value.find('=');
-                        if (split != value.npos) placement.Techniques[value.substr(0, split)] = value.substr(split + 1);
-                    }
-                    else if (const auto dot = key.rfind('.'); dot != key.npos && key.compare(dot, key.npos, ".EffectiveOwner") == 0)
-                    {
-                        const auto& label = Value(adapterLabels, value);
-                        placement.GpuSettings[ReportSettingName(key.substr(0, dot))] = label.empty() ? value : label;
-                    }
-                    else if (dot != key.npos && key.compare(dot, key.npos, ".Effective") == 0)
-                        placement.GpuSettings[ReportSettingName(key.substr(0, dot))] = value;
-                    else if (!splitPlacement && key.rfind("Preset.", 0) == 0) winner.Settings[ReportSettingName(key.substr(7))] = value;
-                    else if (key.find('.') == key.npos) placement.Fields[key] = value;
-                }
-                else ReadSetting(run.Settings, key, value);
-            }
-            else if (csv.Get("type") == "result")
-            {
-                run.FinalMask = csv.Get("mask");
-                run.StopReason = csv.Get("status");
-            }
-            else if (csv.Get("type") == "frame") inlineFrames = true;
-            else if (csv.Get("type") == "summary")
-            {
-                if (inlineFrames && csv.Get("status") == "completed")
-                    appendPass(file, "Pass " + std::to_string(run.Passes.size() + 1), inlineOffset);
-                inlineFrames = false;
-                inlineOffset = csv.Position();
-            }
-            else if (key == "PassCSV" && csv.Get("type") == "pass" && csv.Get("status") == "completed")
-            {
-                const auto relative = fs::u8path(value);
-                if (relative.parent_path() != file.stem()) continue;
-                appendPass(file.parent_path() / relative, relative.stem().string(), -1);
-            }
-        }
-        for (const auto& id : discoveryTrials)
-        {
-            auto& fields = run.ReconstructionTrials.at(id);
-            constexpr auto quality = "Render.Upscaler.Quality";
-            // Earlier reports kept discovery details in the trial CSV.
-            const bool needsDetails = Value(fields, quality).empty() || fields.find("ReconstructionFrameVerified") == fields.end();
-            if (needsDetails && !id.empty() && id.find_first_not_of("0123456789") == id.npos)
-            {
-                CsvReader trial(file.parent_path() / file.stem() / ("trial-" + id + ".csv"));
-                const auto prefix = "Trial." + id + ".";
-                while (trial.Next(true))
-                {
-                    const auto& key = trial.Get("name");
-                    if (trial.Get("type") == "config" && key.rfind(prefix, 0) == 0)
-                        fields.try_emplace(key.substr(prefix.size()), trial.Get("value"));
-                }
-                if (Value(fields, "Source") == "query effective reconstruction size" && Value(fields, "RequestedPostDevice").empty())
-                    fields["RequestedPostDevice"] = Value(adapterLabels, "-1");
-            }
-            const auto& device = Value(fields, "RequestedPostDevice");
-            const auto& preset = Value(fields, quality);
-            auto& group = run.ReconstructionDiscovery[{device, preset}];
-            group.Mode = (device.empty() ? "Post device unavailable" : device) + " / " +
-                (preset.empty() ? "Mode unavailable" : DisplayValue(quality, preset));
-            group.Participants.push_back(id);
-        }
-        for (auto& entry : run.ReconstructionDiscovery)
-        {
-            auto& group = entry.second;
-            const auto verified = std::count_if(group.Participants.begin(), group.Participants.end(), [&](const auto& id) {
-                const auto& fields = run.ReconstructionTrials.at(id);
-                if (const auto flag = fields.find("ReconstructionFrameVerified"); flag != fields.end())
-                    return flag->second == "true";
-                const auto& status = Value(fields, "Status");
-                return status == "available" || status == "working frame";
-            });
-            group.Status = std::to_string(verified) + " of " + std::to_string(group.Participants.size()) + " verified";
-        }
-        if (run.Passes.empty() && run.Winners[0].Fields.empty() && run.Winners[1].Fields.empty() &&
-            run.FinalStatus.empty() && run.ReconstructionDiscovery.empty()) continue;
-        if (run.DisplayMode.empty()) run.DisplayMode = run.Profile.empty() ? run.Mode : run.Profile + " search";
-        // Older searches changed resolution between trials. Show the chosen image's output
-        // only when the winner is identifiable in this report.
-        const auto& native = run.Winners[0].Fields;
-        const auto& upscaled = run.Winners[1].Fields;
-        const Settings* selected = nullptr;
-        if (run.SelectedImage == "Native" || (run.SelectedImage.empty() && Value(upscaled, "Trial").empty()))
-            selected = &native;
-        else if (run.SelectedImage == "Upscaled" || (run.SelectedImage.empty() && Value(native, "Trial").empty()))
-            selected = &upscaled;
-        if (selected && !Value(*selected, "Trial").empty())
-        {
-            run.SummaryFps = Number(Value(*selected, "FPS"));
-            if (run.Output.empty()) run.Output = Value(*selected, "Output");
-        }
-        run.Timestamp = file.stem().string();
-        // The writer places system_clock ticks after the bistro- prefix in each run ID.
-        const auto stem = file.stem().string();
-        const auto dash = stem.find('-', 7);
+        run.Id = data.Id;
+        run.PresetAnchor = fs::u8path(data.PresetAnchor);
+        run.SaveSeconds = data.SaveSeconds;
+        run.Elapsed = data.ElapsedSeconds;
+        ReadRunFields(run, data);
+        const auto map = std::find_if(std::begin(BistroRun::Maps), std::end(BistroRun::Maps),
+            [&](const auto& entry) { return run.MapId == entry.Id; });
+        run.MapName = map == std::end(BistroRun::Maps) ? run.MapId : map->Name;
+        run.Timestamp = run.Id;
+        const auto dash = run.Id.find('-');
         long long ticks{};
-        if (dash != stem.npos && std::from_chars(stem.data() + 7, stem.data() + dash, ticks).ec == std::errc{})
+        if (dash != run.Id.npos && std::from_chars(run.Id.data(), run.Id.data() + dash, ticks).ec == std::errc{})
         {
-            using Clock = std::chrono::system_clock;
-            auto t = Clock::to_time_t(Clock::time_point(Clock::duration(ticks)));
+            const auto time = std::chrono::system_clock::to_time_t(
+                std::chrono::system_clock::time_point(std::chrono::system_clock::duration(ticks)));
             std::tm local{};
             char date[32];
-            if (localtime_s(&local, &t) == 0 && std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local))
+            if (localtime_s(&local, &time) == 0 && std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local))
                 run.Timestamp = date;
         }
-        run.Adapters = std::move(adapterLabels);
-        run.MapName = "Archived run";
-        if (!run.MapId.empty())
-        {
-            const auto found = std::find_if(std::begin(BistroRun::Maps), std::end(BistroRun::Maps),
-                [&](const auto& map) { return run.MapId == map.Id; });
-            run.MapName = found == std::end(BistroRun::Maps) ? run.MapId : found->Name;
-        }
-        if (run.Output.empty()) run.Output = Value(run.Settings, "Render.Display.OutputResolution");
         run.Label = run.MapName + " / " + run.DisplayMode + "  |  " + run.Timestamp;
         if (!run.FinalStatus.empty()) run.Label += "  |  " + run.FinalStatus;
+        run.Passes.reserve(data.Passes.size());
+        for (const auto& source : data.Passes)
+        {
+            Pass pass{};
+            pass.Id = source.Id;
+            pass.Status = source.Status;
+            pass.Mode = PassModeName(source.Mode);
+            pass.Label = "Pass " + std::to_string(run.Passes.size() + 1);
+            for (const auto& [key, value] : source.Fields)
+            {
+                ReadSetting(pass.Settings, key, value);
+                if (key == "EffectivePostDevice" || key == "PrimaryAdapter" || key == "Source")
+                    pass.Settings[key] = value;
+            }
+            auto purpose = Value(pass.Settings, "Source");
+            if (purpose.empty()) purpose = source.Stage;
+            if (!purpose.empty()) pass.Label += " / " + purpose;
+            if (!source.Section.empty() && source.Section != purpose) pass.Label += " / " + source.Section;
+            const auto& provider = Value(pass.Settings, "Render.Upscaler.EffectiveProvider");
+            if (!provider.empty())
+                pass.Label += provider == "0" ? " / Native" : " / " + DisplayValue("Render.Upscaler.EffectiveProvider", provider);
+            const auto& post = Value(pass.Settings, "EffectivePostDevice");
+            const auto& primary = Value(pass.Settings, "PrimaryAdapter");
+            const auto& adapter = !post.empty() ? post : !primary.empty() ? primary : Value(run.Settings, "PrimaryAdapter");
+            if (!adapter.empty()) pass.Label += " / " + adapter;
+            if (source.Partial) pass.Label += " / partial";
+            if (source.Status != "completed") pass.Label += " / " + source.Status;
+            pass.Range = {source.Begin, source.End, source.Section};
+            pass.Frames = source.Present.Count;
+            if (source.Present.Mean > 0) pass.Timing = {1000. / source.Present.Mean, source.Present.P95};
+            pass.CpuMeanMs = source.Cpu.Count ? source.Cpu.Mean : -1;
+            pass.CpuP95Ms = source.Cpu.Count ? source.Cpu.P95 : -1;
+            pass.Mask = source.Mask;
+            pass.AfterRender = source.Mode == BistroBenchmarkData::RunMode::Async;
+            run.Passes.push_back(std::move(pass));
+        }
+        if (run.Mode == "Manual" && !run.Passes.empty())
+        {
+            const auto& pass = run.Passes[run.DisplayPass()];
+            if (pass.Status == "completed" && pass.Timing.Fps > 0) run.SummaryFps = pass.Timing.Fps;
+        }
         _runs.push_back(std::move(run));
     }
-    if (ec && ec != std::errc::no_such_file_or_directory) _notice = ec.message();
-    std::sort(_runs.begin(), _runs.end(),
-              [](const Run &a, const Run &b) { return a.Path.filename() > b.Path.filename(); });
-    _filterOptions = {};
-    for (const auto& run : _runs)
+    for (int r = 0; r < int(_runs.size()); ++r)
     {
+        const auto& run = _runs[r];
         _filterOptions[0].push_back(run.MapName);
         _filterOptions[1].push_back(run.DisplayMode);
         if (!run.Output.empty()) _filterOptions[2].push_back(run.Output);
+        for (int p = 0; p < int(run.Passes.size()); ++p)
+            _passLocations.emplace(run.Passes[p].Id, std::pair{r, p});
     }
     for (auto& options : _filterOptions)
     {
         std::sort(options.begin(), options.end());
         options.erase(std::unique(options.begin(), options.end()), options.end());
     }
-    // A saved reference can link to a trial that reused the full route of another profile.
-    std::map<fs::path, const Run*> reports;
-    std::map<fs::path, std::pair<int, int>> fullPasses;
-    for (int r = 0; r < int(_runs.size()); ++r)
+    for (auto& run : _runs) LinkWinners(run);
+    for (auto& selection : _selected)
     {
-        const auto& run = _runs[r];
-        reports.emplace(run.Path, &run);
-        for (int p = 0; p < int(run.Passes.size()); ++p)
-            if (run.Passes[p].Range.Section == "Full route") fullPasses.emplace(run.Passes[p].Path, std::pair{r, p});
-    }
-    for (auto& run : _runs)
-        for (auto& winner : run.Winners)
+        const auto id = selection.PassId;
+        const auto runId = selection.RunId;
+        const auto pass = _passLocations.find(id);
+        if (pass != _passLocations.end())
+            Select(selection, pass->second.first, pass->second.second);
+        else
         {
-            if (winner.Confirmed())
-            {
-                winner.Settings["Render.Display.OutputResolution"] = Value(winner.Fields, "Output");
-                winner.Settings["Render.Display.InternalResolution"] = Value(winner.Fields, "Render");
-                winner.Settings["Render.Upscaler.EffectiveProvider"] = Value(winner.Fields, "Provider");
-            }
-            for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
-            {
-                result->RunIndex = result->PassIndex = -1;
-                if (!result->Confirmed()) continue;
-                const auto& source = Value(result->Fields, "CSV");
-                const auto path = source.empty() ? run.Path : (run.Path.parent_path() / fs::u8path(source)).lexically_normal();
-                const auto report = reports.find(path);
-                if (report == reports.end()) continue;
-                const auto& ref = Value(report->second->TrialPasses, Value(result->Fields, "Trial"));
-                if (ref.empty()) continue;
-                const auto pass = fullPasses.find((path.parent_path() / fs::u8path(ref)).lexically_normal());
-                if (pass != fullPasses.end()) std::tie(result->RunIndex, result->PassIndex) = pass->second;
-            }
+            const auto run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) { return entry.Id == runId; });
+            Select(selection, run == _runs.end() ? -1 : int(run - _runs.begin()), -1);
+            selection.PassId = id;
+            selection.RunId = runId;
+            if (id) selection.Error = "The selected pass is no longer in the benchmark history.";
         }
-    _placementPasses = {};
-    _lastPass = {};
-    _openError.clear();
-    _loadComparison = true;
-    for (int i = 0; i < 2; ++i)
-    {
-        int r = _runs.empty() || (i == 1 && _comparisonBChosen) ? -1 : std::min(i, int(_runs.size()) - 1);
-        int p = r < 0 ? -1 : int(_runs[r].Passes.size()) - 1;
-        if (i && r == 0 && p > 0) --p;
-        for (int j = 0; j < int(_runs.size()); ++j)
-            for (int k = 0; k < int(_runs[j].Passes.size()); ++k)
-                if (_runs[j].Passes[k].Path == previous[i].first && _runs[j].Passes[k].InlineOffset == previous[i].second)
-                {
-                    r = j;
-                    p = k;
-                }
-        _selected[i] = {};
-        _selected[i].RunIndex = r;
-        _selected[i].PassIndex = p;
     }
+    _historyReadMs = MillisecondsSince(started);
+    _historyDrawPending = true;
 }
 
 namespace
@@ -881,126 +858,129 @@ void ForEachBucketExtrema(Iterator first, Iterator last, Bucket bucket, Emit emi
 }
 }
 
-void BistroComparePanel::Select(Selection &s, int run, int pass)
+void BistroComparePanel::Select(Selection& selection, int run, int pass)
 {
-    s = {};
-    s.RunIndex = run;
-    s.PassIndex = pass;
-    if (run < 0 || pass < 0) return;
-    const auto &r = _runs[run];
-    s.Settings = r.Settings;
-    if (!r.MapId.empty()) s.Settings["MapId"] = r.MapId;
-    if (!r.RouteId.empty()) s.Settings["RouteId"] = r.RouteId;
-    s.Mode = r.Mode;
-    const auto& measured = r.Passes[pass];
-    s.Range = measured.Range;
-    s.AfterRender = r.AfterRender;
-    const auto& path = measured.Path;
-    CsvReader csv(path);
-    if (measured.InlineOffset >= 0) csv.Seek(measured.InlineOffset);
-    std::string trial;
-    bool complete = false;
-    std::vector<double> intervals;
-    double sum = 0;
-    while (csv.Next())
+    selection = {};
+    selection.RunIndex = run;
+    selection.PassIndex = pass;
+    if (run < 0)
     {
-        if (csv.Get("type") == "frame")
-        {
-            auto t = Number(csv.Get("route_seconds")), ms = Number(csv.Get("frame_interval_ms"));
-            if (!t || !ms || *ms <= 0 || (!s.Samples.empty() && *t < s.Samples.back().RouteSeconds))
-            {
-                s.Error = "Invalid frame samples in " + path.filename().string();
-                return;
-            }
-            size_t number{};
-            const auto& index = csv.Get("frame");
-            const auto parsed = std::from_chars(index.data(), index.data() + index.size(), number);
-            if (parsed.ec != std::errc{} || parsed.ptr != index.data() + index.size()) number = s.Samples.size() + 1;
-            s.Samples.push_back({*t, *ms, Number(csv.Get("frame_ms")).value_or(-1), number, csv.Get("section")});
-            intervals.push_back(*ms);
-            sum += *ms;
-            s.MaxMs = std::max(s.MaxMs, *ms);
-            s.MaxFps = std::max(s.MaxFps, 1000 / *ms);
-        }
-        else if (csv.Get("name") == "RunMode")
-            s.Mode = csv.Get("value");
-        else if (csv.Get("name") == "TrialCSV")
-            trial = csv.Get("value");
-        else if (csv.Get("type") == "summary" && !s.Samples.empty())
-        {
-            s.ScopeMeanMs = Number(csv.Get("mean_ms")).value_or(-1);
-            s.ScopeP95Ms = Number(csv.Get("p95_ms")).value_or(-1);
-            if (measured.InlineOffset >= 0)
-            {
-                complete = csv.Get("status") == "completed";
-                break;
-            }
-        }
-        else if (csv.Get("type") == "pass" && csv.Get("status") == "completed")
-            complete = true;
-    }
-    if (!complete || intervals.empty())
-    {
-        s.Error = "Missing or incomplete pass CSV: " + path.filename().string();
+        selection.Error = "Choose a recorded run.";
         return;
     }
-    if (!trial.empty() && fs::u8path(trial).filename() == fs::u8path(trial))
+    const auto& r = _runs[run];
+    selection.RunId = r.Id;
+    if (pass < 0)
     {
-        CsvReader config(path.parent_path() / fs::u8path(trial));
-        while (config.Next())
+        selection.Error = "This result has no recorded pass.";
+        return;
+    }
+    const auto& measured = r.Passes[pass];
+    selection.PassId = measured.Id;
+    selection.Mode = measured.Mode;
+    selection.Status = measured.Status;
+    selection.Range = measured.Range;
+    selection.AfterRender = measured.AfterRender;
+    selection.FrameCount = measured.Frames;
+    selection.Timing = measured.Timing;
+    selection.ScopeMeanMs = measured.CpuMeanMs;
+    selection.ScopeP95Ms = measured.CpuP95Ms;
+    for (const auto* key : {"RouteVersion", "RouteSeconds", "PaintingHoldSeconds", "WarmupSeconds", "MeasurementVersion"})
+        if (const auto& value = Value(r.Settings, key); !value.empty())
+            selection.Settings[key] = value;
+    selection.Settings["MapId"] = r.MapId;
+    selection.Settings["RouteId"] = r.RouteId;
+    if (!measured.Frames)
+        selection.Error = "No frame trace was recorded for this pass (" + measured.Status + ").";
+    for (const auto& [name, value] : measured.Settings)
+        if (name != "RouteSeconds" && name != "WarmupSeconds") ReadSetting(selection.Settings, name, value);
+}
+
+void BistroComparePanel::LoadPassDetails(Selection& selection)
+{
+    if (selection.DetailsLoaded || !selection.PassId || selection.PassIndex < 0) return;
+    selection.DetailsLoaded = true;
+    try
+    {
+        for (const auto& [name, value] : BistroBenchmarkData::LoadPassDetails(ResultsRoot(), selection.PassId))
         {
-            const auto &key = config.Get("name");
-            const auto dot = key.find('.', 6);
-            if (key.rfind("Trial.", 0) != 0 || dot == key.npos) continue;
-            const auto name = key.substr(dot + 1);
-            const auto& value = config.Get("value");
-            ReadSetting(s.Settings, name, value);
-            if (s.Range.Section != "Full route") continue;
+            if (name == "PreparationSeconds") selection.PreparationSeconds = Number(value);
+            else if (name == "WarmupSeconds") selection.WarmupSeconds = Number(value);
+            else if (name == "RouteSeconds") selection.RouteSeconds = Number(value);
+            else if (name == "ReplayScene") selection.ReplayScene = value;
+            else ReadSetting(selection.Settings, name, value);
             if (name == "ActiveTechniqueLevel")
             {
                 const auto split = value.find('=');
-                if (split != value.npos) s.Observed.Techniques[value.substr(0, split)] = value.substr(split + 1);
+                if (split != value.npos) selection.Observed.Techniques[value.substr(0, split)] = value.substr(split + 1);
             }
             else if ((name.size() >= 7 && name.compare(name.size() - 7, 7, "Adapter") == 0) ||
                 name == "Skinning" || name.rfind("Probe ", 0) == 0 || name.rfind("Local shadow page ", 0) == 0 ||
                 name.rfind("CSM ", 0) == 0)
             {
-                // The route may visit the same technique on several physical adapters.
                 if (value.empty() || value.front() != '[') continue;
-                auto& owners = s.Observed.GpuSettings[name];
+                auto& owners = selection.Observed.GpuSettings[name];
                 if (!owners.empty()) owners += ", ";
                 owners += value;
             }
         }
-    }
-    if (r.Mode == "Async")
-    {
-        unsigned mask{};
-        const auto& encoded = r.Passes[pass].Mask;
-        if (std::from_chars(encoded.data(), encoded.data() + encoded.size(), mask).ec == std::errc{})
+        if (selection.Mode == "Async")
+        {
+            const auto& run = _runs[selection.RunIndex];
+            const auto mask = run.Passes[selection.PassIndex].Mask;
             for (unsigned bit = 0; bit < 32; ++bit)
-            {
-                const auto& name = Value(r.MaskBits, std::to_string(bit));
-                if (!name.empty()) s.Settings[name] = mask & (1u << bit) ? "true" : "false";
-            }
+                if (const auto& name = Value(run.MaskBits, std::to_string(bit)); !name.empty())
+                    selection.Settings[name] = mask & (1u << bit) ? "true" : "false";
+        }
     }
-    s.Timing.Fps = 1000 * intervals.size() / sum;
-    const auto p95 = intervals.begin() + (intervals.size() * 95 - 1) / 100;
-    std::nth_element(intervals.begin(), p95, intervals.end());
-    s.Timing.P95 = *p95;
-    // Keep local extrema in chronological order for rendering, raw samples for the cursor.
-    const double start = s.Samples.front().RouteSeconds;
-    const double span = std::max(.001, s.Samples.back().RouteSeconds - start);
-    const auto bin = [&](const auto& sample) { return int(512 * (sample.RouteSeconds - start) / span); };
-    ForEachBucketExtrema(s.Samples.begin(), s.Samples.end(), bin,
-        [&](auto it) { s.Trace.push_back(size_t(it - s.Samples.begin())); });
+    catch (const std::exception& e) { selection.DetailsError = e.what(); }
+}
+
+void BistroComparePanel::LoadTrace(Selection& s)
+{
+    if (s.TraceLoaded || !s.FrameCount || !s.Error.empty()) return;
+    s.TraceLoaded = true;
+    try
+    {
+        auto frames = BistroBenchmarkData::LoadTrace(ResultsRoot(), s.PassId);
+        _traceRowsRead += frames.size();
+        if (frames.size() != s.FrameCount)
+        {
+            s.Error = "The stored trace is missing frames for pass " + std::to_string(s.PassId) + ".";
+            return;
+        }
+        s.Samples.reserve(frames.size());
+        for (auto& frame : frames)
+        {
+            if (!std::isfinite(frame.RouteSeconds) || !std::isfinite(frame.IntervalMs) || frame.IntervalMs <= 0 ||
+                (!s.Samples.empty() && frame.RouteSeconds < s.Samples.back().RouteSeconds))
+            {
+                s.Samples.clear();
+                s.Error = "Invalid frame timing in pass " + std::to_string(s.PassId) + ".";
+                return;
+            }
+            s.MaxMs = std::max(s.MaxMs, frame.IntervalMs);
+            s.MaxFps = std::max(s.MaxFps, 1000 / frame.IntervalMs);
+            s.Samples.push_back({frame.RouteSeconds, frame.IntervalMs, frame.CpuMs, frame.Number, std::move(frame.Section)});
+        }
+        const double start = s.Samples.front().RouteSeconds;
+        const double span = std::max(.001, s.Samples.back().RouteSeconds - start);
+        const auto bin = [&](const auto& sample) { return int(512 * (sample.RouteSeconds - start) / span); };
+        ForEachBucketExtrema(s.Samples.begin(), s.Samples.end(), bin,
+            [&](auto it) { s.Trace.push_back(size_t(it - s.Samples.begin())); });
+    }
+    catch (const std::exception& e)
+    {
+        s.Samples.clear();
+        s.Error = e.what();
+    }
 }
 
 namespace
 {
 constexpr float LineSampleWidthEm = 1.65f;
 
-enum class ChartIcon { Expand, ZoomIn, ZoomOut, Reset, Help, Close, History, Folder };
+enum class ChartIcon { Expand, ZoomIn, ZoomOut, Reset, Help, Close, History };
 
 bool ChartButton(const char* label, ChartIcon icon, float size = 0.f)
 {
@@ -1056,14 +1036,6 @@ bool ChartButton(const char* label, ChartIcon icon, float size = 0.f)
         draw->AddLine({center.x - radius, center.y - radius}, {center.x + radius, center.y + radius}, color, stroke);
         draw->AddLine({center.x - radius, center.y + radius}, {center.x + radius, center.y - radius}, color, stroke);
     }
-    else if (icon == ChartIcon::Folder)
-    {
-        const float x = center.x, y = center.y;
-        const ImVec2 outline[]{{x - .25f * size, y + .17f * size}, {x - .25f * size, y - .17f * size},
-            {x - .04f * size, y - .17f * size}, {x + .035f * size, y - .09f * size},
-            {x + .25f * size, y - .09f * size}, {x + .25f * size, y + .17f * size}};
-        draw->AddPolyline(outline, 6, color, ImDrawFlags_Closed, stroke);
-    }
     else
     {
         const ImVec2 left{center.x - .26f * size, center.y - .19f * size};
@@ -1118,7 +1090,7 @@ void BistroComparePanel::DrawSelection(Selection &s, size_t index)
     const auto previous = std::pair{s.RunIndex, s.PassIndex};
     ImGui::PushID(int(index));
     DrawSeriesLabel(index, index ? "Comparison" : "Reference");
-    if (!s.Samples.empty() && s.Error.empty())
+    if (s.PassIndex >= 0)
     {
         RightAlignAfterItem(ImGui::CalcTextSize("Details").x + 2.f * ImGui::GetStyle().FramePadding.x);
         if (ImGui::Button("Details")) ImGui::OpenPopup("Pass details");
@@ -1131,8 +1103,8 @@ void BistroComparePanel::DrawSelection(Selection &s, size_t index)
         {
             ImGui::PushID(i);
             if (ImGui::Selectable(_runs[i].Label.c_str(), r == i) && r != i)
-                Select(s, i, int(_runs[i].Passes.size()) - 1);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", _runs[i].Path.u8string().c_str());
+                Select(s, i, _runs[i].DisplayPass());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", _runs[i].Id.c_str());
             ImGui::PopID();
         }
         ImGui::EndCombo();
@@ -1142,15 +1114,22 @@ void BistroComparePanel::DrawSelection(Selection &s, size_t index)
     {
         const auto &passes = _runs[r].Passes;
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo("##pass", s.PassIndex < 0 ? "No completed pass" : passes[s.PassIndex].Label.c_str()))
+        if (ImGui::BeginCombo("##pass", s.PassIndex < 0 ? "Choose a pass" : passes[s.PassIndex].Label.c_str()))
         {
             for (int i = int(passes.size()) - 1; i >= 0; --i)
+                {
+                ImGui::PushID(i);
                 if (ImGui::Selectable(passes[i].Label.c_str(), s.PassIndex == i) && s.PassIndex != i) Select(s, r, i);
+                ImGui::PopID();
+            }
             ImGui::EndCombo();
         }
-        if (s.PassIndex >= 0 && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", passes[s.PassIndex].Path.u8string().c_str());
+        if (s.PassIndex >= 0 && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", passes[s.PassIndex].Label.c_str());
         if (ImGui::BeginPopup("Pass details"))
         {
+            LoadPassDetails(s);
+            ImGui::Text("Pass %lld  |  %zu frames", static_cast<long long>(s.PassId), s.FrameCount);
             const auto& output = Value(s.Settings, "Render.Display.OutputResolution");
             const auto& provider = Value(s.Settings, "Render.Upscaler.EffectiveProvider");
             if (!output.empty() || !provider.empty())
@@ -1169,17 +1148,22 @@ void BistroComparePanel::DrawSelection(Selection &s, size_t index)
         }
     }
     if (!s.Error.empty()) ImGui::TextWrapped("%s", s.Error.c_str());
-    if (index == 1 && previous != std::pair{s.RunIndex, s.PassIndex}) _comparisonBChosen = true;
+    if (previous != std::pair{s.RunIndex, s.PassIndex})
+    {
+        if (index == 1) _comparisonBChosen = true;
+        else if (!_comparisonBChosen) _loadComparison = true;
+    }
     ImGui::PopID();
 }
 
-BistroComparePanel::PlotLines BistroComparePanel::RunLines(const Winner* placement, const Selection& current,
-    std::array<Selection, 2>& cache)
+BistroComparePanel::PlotLines BistroComparePanel::RunLines(const Winner* placement, Selection& current)
 {
     PlotLines lines{};
     if (!placement || (placement->Placements[0].Fields.empty() && placement->Placements[1].Fields.empty()))
     {
-        if (!current.Samples.empty() && current.Error.empty()) lines[0] = {&current, current.Mode};
+        LoadTrace(current);
+        if (!current.Samples.empty()) lines[0] = {&current, current.Mode};
+        else lines[0].Label = current.Error;
         return lines;
     }
     for (size_t i = 0; i < lines.size(); ++i)
@@ -1192,15 +1176,21 @@ BistroComparePanel::PlotLines BistroComparePanel::RunLines(const Winner* placeme
             line.Label += " / no confirmed full-route pass";
             continue;
         }
-        const Selection* data = &current;
+        Selection* data = &current;
         if (current.RunIndex != result.RunIndex || current.PassIndex != result.PassIndex)
         {
-            auto& saved = cache[i];
+            auto& saved = _placementPasses[i];
             if (saved.RunIndex != result.RunIndex || saved.PassIndex != result.PassIndex)
                 Select(saved, result.RunIndex, result.PassIndex);
             data = &saved;
         }
-        if (data->Samples.empty() || !data->Error.empty())
+        if (result.PassIndex < 0)
+        {
+            line.Label += " / confirmed pass unavailable";
+            continue;
+        }
+        LoadTrace(*data);
+        if (data->Samples.empty())
             line.Label += " / " + (data->Error.empty() ? std::string("frame trace unavailable") : data->Error);
         else
             line.Data = data;
@@ -1242,50 +1232,86 @@ void BistroComparePanel::PlotView::ZoomTime(double factor)
     FitY = true;
 }
 
-bool BistroComparePanel::ComparableFrames(const PlotLines& lines)
+bool BistroComparePanel::ComparableFrames(const Selection& a, const Selection& b)
 {
-    if (!lines[0].Data || !lines[1].Data) return false;
-    const auto& a = *lines[0].Data;
-    const auto& b = *lines[1].Data;
     const auto matches = [&](const char* key) {
         const auto& value = Value(a.Settings, key);
         return !value.empty() && value == Value(b.Settings, key);
     };
     return matches("MapId") && matches("RouteId") && matches("RouteVersion") &&
-        Number(Value(a.Settings, "RouteSeconds")).value_or(-1) > 0 &&
-        Number(Value(a.Settings, "RouteSeconds")) == Number(Value(b.Settings, "RouteSeconds")) &&
-        Value(a.Settings, "PaintingHoldSeconds") == Value(b.Settings, "PaintingHoldSeconds") &&
+        matches("RouteSeconds") && matches("PaintingHoldSeconds") && matches("MeasurementVersion") &&
         !a.Range.Section.empty() && a.Range.Section == b.Range.Section &&
         a.Range.Begin >= 0 && a.Range.End > a.Range.Begin && a.Range.Begin == b.Range.Begin && a.Range.End == b.Range.End &&
-        a.AfterRender == b.AfterRender && matches("MeasurementVersion") && a.Mode != "Unknown" && b.Mode != "Unknown";
+        a.AfterRender == b.AfterRender;
+}
+
+bool BistroComparePanel::EquivalentWorkload(const Selection& a, const Selection& b)
+{
+    if (!ComparableFrames(a, b) || a.Status != "completed" || b.Status != "completed" ||
+        !a.DetailsLoaded || !b.DetailsLoaded || !a.DetailsError.empty() || !b.DetailsError.empty() ||
+        a.Observed.Techniques != b.Observed.Techniques || a.RunId != b.RunId ||
+        a.ReplayScene.empty() || a.ReplayScene != b.ReplayScene) return false;
+    const auto localShadowsOff = [](const Selection& pass) {
+        constexpr auto faceOff = GetLocalShadowProfile(GDX12LocalShadowLevel::Off).Face;
+        const auto& technique = BistroPlacement::Techniques[BistroPlacement::LocalShadowQuality];
+        const auto resolution = Number(Value(pass.Settings, "Render.Shadows.Local.Resolution"));
+        return resolution && *resolution == faceOff && pass.Observed.Techniques.count(technique.Pass) == 0;
+    };
+    if (!localShadowsOff(a) || !localShadowsOff(b)) return false;
+    for (const auto* key : {"Render.Display.OutputResolution", "Render.Display.InternalResolution",
+        "Render.Upscaler.EffectiveProvider", "Render.Upscaler.EffectiveQuality", "Render.FrameGeneration.EffectiveProvider"})
+        if (Value(a.Settings, key).empty() || Value(a.Settings, key) != Value(b.Settings, key)) return false;
+    const auto workload = [](std::string_view key) {
+        constexpr std::string_view queue = ".AsyncCompute";
+        return key.rfind("App.Benchmark.", 0) != 0 &&
+            (key.size() < queue.size() || key.substr(key.size() - queue.size()) != queue);
+    };
+    const auto matches = [&](const Values& left, const Values& right) {
+        for (const auto& [key, value] : left)
+            if (workload(key) && (!right.count(key) || Value(right, key) != value)) return false;
+        return true;
+    };
+    return matches(a.Settings, b.Settings) && matches(b.Settings, a.Settings);
 }
 
 BistroComparePanel::Selection BistroComparePanel::SuggestComparison(const Selection& reference)
 {
-    if (reference.RunIndex < 0 || reference.Samples.empty() || !reference.Error.empty()) return {};
+    if (reference.RunIndex < 0 || !reference.PassId || !reference.FrameCount || !reference.Error.empty()) return {};
     for (int offset = 0; offset < int(_runs.size()); ++offset)
     {
         const int index = (reference.RunIndex + offset) % int(_runs.size());
         const auto& run = _runs[index];
-        if (run.MapId != Value(reference.Settings, "MapId") || run.RouteId != Value(reference.Settings, "RouteId") ||
-            run.AfterRender != reference.AfterRender) continue;
+        if (run.MapId != Value(reference.Settings, "MapId") || run.RouteId != Value(reference.Settings, "RouteId")) continue;
         for (int pass = int(run.Passes.size()) - 1; pass >= 0; --pass)
         {
-            if (index == reference.RunIndex && pass == reference.PassIndex) continue;
-            const auto& range = run.Passes[pass].Range;
-            if (range.Begin != reference.Range.Begin || range.End != reference.Range.End || range.Section != reference.Range.Section)
-                continue;
+            const auto& entry = run.Passes[pass];
+            if (entry.Id == reference.PassId || !entry.Frames || entry.Status != "completed") continue;
             Selection other;
             Select(other, index, pass);
-            if (!other.Samples.empty() && other.Error.empty() &&
-                ComparableFrames({PlotLine{&reference, {}}, PlotLine{&other, {}}}))
-                return other;
+            if (ComparableFrames(reference, other)) return other;
         }
     }
     return {};
 }
 
-void BistroComparePanel::DrawPlot(const PlotLines& lines, bool& fps, double target, bool comparable)
+void BistroComparePanel::DrawPlots(const PlotLines& lines, bool& fps, double target)
+{
+    const bool pair = lines[0].Data && lines[1].Data;
+    if (!pair || ComparableFrames(*lines[0].Data, *lines[1].Data))
+    {
+        DrawPlot(lines, fps, target);
+        return;
+    }
+    ImGui::TextWrapped("A shared chart requires matching routes, windows and timing protocols.");
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        ImGui::PushID(int(i));
+        DrawPlot({PlotLine{lines[i].Data, (i == 0 ? "A / " : "B / ") + lines[i].Label}, {}}, fps, target);
+        ImGui::PopID();
+    }
+}
+
+void BistroComparePanel::DrawPlot(const PlotLines& lines, bool& fps, double target)
 {
     const bool hasTrace = lines[0].Data || lines[1].Data;
     if (!hasTrace)
@@ -1365,9 +1391,9 @@ void BistroComparePanel::DrawPlot(const PlotLines& lines, bool& fps, double targ
             const bool pair = lines[0].Data && lines[1].Data;
             const bool narrow = ImGui::GetContentRegionAvail().x < 30.f * margin;
             const int columns = pair && !narrow ? 4 : 2;
-            const float reserve = (narrow ? 11.f : 9.f) * margin + (pair && !comparable ? 2.f * margin : 0.f);
+            const float reserve = (narrow ? 11.f : 9.f) * margin;
             const auto samples = DrawFrameTraces(lines, fps, target, &_plotView, reserve);
-            DrawPlotInspector(lines, samples, _plotView, fps, comparable, columns);
+            DrawPlotInspector(lines, samples, _plotView, fps, columns);
             DrawPlotLegend(lines, fps, target);
         }
         ImGui::EndChild();
@@ -1684,7 +1710,7 @@ BistroComparePanel::PlotSamples BistroComparePanel::DrawFrameTraces(
 }
 
 void BistroComparePanel::DrawPlotInspector(const PlotLines& lines, const PlotSamples& samples, PlotView& view,
-    bool fps, bool comparable, int columns)
+    bool fps, int columns)
 {
     const bool pair = lines[0].Data && lines[1].Data;
     const auto value = [fps](const Selection::Sample& sample) { return fps ? 1000. / sample.IntervalMs : sample.IntervalMs; };
@@ -1706,7 +1732,7 @@ void BistroComparePanel::DrawPlotInspector(const PlotLines& lines, const PlotSam
         if (pair)
         {
             ImGui::TableNextColumn();
-            if (comparable && samples[0] && samples[1])
+            if (samples[0] && samples[1])
                 ImGui::Text("B - A   %+.3f %s", value(*samples[1]) - value(*samples[0]), unit);
             else ImGui::TextDisabled("B - A   --");
         }
@@ -1736,28 +1762,25 @@ void BistroComparePanel::DrawPlotInspector(const PlotLines& lines, const PlotSam
     ImGui::BeginDisabled(!view.Pinned);
     if (ImGui::Button("Follow pointer")) view.Pinned = false;
     ImGui::EndDisabled();
-    if (pair && !comparable)
-    {
-        BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(FrameDeltaNote).x);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextWrapped("%s", FrameDeltaNote);
-    }
 }
 
-void BistroComparePanel::UpdateHistory(const fs::path& latestCompleted, bool force)
+void BistroComparePanel::UpdateHistory(const fs::path& latestCompleted)
 {
-    if (force || !_indexed || latestCompleted != _latestCompleted)
+    if (_indexed && latestCompleted == _latestCompleted) return;
+    Refresh();
+    _indexed = true;
+    if (!latestCompleted.empty())
     {
-        Refresh(force);
-        _indexed = true;
-        if (!latestCompleted.empty() && latestCompleted != _latestCompleted)
+        const auto run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) {
+            return entry.PresetAnchor == latestCompleted;
+        });
+        if (run != _runs.end())
         {
-            _historyPath = latestCompleted;
-            _showComparison = false;
+            _historyRun = run->Id;
             _filters = {};
         }
-        _latestCompleted = latestCompleted;
     }
+    _latestCompleted = latestCompleted;
 }
 
 void BistroComparePanel::DrawComparedTimings(const FrameTiming& a, const FrameTiming& b, const char* left,
@@ -1869,23 +1892,11 @@ std::array<std::string, 8> BistroComparePanel::ReconstructionRow(const Run& run,
     };
     if (const auto check = Number(Value(fields, "SdkCheckSeconds"))) status += " / SDK check " + seconds(*check);
     else if (const auto wall = Number(Value(fields, "WallSeconds"))) status += " / " + seconds(*wall);
-    constexpr std::array<std::string_view, 3> timingFields{"PreparationSeconds", "WarmupSeconds", "RouteSeconds"};
-    constexpr std::array timingLabels{"Preparation", "Warmup", "Route"};
-    std::array<std::optional<double>, timingFields.size()> times{};
-    for (const auto& [name, value] : fields)
-        if (name.rfind("Window.", 0) == 0)
-        {
-            const auto field = std::string_view(name).substr(name.find_last_of('.') + 1);
-            const auto it = std::find(timingFields.begin(), timingFields.end(), field);
-            if (it != timingFields.end())
-                if (const auto time = Number(value))
-                {
-                    auto& total = times[std::distance(timingFields.begin(), it)];
-                    total = total.value_or(0.) + *time;
-                }
-        }
-    for (size_t i = 0; i < times.size(); ++i)
-        if (times[i]) status += " / " + std::string(timingLabels[i]) + " " + seconds(*times[i]);
+    if (const auto timing = run.ReconstructionTimes.find(id); timing != run.ReconstructionTimes.end())
+    {
+        const auto& [preparation, warmup, route] = timing->second;
+        status += " / Preparation " + seconds(preparation) + " / Warmup " + seconds(warmup) + " / Route " + seconds(route);
+    }
     const auto provider = [&](const char* key) {
         const auto& value = Value(fields, key);
         return value.empty() ? std::string{} : DisplayValue("Render.Upscaler.EffectiveProvider", value);
@@ -1913,8 +1924,16 @@ void BistroComparePanel::DrawPlacementComparison(const Winner& winner)
     ImGui::SeparatorText("Single GPU vs Multi-GPU");
     if (const auto& gpu = Value(winner.Fields, "Winner"); !gpu.empty())
         ImGui::Text("Winning placement   %s", gpu.c_str());
+    if (const auto& criterion = Value(winner.Fields, "RankingCriterion"); !criterion.empty())
+        ImGui::Text("Selection criterion   %s", criterion.c_str());
     const auto gain = Number(Value(winner.Fields, "SameImageFpsGainPct"));
-    if (gain) ImGui::Text("Same-image FPS change    %+.1f%%", *gain);
+    const auto& baseline = Value(winner.Fields, "SameImageBaselinePassId");
+    const bool sameImage = gain && !baseline.empty() && baseline == Value(single.Fields, "PassId");
+    if (gain)
+    {
+        ImGui::Text("Same-image FPS change    %+.1f%%", *gain);
+        if (!sameImage && !baseline.empty()) ImGui::TextDisabled("Compared with pass %s", baseline.c_str());
+    }
     if (!explanation.empty())
         ImGui::TextWrapped("%s", explanation.c_str());
     if (!Number(Value(multi.Fields, "FPS")))
@@ -1936,7 +1955,7 @@ void BistroComparePanel::DrawPlacementComparison(const Winner& winner)
         return FrameTiming{Number(Value(measured.Fields, "FPS")).value_or(-1.),
             Number(Value(measured.Fields, "P95ms")).value_or(-1.)};
     };
-    DrawComparedTimings(timing(single), timing(multi), "A / Single GPU", "B / Multi-GPU", gain.has_value());
+    DrawComparedTimings(timing(single), timing(multi), "A / Single GPU", "B / Multi-GPU", sameImage);
     if (BeginComparisonTable("Placement results", left, "Configuration", right))
     {
         for (const auto& [label, key] : std::initializer_list<std::pair<const char*, const char*>>{
@@ -1990,13 +2009,11 @@ bool BistroComparePanel::Winner::Available() const
         Number(Value(Placements[1].Fields, "FPS")).has_value();
 }
 
-BistroComparePanel::FrameTiming BistroComparePanel::SummaryTiming(const Winner* winner, const Selection& selection) const
+BistroComparePanel::FrameTiming BistroComparePanel::SummaryTiming(const Winner* winner, const Selection& selection)
 {
-    if (winner)
+    if (winner && !selection.PassId)
         return {Number(Value(winner->Fields, "FPS")).value_or(-1.), Number(Value(winner->Fields, "P95ms")).value_or(-1.)};
-    if (!selection.Samples.empty() && selection.Error.empty()) return selection.Timing;
-    if (selection.PassIndex >= 0) return _runs[selection.RunIndex].Passes[selection.PassIndex].Timing;
-    return {};
+    return selection.Timing;
 }
 
 const char* BistroComparePanel::Run::TargetStatus(double fps, const Winner* winner) const
@@ -2007,60 +2024,47 @@ const char* BistroComparePanel::Run::TargetStatus(double fps, const Winner* winn
     return within ? "Within tolerance" : "Below target";
 }
 
-fs::path BistroComparePanel::Run::ArchiveStem() const
+void BistroComparePanel::DrawReusedWindows(const Run& run)
 {
-    const char mode = Mode == "Manual" ? 'M' : Profile == "Performance" ? 'P' : Profile == "Quality" ? 'Q' : '\0';
-    if (!mode || RunDate.size() != 10 || RunDate.find_first_not_of("0123456789-") != RunDate.npos)
-        return Path.stem();
-    auto name = std::string(1, mode) + "-" + CompactName(MapName) + "-" + RunDate + "-";
-    name += Passes.empty() ? "NoGPU" : ShortGpuName(Value(Adapters, "-1"));
-    for (const auto& peer : MeasuredPeers) name += "_" + ShortGpuName(peer);
-    return fs::u8path(name);
-}
-
-void BistroComparePanel::DrawExportStatus(const Run& run, const Winner* placement, const Selection& selection, bool requested)
-{
-    try
+    if (run.ReusedWindows.empty() || !ImGui::CollapsingHeader("Reused measurements")) return;
+    for (const auto& window : run.ReusedWindows)
     {
-        if (_exportJob.valid() && _exportJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-            _exportPath = _exportJob.get();
-        if (requested)
+        const auto label = "Trial " + std::to_string(window.TrialId) + " / window " +
+            std::to_string(window.Index + 1) + " / " + window.Section;
+        ImGui::PushID(label.c_str());
+        ImGui::TextWrapped("%s", label.c_str());
+        const auto source = _passLocations.find(window.Source);
+        if (source != _passLocations.end())
         {
-            _exportPath.clear();
-            _exportError.clear();
-            _exportRun = run.Path;
-            std::vector<fs::path> measured, completed;
-            auto body = ReportBody(run, placement, selection, measured, completed);
-            _exportJob = std::async(std::launch::async, BistroReport::WriteArchive,
-                Engine::Core::GetExecutableDirectory() / "BenchmarkResults", run.Path, run.Modified,
-                run.ArchiveStem(), std::move(body), std::move(measured), std::move(completed));
+            const auto& sourceRun = _runs[source->second.first];
+            const auto caption = "Open source pass " + std::to_string(window.Source);
+            BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(caption.c_str()).x + 2.f * ImGui::GetStyle().FramePadding.x);
+            if (ImGui::Button(caption.c_str()))
+            {
+                _historyRun = sourceRun.Id;
+                _historyPass = window.Source;
+                _filters = {};
+            }
         }
-    }
-    catch (const std::exception& e) { _exportError = e.what(); }
-    if (_exportRun != run.Path) return;
-    if (_exportJob.valid()) ImGui::TextDisabled("Exporting ZIP...");
-    if (!_exportError.empty()) ImGui::TextWrapped("Export: %s", _exportError.c_str());
-    if (!_exportPath.empty())
-    {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextWrapped("Saved %s", _exportPath.filename().u8string().c_str());
-        ImGui::SetItemTooltip("%s", _exportPath.u8string().c_str());
-        BistroPlot::ContinueRowIfFits(ImGui::GetFrameHeight());
-        if (ChartButton("Open export folder", ChartIcon::Folder) &&
-            reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", _exportPath.parent_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            _exportError = "Could not open the export folder.";
+        else ImGui::TextDisabled("Source pass %lld is unavailable.", static_cast<long long>(window.Source));
+        ImGui::PopID();
     }
 }
 
 void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
 {
-    const Run& run = _runs[index];
+    Run& run = _runs[index];
+    LoadRunDetails(run);
+    ImGui::PushID(run.Id.c_str());
     const float em = ImGui::GetFontSize();
-    const bool native = run.Winners[0].Available(), upscaled = run.Winners[1].Available();
-    if (_imageRun != run.Path)
+    const auto source = _passLocations.find(_historyPass);
+    const bool showingSource = source != _passLocations.end() && source->second.first == index;
+    const bool native = !showingSource && run.Winners[0].Available();
+    const bool upscaled = !showingSource && run.Winners[1].Available();
+    if (_imageRun != run.Id)
     {
         _upscaled = run.SelectedImage == "Upscaled";
-        _imageRun = run.Path;
+        _imageRun = run.Id;
     }
     const auto activePlacement = [&]() -> const Winner* {
         return native || upscaled ? &run.Winners[!native || (upscaled && _upscaled)] : nullptr;
@@ -2069,16 +2073,15 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         const auto* candidate = activePlacement();
         if (!candidate || !candidate->Confirmed()) return {};
         const auto file = fs::u8path(Value(candidate->Fields, "PresetFile"));
-        const auto expected = run.Path.stem().wstring() + (candidate == &run.Winners[0] ? L"-native.ini" : L"-upscaled.ini");
-        return file == expected ? run.Path.parent_path() / file : fs::path{};
+        const auto expected = run.PresetAnchor.stem().wstring() + (candidate == &run.Winners[0] ? L"-native.ini" : L"-upscaled.ini");
+        return file == expected ? run.PresetAnchor.parent_path() / file : fs::path{};
     }();
     ImGui::PushFont(_headingFont, ImGui::GetStyle().FontSizeBase * 1.9f);
     ImGui::TextWrapped("%s", run.MapName.c_str());
     ImGui::PopFont();
-    const float exportWidth = ImGui::CalcTextSize("Export ZIP").x + 2.f * ImGui::GetStyle().FramePadding.x;
     const float compareWidth = ImGui::CalcTextSize("Compare passes").x + 2.f * ImGui::GetStyle().FramePadding.x;
     const float applyWidth = ImGui::CalcTextSize("Apply preset").x + 2.f * ImGui::GetStyle().FramePadding.x;
-    const float actionWidth = compareWidth + ImGui::GetStyle().ItemSpacing.x + exportWidth +
+    const float actionWidth = compareWidth +
         (preset.empty() ? 0.f : applyWidth + ImGui::GetStyle().ItemSpacing.x);
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (ImGui::GetItemRectMax().x + em < right - actionWidth)
@@ -2092,17 +2095,19 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         BistroPlot::ContinueRowIfFits(compareWidth);
     }
     const bool compare = ImGui::Button("Compare passes");
-    BistroPlot::ContinueRowIfFits(exportWidth);
-    ImGui::BeginDisabled(_exportJob.valid());
-    const bool exportZip = ImGui::Button("Export ZIP");
-    ImGui::EndDisabled();
     int measuredRun = index;
-    int pass = int(run.Passes.size()) - 1;
+    int pass = showingSource ? source->second.second : run.DisplayPass();
     const Winner* winner = nullptr;
     if (native && upscaled)
         _upscaled = BistroPlot::Choice("Image mode", "Native", "Upscaled", _upscaled, false, true);
     const Winner* placement = activePlacement();
-    if (placement)
+    if (showingSource)
+    {
+        ImGui::TextDisabled("Reused source pass %lld", static_cast<long long>(_historyPass));
+        ImGui::SameLine();
+        if (ImGui::Button("Run summary")) _historyPass = 0;
+    }
+    else if (placement)
     {
         if (placement->Confirmed())
         {
@@ -2116,15 +2121,21 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
             ImGui::TextDisabled("No confirmed preset for this image mode.");
         }
     }
-    else if (!run.FinalMask.empty())
+    else if (!run.FinalMask.empty() || !run.FastestMask.empty())
     {
+        const bool applied = !run.FinalMask.empty();
+        const auto& field = applied ? run.FinalMask : run.FastestMask;
+        unsigned mask{};
+        std::from_chars(field.data(), field.data() + field.size(), mask);
         int matching = -1;
         if (run.StopReason != "cancelled" && run.StopReason != "error")
             for (int i = 0; i < int(run.Passes.size()); ++i)
-                if (run.Passes[i].Range.Section == "Full route" && run.Passes[i].Mask == run.FinalMask) matching = i;
+                if (run.Passes[i].Status == "completed" && run.Passes[i].Range.Section == "Full route" && run.Passes[i].Mask == mask)
+                    matching = i;
         if (matching >= 0) pass = matching;
         else if (pass >= 0) ImGui::TextDisabled("Showing the last completed pass.");
-        ImGui::TextWrapped("Final async queue mask: %s  |  Ranked by timed CPU scope (mean and P95)", run.FinalMask.c_str());
+        const auto queues = QueueAssignments(mask, run.MaskBits);
+        if (!queues.empty()) ImGui::TextWrapped("%s   %s", applied ? "Final queues" : "Fastest measured queues", queues.c_str());
     }
     else if (!run.Profile.empty())
         ImGui::TextDisabled("%s", pass >= 0 ? "No confirmed preset. Showing the last completed measurement." : "No confirmed preset.");
@@ -2133,16 +2144,14 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     if (selection.RunIndex != measuredRun || selection.PassIndex != pass)
         Select(selection, measuredRun, pass);
 
-    const double target = run.Target();
-    const bool hasTrace = !selection.Samples.empty() && selection.Error.empty();
+    const double target = showingSource ? 0. : run.Target();
+    const bool hasTrace = selection.FrameCount > 0;
+    if (pass >= 0) LoadPassDetails(selection);
     if (compare)
     {
-        if (hasTrace)
-        {
-            _selected[0].RunIndex = measuredRun;
-            _selected[0].PassIndex = pass;
-            _loadComparison = true;
-        }
+        Select(_selected[0], measuredRun >= 0 ? measuredRun : index, pass);
+        if (winner && pass < 0) _selected[0].Error = "The confirmed pass is unavailable.";
+        _loadComparison = true;
         _showComparison = true;
     }
     const auto& outcome = run.FinalStatus.empty() ? run.StopReason : run.FinalStatus;
@@ -2161,6 +2170,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     if (!outcome.empty())
         metadata(outcome == "completed" ? "Completed" : outcome, outcome == "completed" ? ImGuiCol_NavCursor : ImGuiCol_Text);
     metadata(run.Timestamp);
+    if (selection.FrameCount) metadata(std::to_string(selection.FrameCount) + " measured frames");
+    if (!selection.Status.empty() && selection.Status != "completed") metadata("Pass / " + selection.Status, ImGuiCol_Text);
     if (run.Elapsed || run.Budget)
     {
         char time[64];
@@ -2175,7 +2186,18 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         if (!run.ManualReconstructionFallback.empty())
             ImGui::TextWrapped("%s", run.ManualReconstructionFallback.c_str());
     }
-    DrawExportStatus(run, placement, selection, exportZip);
+    if (!run.FailureReason.empty()) ImGui::TextWrapped("%s", run.FailureReason.c_str());
+    char storageTime[48];
+    std::snprintf(storageTime, sizeof(storageTime), "%.3f s saving SQLite", run.SaveSeconds);
+    metadata(storageTime);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Includes preparation and completed SQLite commits up to the final commit.");
+    if (run.PresetSaveSeconds)
+    {
+        std::snprintf(storageTime, sizeof(storageTime), "%.3f s saving presets", *run.PresetSaveSeconds);
+        metadata(storageTime);
+    }
+    if (!run.DetailsError.empty()) ImGui::TextWrapped("%s", run.DetailsError.c_str());
     if (winner && preset.empty())
         if (const auto& error = Value(winner->Fields, "PresetError"); !error.empty())
             ImGui::TextWrapped("Could not save preset: %s", error.c_str());
@@ -2184,6 +2206,30 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     if (timing.Fps > 0 || timing.P95 > 0) DrawRouteMetrics(timing, _headingFont);
     if (target > 0 && timing.Fps > 0)
         ImGui::Text("Target   %.0f FPS   /   %s", target, run.TargetStatus(timing.Fps, winner));
+    if (hasTrace || (placement && (!placement->Placements[0].Fields.empty() || !placement->Placements[1].Fields.empty())))
+    {
+        if (showingSource) ImGui::PushID(std::to_string(source->first).c_str());
+        if (ImGui::CollapsingHeader("Frame timing"))
+        {
+            const auto started = ResultsClock::now();
+            const auto alreadyRead = _traceRowsRead;
+            _runFps = BistroPlot::Choice("", "Frame time (ms)", "FPS", _runFps);
+            const auto lines = RunLines(placement, selection);
+            DrawPlots(lines, _runFps, target);
+            if (_traceRowsRead != alreadyRead)
+            {
+                const auto frameCount = [](const PlotLine& line) { return line.Data ? line.Data->FrameCount : 0; };
+                Log::Info("BistroResults", "view=graph elapsed_ms=", MillisecondsSince(started),
+                    " runs=", _runs.size(), " passes=", PassCount(), " pass_id=", selection.PassId,
+                    " frames_a=", frameCount(lines[0]), " frames_b=", frameCount(lines[1]),
+                    " frame_rows=", _traceRowsRead - alreadyRead, " trace_cache=cold");
+            }
+        }
+        if (showingSource) ImGui::PopID();
+    }
+    else if (!placement || winner)
+        ImGui::TextWrapped("%s", selection.Error.empty() ? "Frame trace unavailable." : selection.Error.c_str());
+
     if (run.BaseBudget && ImGui::TreeNode("Search phases"))
     {
         if (run.ReconstructionBudget && run.Budget)
@@ -2218,7 +2264,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         ImGui::TreePop();
     }
 
-    DrawPlacementComparison(placement ? *placement : run.Winners[0]);
+    if (!showingSource) DrawPlacementComparison(placement ? *placement : run.Winners[0]);
+    DrawReusedWindows(run);
     const auto drawReconstruction = [&](const auto& groups, const auto& columns, const char* heading)
     {
         if (groups.empty() || !ImGui::CollapsingHeader(heading)) return;
@@ -2256,18 +2303,6 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     };
     drawReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");
     drawReconstruction(run.Reconstructions, ComparisonColumns, "Reconstruction comparisons");
-
-    if (hasTrace || (placement && (!placement->Placements[0].Fields.empty() || !placement->Placements[1].Fields.empty())))
-    {
-        if (ImGui::CollapsingHeader("Frame timing", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            _runFps = BistroPlot::Choice("", "Frame time (ms)", "FPS", _runFps);
-            const auto lines = RunLines(placement, selection, _placementPasses);
-            DrawPlot(lines, _runFps, target, ComparableFrames(lines));
-        }
-    }
-    else if (!placement || winner)
-        ImGui::TextWrapped("%s", selection.Error.empty() ? "Full-route frame trace unavailable." : selection.Error.c_str());
 
     if (winner)
     {
@@ -2309,12 +2344,17 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         if (!run.Profile.empty()) ImGui::TextWrapped("Search scope   %s", run.Mode.c_str());
         if (!run.RouteId.empty()) ImGui::TextWrapped("Route   %s", run.RouteId.c_str());
         ImGui::TextDisabled("Interval measured %s", selection.AfterRender ? "after Render / Present" : "before Present");
-        if (selection.Mode == "Async" && selection.ScopeMeanMs > 0 && selection.ScopeP95Ms > 0)
+        if (selection.ScopeMeanMs > 0 && selection.ScopeP95Ms > 0)
             ImGui::Text("Timed CPU scope  %.2f ms mean  |  %.2f ms P95", selection.ScopeMeanMs, selection.ScopeP95Ms);
-        if (ImGui::SmallButton("Open pass CSV"))
-            _openError = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", measured.Path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32
-                ? "Could not open the pass CSV." : "";
-        if (!_openError.empty()) ImGui::TextUnformatted(_openError.c_str());
+        if (selection.PreparationSeconds) ImGui::Text("Preparation   %.3f s", *selection.PreparationSeconds);
+        if (selection.WarmupSeconds) ImGui::Text("Warmup   %.3f s", *selection.WarmupSeconds);
+        if (selection.RouteSeconds) ImGui::Text("Measured route   %.3f s", *selection.RouteSeconds);
+        if (selection.Mode == "Async")
+        {
+            const auto assignments = QueueAssignments(measured.Mask, _runs[measuredRun].MaskBits);
+            if (!assignments.empty()) ImGui::TextWrapped("%s", assignments.c_str());
+        }
+        if (!selection.DetailsError.empty()) ImGui::TextWrapped("%s", selection.DetailsError.c_str());
         if (winner && ImGui::TreeNode("Measured pass settings"))
         {
             DrawSettings(selection.Settings, _runs[measuredRun].Before);
@@ -2322,6 +2362,7 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         }
         ImGui::TreePop();
     }
+    ImGui::PopID();
 }
 
 bool BistroComparePanel::MatchesHistoryFilters(const Run& run) const
@@ -2337,7 +2378,7 @@ int BistroComparePanel::DrawRunList(bool compact)
     ImGui::TextUnformatted("Run history");
     ImGui::PopFont();
     BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize("Refresh").x + 2.f * ImGui::GetStyle().FramePadding.x);
-    if (ImGui::Button("Refresh")) Refresh(true);
+    if (ImGui::Button("Refresh")) Refresh();
     if (!_notice.empty()) ImGui::TextWrapped("%s", _notice.c_str());
     if (_runs.empty()) return -1;
     if (compact)
@@ -2371,7 +2412,7 @@ int BistroComparePanel::DrawRunList(bool compact)
         const auto& run = _runs[i];
         if (!MatchesHistoryFilters(run)) continue;
         visible.push_back(i);
-        if (_historyPath == run.Path) selected = i;
+        if (_historyRun == run.Id) selected = i;
     }
     if (visible.empty()) return -1;
     if (selected < 0) selected = visible.front();
@@ -2463,7 +2504,7 @@ int BistroComparePanel::DrawRunList(bool compact)
         }
         ImGui::EndChild();
     }
-    _historyPath = _runs[selected].Path;
+    _historyRun = _runs[selected].Id;
     return selected;
 }
 
@@ -2475,13 +2516,20 @@ void BistroComparePanel::DrawHistoryToggle(float size)
     if (pressed) _showHistory = !_showHistory;
 }
 
+size_t BistroComparePanel::PassCount() const
+{
+    return std::accumulate(_runs.begin(), _runs.end(), size_t{}, [](size_t count, const Run& run) {
+        return count + run.Passes.size();
+    });
+}
+
 void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& pendingPreset, ImFont* headingFont)
 {
     _headingFont = headingFont;
     UpdateHistory(latestCompleted);
     if (_showComparison)
     {
-        if (ImGui::Button("Back to results")) _showComparison = false;
+        if (ImGui::Button("Back to results")) { _showComparison = false; _drawnCard.clear(); }
         const float buttonTop = ImGui::GetItemRectMin().y;
         const float buttonHeight = ImGui::GetItemRectSize().y;
         constexpr auto heading = "Compare passes";
@@ -2502,6 +2550,7 @@ void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& 
         ImGui::EndChild();
         return;
     }
+    const auto listStarted = ResultsClock::now();
     const float em = ImGui::GetFontSize();
     const auto room = ImGui::GetContentRegionAvail();
     const bool compact = room.x < 48.f * em || room.y < 19.f * em;
@@ -2509,13 +2558,13 @@ void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& 
     if (!_showHistory && !_runs.empty())
     {
         auto run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) {
-            return entry.Path == _historyPath && MatchesHistoryFilters(entry);
+            return entry.Id == _historyRun && MatchesHistoryFilters(entry);
         });
         if (run == _runs.end())
             run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) { return MatchesHistoryFilters(entry); });
         if (run != _runs.end())
         {
-            _historyPath = run->Path;
+            _historyRun = run->Id;
             selected = int(run - _runs.begin());
         }
     }
@@ -2529,16 +2578,42 @@ void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& 
         ImGui::EndChild();
         ImGui::SameLine();
     }
+    if (_showHistory && _historyDrawPending)
+    {
+        Log::Info("BistroResults", "view=history elapsed_ms=", _historyReadMs + MillisecondsSince(listStarted),
+            " runs=", _runs.size(), " passes=", PassCount(), " frame_rows=0 summary_cache=cold");
+        _historyDrawPending = false;
+    }
     if (ImGui::BeginChild("Run summary", {}, ImGuiChildFlags_Borders))
     {
-        if (selected >= 0)
+        if (!_showHistory && !_notice.empty())
+        {
+            ImGui::TextWrapped("%s", _notice.c_str());
+            if (ImGui::Button("Retry history")) Refresh();
+        }
+        else if (selected >= 0)
         {
             if (ImGui::GetStateStorage()->GetInt(ImGui::GetID("run"), -1) != selected)
             {
                 ImGui::SetScrollY(0);
                 ImGui::GetStateStorage()->SetInt(ImGui::GetID("run"), selected);
             }
+            const auto started = ResultsClock::now();
+            const auto alreadyRead = _traceRowsRead;
+            const auto& run = _runs[selected];
+            const auto source = _passLocations.find(_historyPass);
+            if (source == _passLocations.end() || source->second.first != selected) _historyPass = 0;
+            const bool firstDraw = _drawnCard != run.Id;
+            const bool cached = run.DetailsLoaded;
             DrawRun(selected, pendingPreset);
+            if (firstDraw)
+            {
+                Log::Info("BistroResults", "view=card elapsed_ms=", MillisecondsSince(started),
+                    " runs=", _runs.size(), " passes=", PassCount(), " pass_id=", _lastPass.PassId,
+                    " frames=", _lastPass.FrameCount, " fps=", _lastPass.Timing.Fps, " p95_ms=", _lastPass.Timing.P95,
+                    " frame_rows=", _traceRowsRead - alreadyRead, " detail_cache=", cached ? "warm" : "cold");
+                _drawnCard = run.Id;
+            }
         }
         else if (_runs.empty())
         {
@@ -2560,11 +2635,13 @@ void BistroComparePanel::DrawComparison()
 {
     if (_loadComparison)
     {
-        auto& reference = _selected[0];
-        auto& comparison = _selected[1];
-        Select(reference, reference.RunIndex, reference.PassIndex);
-        if (_comparisonBChosen) Select(comparison, comparison.RunIndex, comparison.PassIndex);
-        else comparison = SuggestComparison(reference);
+        const auto& reference = _selected[0];
+        if (!_comparisonBChosen || (reference.PassId && _selected[1].PassId == reference.PassId))
+        {
+            _selected[1] = SuggestComparison(reference);
+            if (!_selected[1].PassId) _selected[1].Error = "No compatible comparison pass found.";
+            _comparisonBChosen = false;
+        }
         _loadComparison = false;
     }
     const int columns = ImGui::GetContentRegionAvail().x >= 36.f * ImGui::GetFontSize() ? 2 : 1;
@@ -2577,21 +2654,23 @@ void BistroComparePanel::DrawComparison()
         }
         ImGui::EndTable();
     }
-    if (std::any_of(_selected.begin(), _selected.end(), [](const Selection& s) { return !s.Error.empty() || s.Samples.empty(); }))
+    for (auto& selection : _selected)
     {
-        ImGui::TextDisabled("Choose two completed passes with frame data to compare.");
-        return;
+        LoadPassDetails(selection);
+        LoadTrace(selection);
     }
-    ImGui::Spacing();
-    _fps = BistroPlot::Choice("", "Frame time (ms)", "FPS", _fps);
     const auto& a = _selected[0];
     const auto& b = _selected[1];
-    const PlotLines lines{PlotLine{&a, a.Mode}, PlotLine{&b, b.Mode}};
-    const bool comparable = ComparableFrames(lines);
-    DrawPlot(lines, _fps, 0., comparable);
+    if (a.Samples.empty() && b.Samples.empty()) return;
+    ImGui::Spacing();
+    _fps = BistroPlot::Choice("", "Frame time (ms)", "FPS", _fps);
+    const PlotLines lines{PlotLine{a.Samples.empty() ? nullptr : &a, a.Mode}, PlotLine{b.Samples.empty() ? nullptr : &b, b.Mode}};
+    DrawPlots(lines, _fps, 0.);
+    if (a.Samples.empty() || b.Samples.empty()) return;
     ImGui::SeparatorText("Run differences");
+    const bool comparable = EquivalentWorkload(a, b);
     if (!comparable)
-        ImGui::TextWrapped("A/B deltas require matching routes, measured windows, timing boundaries and measurement versions.");
+        ImGui::TextWrapped("Speed deltas require matching replay state, image settings and render workload.");
     const auto reference = "A / " + a.Mode, comparison = "B / " + b.Mode;
     DrawComparedTimings(a.Timing, b.Timing, reference.c_str(), comparison.c_str(), comparable);
     if ((a.ScopeMeanMs > 0 || b.ScopeMeanMs > 0) && ImGui::TreeNode("Timed CPU scope"))
@@ -2606,6 +2685,5 @@ void BistroComparePanel::DrawComparison()
     }
     if (!a.Observed.Techniques.empty() || !b.Observed.Techniques.empty() || !a.Observed.GpuSettings.empty() || !b.Observed.GpuSettings.empty())
         DrawTechniques(a.Observed, b.Observed, "Measured GPU placement and techniques", reference.c_str(), comparison.c_str());
-    DrawSettings(_selected[1].Settings, _selected[0].Settings, "Recorded pass settings",
-        comparison.c_str(), reference.c_str(), true);
+    DrawSettings(b.Settings, a.Settings, "Recorded pass settings", comparison.c_str(), reference.c_str(), true);
 }

@@ -341,7 +341,6 @@ void BistroInfoPanel::DrawSettings(RenderModule& render, BistroBenchmark& benchm
             _launch.Output = {common->WindowWidth, common->WindowHeight};
         _initializedSize = true;
     }
-    _compare.UpdateHistory(benchmark.ReportPath());
     const auto* vp = ImGui::GetMainViewport();
     const float size = std::min(vp->WorkSize.x / 55.f, vp->WorkSize.y / 32.f);
     ImGui::PushFont(_fullFont, std::clamp(std::round(size), 18.f, 48.f));
@@ -437,7 +436,7 @@ void BistroInfoPanel::DrawSettings(RenderModule& render, BistroBenchmark& benchm
         else
         {
             std::filesystem::path preset;
-            _compare.DrawHistory(benchmark.ReportPath(), preset, _headingFont);
+            _compare.DrawHistory(benchmark.PresetAnchor(), preset, _headingFont);
             if (!preset.empty()) ApplyPreset(preset);
         }
     }

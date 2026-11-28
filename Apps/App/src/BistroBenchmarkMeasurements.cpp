@@ -1,54 +1,27 @@
 #include "BistroBenchmark.h"
+#include "Engine.Core/Logging/Logger.h"
 #include <iomanip>
 #include <sstream>
 
-void BistroBenchmark::OpenPlacementMeasurements(const std::string& conditions)
+std::string BistroBenchmark::RequestedWindowKey(const Window& window) const
 {
-    _measurementIndex.clear();
-    _measurementFile = _path;
-    _measurementFile.replace_extension(".measurements");
-    for (const auto* mode : {"SingleGPU", "MultiGPU"})
-    {
-        const auto directory = _path.parent_path().parent_path() / mode;
-        if (!std::filesystem::is_directory(directory)) continue;
-        for (const auto& item : std::filesystem::directory_iterator(directory))
-        {
-            if (item.path().extension() != ".measurements" || !item.is_regular_file()) continue;
-            std::ifstream input(item.path(), std::ios::binary);
-            unsigned version = 0, profile = 0;
-            std::string saved, line;
-            if (!(input >> version >> profile >> std::quoted(saved)) || version != 1 ||
-                profile > BistroPlacement::Quality || saved != conditions) continue;
-            std::getline(input, line);
-            for (auto offset = input.tellg(); std::getline(input, line); offset = input.tellg())
-            {
-                std::istringstream row(line);
-                std::string key;
-                if (!(row >> std::quoted(key))) continue;
-                auto& latest = _measurementIndex[key];
-                // The run filename begins with its creation timestamp.
-                if (item.path().filename() >= latest.File.filename()) latest = {item.path(), offset};
-            }
-        }
-    }
-    std::ofstream output(_measurementFile, std::ios::binary);
-    output << 1 << ' ' << unsigned(_placementProfile) << ' ' << std::quoted(conditions) << '\n';
+    const auto& settings = _trial.Settings;
+    std::ostringstream key;
+    key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ' <<
+        settings.Provider << ' ' << settings.Preset << ' ' << int(settings.ProbeFrequency) << ' ' <<
+        settings.ProbeCapture << ' ' << settings.ProbeDelivery << ' ' << settings.RemoteAOFilter;
+    for (auto level : settings.Levels) key << ' ' << int(level);
+    for (size_t i = 0; i < settings.Owners.size(); ++i) key << ' ' << settings.Owners[i] << '/' << settings.Sync[i];
+    return key.str();
 }
 
-std::string BistroBenchmark::PlacementMeasurementKey(const BistroRenderPipeline& pipeline) const
+void BistroBenchmark::PreparePlacementWindow(const Window& window)
 {
-    // Compare the requested workload as well as the live image and consumer paths
-    // after preparation. A fallback or different adapter assignment gets a new key.
-    const auto& s = _trial.Settings;
-    std::ostringstream key;
-    key << std::setprecision(17) << _trial.Full << ' ' << _placementWindowIndex << ' ' << _window.Begin << ' ' <<
-        _window.End << ' ' << s.Provider << ' ' << s.Preset << ' ' << int(s.ProbeFrequency)
-        << ' ' << s.ProbeCapture << ' ' << s.ProbeDelivery << ' ' << s.RemoteAOFilter;
-    for (auto level : s.Levels) key << ' ' << int(level);
-    for (size_t i = 0; i < s.Owners.size(); ++i) key << ' ' << s.Owners[i] << '/' << s.Sync[i];
-    for (const auto& [name, value] : _trialConfig) key << ' ' << std::quoted(name) << ' ' << std::quoted(value);
-    // The file header covers startup conditions. Include actual controlled values,
-    // newly registered variables and any user edits between trials in this run.
+    _preparedWindows.clear();
+    _measurementRequest.clear();
+    _measurementChanges.clear();
+    if (_manualPlacement || _trial.Full) return;
+    _measurementRequest = RequestedWindowKey(window);
     std::map<std::wstring, std::string> changes;
     for (const auto& [name, value] : _trialRequested)
     {
@@ -57,33 +30,109 @@ std::string BistroBenchmark::PlacementMeasurementKey(const BistroRenderPipeline&
         if (initial == _measurementDefaults.end() || value != initial->second) changes.emplace(name, value);
     }
     for (const auto& [name, value] : changes)
-        key << ' ' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
-    for (const bool active : _legMeasurements.Activity) key << ' ' << active;
-    for (const auto& [role, owners] : _legMeasurements.ActiveOwners)
-        for (const auto owner : owners) key << " A " << std::quoted(role) << ' ' << owner;
-    for (const auto& [role, owners] : _legMeasurements.UsefulOwners)
-        for (const auto owner : owners) key << " U " << std::quoted(role) << ' ' << owner;
-    for (const auto& [role, owner, consumer] : _legMeasurements.Publications)
-        key << " P " << std::quoted(role) << ' ' << owner << ' ' << std::quoted(consumer);
+        _measurementChanges.emplace_back(std::filesystem::path(name).u8string(), value);
+    if (_calibrating || _trial.RequireLive) return;
+    auto windows = _store.LoadWindows(_measurementConditions, _measurementRequest);
+    for (auto& record : windows)
+        if (auto observed = UnpackWindowObservation(record.Key))
+            if (auto evidence = UnpackPlacementWindow(record.Data))
+                _preparedWindows.push_back({record.Source, std::move(*observed), std::move(*evidence)});
+    Log::Info("BistroBenchmark", "SQLite window prepared before warmup; window=", window.Id,
+        "; candidates=", _preparedWindows.size(), "; loaded=", windows.size());
+}
+
+BistroBenchmark::WindowObservation BistroBenchmark::ObserveWindow(const BistroRenderPipeline& pipeline) const
+{
+    WindowObservation result{_trialConfig, _measurementChanges, _legMeasurements.Activity, _legMeasurements.ActiveOwners,
+        _legMeasurements.UsefulOwners, _legMeasurements.Publications};
+    const auto& links = pipeline.BenchmarkLinks();
     const auto& packets = pipeline.BenchmarkSchedule()->Packets;
-    for (const auto& link : pipeline.BenchmarkLinks())
+    result.Imports.reserve(links.size());
+    for (const auto& link : links)
         if (link.Import < packets.size())
         {
             const auto& packet = packets[link.Import];
-            key << " I " << link.Owner << ' ' << std::quoted(packet.Name) << ' ' << int(packet.Target)
-                << ' ' << packet.TransferBytes.value_or(0);
+            result.Imports.push_back({link.Owner, packet.Name, int(packet.Target), packet.TransferBytes.value_or(0)});
         }
+    return result;
+}
+
+std::string BistroBenchmark::PackWindowObservation(const WindowObservation& observed)
+{
+    std::ostringstream key;
+    for (const auto& [name, value] : observed.Effective) key << " E " << std::quoted(name) << ' ' << std::quoted(value);
+    for (const auto& [name, value] : observed.RequestedChanges) key << " R " << std::quoted(name) << ' ' << std::quoted(value);
+    key << " T";
+    for (bool active : observed.Activity) key << ' ' << active;
+    for (const auto& [role, owners] : observed.ActiveOwners)
+        for (auto owner : owners) key << " A " << std::quoted(role) << ' ' << owner;
+    for (const auto& [role, owners] : observed.UsefulOwners)
+        for (auto owner : owners) key << " U " << std::quoted(role) << ' ' << owner;
+    for (const auto& [role, owner, consumer] : observed.Publications)
+        key << " P " << std::quoted(role) << ' ' << owner << ' ' << std::quoted(consumer);
+    for (const auto& [owner, name, queue, bytes] : observed.Imports)
+        key << " I " << owner << ' ' << std::quoted(name) << ' ' << queue << ' ' << bytes;
+    key << " Z";
     return key.str();
 }
 
-void BistroBenchmark::SavePlacementWindow() const
+std::optional<BistroBenchmark::WindowObservation> BistroBenchmark::UnpackWindowObservation(std::string_view data)
+{
+    std::istringstream input{std::string(data)};
+    WindowObservation observed;
+    char tag;
+    while (input >> tag)
+    {
+        switch (tag)
+        {
+        case 'E':
+        case 'R':
+        {
+            std::string name, value;
+            if (!(input >> std::quoted(name) >> std::quoted(value))) return {};
+            auto& fields = tag == 'E' ? observed.Effective : observed.RequestedChanges;
+            fields.emplace_back(std::move(name), std::move(value));
+            break;
+        }
+        case 'T':
+            for (auto& active : observed.Activity)
+                if (!(input >> active)) return {};
+            break;
+        case 'A':
+        case 'U':
+        case 'P':
+        {
+            std::string role, consumer;
+            BistroRender::Id owner;
+            if (!(input >> std::quoted(role) >> owner)) return {};
+            if (tag == 'A') observed.ActiveOwners[role].insert(owner);
+            else if (tag == 'U') observed.UsefulOwners[role].insert(owner);
+            else
+            {
+                if (!(input >> std::quoted(consumer))) return {};
+                observed.Publications.insert({std::move(role), owner, std::move(consumer)});
+            }
+            break;
+        }
+        case 'I':
+        {
+            WindowObservation::Import path;
+            if (!(input >> path.Owner >> std::quoted(path.Name) >> path.Queue >> path.Bytes)) return {};
+            observed.Imports.push_back(std::move(path));
+            break;
+        }
+        case 'Z': return observed;
+        default: return {};
+        }
+    }
+    return {};
+}
+
+BistroBenchmarkData::CachedWindow BistroBenchmark::PackPlacementWindow() const
 {
     const auto& w = _legMeasurements;
-    if (_measurementKey.empty() || !w.Frames || w.Seconds <= 0) return;
-    std::ofstream row(_measurementFile, std::ios::binary | std::ios::app);
-    row << std::setprecision(17) << std::quoted(_measurementKey) << ' '
-        << std::quoted(std::filesystem::u8path(_trialLastPass).filename().generic_u8string()) << ' '
-        << w.Frames << ' ' << w.Seconds << ' ' << w.FullP95;
+    std::ostringstream row;
+    row << std::setprecision(17) << w.Frames << ' ' << w.Seconds << ' ' << w.FullP95;
     const auto& f = w.Freshness;
     row << ' ' << f.Due << ' ' << f.Used << ' ' << f.Missed[0] << ' ' << f.Missed[1] << ' ' <<
         f.AgeSamples << ' ' << f.MaxLatenessMs << ' ' << f.MeanAgeSumMs << ' ' << f.MaxAgeMs;
@@ -104,30 +153,21 @@ void BistroBenchmark::SavePlacementWindow() const
         row << " S " << std::quoted(std::get<0>(source)) << ' ' << std::get<1>(source) << ' ' << std::get<2>(source)
             << ' ' << sim.Frames << ' ' << sim.UsedVersions << ' ' << sim.SimulatedSeconds;
     for (const auto& [source, c] : w.Costs)
-        row << " C " << std::quoted(source.first) << ' ' << source.second << ' ' << c.ComputeVersions << ' ' << c.TimedVersions << ' '
+        row << " C " << std::quoted(source.first) << ' ' << source.second << ' ' << c.ComputeVersions << ' ' << c.TimedVersions << ' ' << c.SlowVersions << ' '
             << c.ImportedVersions << ' ' << c.ReadyIntervals << ' ' << c.SharedBufferBytes << ' ' << c.PrimaryTransferBytes
             << ' ' << c.ComputeMs << ' ' << c.TransferMs << ' ' << c.PrimaryTransferMs << ' ' << c.PrimaryWaitMs << ' ' << c.ReadySpanMs;
-    row << " E\n";
+    row << " E";
+    return {0, PackWindowObservation(*_windowObservation), row.str()};
 }
 
-bool BistroBenchmark::RestorePlacementWindow()
+std::optional<BistroBenchmark::TrialMeasurements> BistroBenchmark::UnpackPlacementWindow(std::string_view data)
 {
-    const auto found = _measurementIndex.find(_measurementKey);
-    if (found == _measurementIndex.end()) return false;
-    const auto& record = found->second;
-    std::ifstream input(record.File, std::ios::binary);
-    std::string line, key, pass;
-    if (!std::getline(input.seekg(record.Offset), line)) return false;
-    std::istringstream row(line);
+    std::istringstream row{std::string(data)};
     TrialMeasurements w;
     auto& f = w.Freshness;
-    if (!(row >> std::quoted(key) >> std::quoted(pass) >> w.Frames >> w.Seconds >> w.FullP95 >>
-        f.Due >> f.Used >> f.Missed[0] >> f.Missed[1] >> f.AgeSamples >> f.MaxLatenessMs >>
-        f.MeanAgeSumMs >> f.MaxAgeMs) || key != _measurementKey || !w.Frames || !(w.Seconds > 0)) return false;
-    const auto file = std::filesystem::u8path(pass);
-    if (file != file.filename() || file.extension() != ".csv") return false;
-    const auto source = record.File.parent_path() / record.File.stem() / file;
-    if (!std::filesystem::is_regular_file(source)) return false;
+    if (!(row >> w.Frames >> w.Seconds >> w.FullP95 >> f.Due >> f.Used >> f.Missed[0] >>
+        f.Missed[1] >> f.AgeSamples >> f.MaxLatenessMs >> f.MeanAgeSumMs >> f.MaxAgeMs) ||
+        !w.Frames || !(w.Seconds > 0)) return {};
     for (auto& active : w.Activity) row >> active;
     for (auto& bytes : w.TransferBytes) row >> bytes;
     for (size_t i = 0; i < w.SectionShadowSamples.size(); ++i)
@@ -139,34 +179,31 @@ bool BistroBenchmark::RestorePlacementWindow()
     {
         if (tag == 'E')
         {
-            if (!(_trial.Full ? w.FullP95 > 0 : w.PrimaryIntervals.size() == w.Frames)) return false;
-            if (!CompatibleRemotePaths(w)) return false;
-            _reusedPass = source.lexically_relative(_path.parent_path()).generic_u8string();
-            _legMeasurements = std::move(w);
-            return true;
+            if (w.PrimaryIntervals.size() != w.Frames) return {};
+            return w;
         }
         if (tag == 'T')
         {
             double ms;
-            if (!(row >> ms) || ms < 0) return false;
+            if (!(row >> ms) || ms < 0) return {};
             w.PrimaryIntervals.push_back(ms);
             continue;
         }
-        if (!(row >> std::quoted(role))) return false;
+        if (!(row >> std::quoted(role))) return {};
         if (tag == 'N') { w.Passes.insert(role); continue; }
-        if (!(row >> owner)) return false;
+        if (!(row >> owner)) return {};
         switch (tag)
         {
         case 'A': w.ActiveOwners[role].insert(owner); break;
         case 'U': w.UsefulOwners[role].insert(owner); break;
         case 'P':
-            if (!(row >> std::quoted(consumer))) return false;
-            w.Publications.emplace(role, owner, consumer);
+            if (!(row >> std::quoted(consumer))) return {};
+            w.Publications.insert({role, owner, consumer});
             break;
         case 'S':
         {
             size_t lane;
-            if (!(row >> lane)) return false;
+            if (!(row >> lane)) return {};
             auto& sim = w.Simulations[{role, owner, lane}];
             row >> sim.Frames >> sim.UsedVersions >> sim.SimulatedSeconds;
             break;
@@ -174,14 +211,24 @@ bool BistroBenchmark::RestorePlacementWindow()
         case 'C':
         {
             auto& c = w.Costs[{role, owner}];
-            row >> c.ComputeVersions >> c.TimedVersions >> c.ImportedVersions >> c.ReadyIntervals >> c.SharedBufferBytes >>
+            row >> c.ComputeVersions >> c.TimedVersions >> c.SlowVersions >> c.ImportedVersions >> c.ReadyIntervals >> c.SharedBufferBytes >>
                 c.PrimaryTransferBytes >> c.ComputeMs >> c.TransferMs >> c.PrimaryTransferMs >> c.PrimaryWaitMs >> c.ReadySpanMs;
             break;
         }
-        default: return false;
+        default: return {};
         }
     }
-    return false;
+    return {};
+}
+
+bool BistroBenchmark::RestorePlacementWindow()
+{
+    const auto found = std::find_if(_preparedWindows.begin(), _preparedWindows.end(),
+        [&](const auto& saved) { return saved.Observed == *_windowObservation; });
+    if (found == _preparedWindows.end() || !CompatibleRemotePaths(found->Evidence)) return false;
+    _reusedPass = found->Source;
+    _legMeasurements = std::move(found->Evidence);
+    return true;
 }
 
 bool BistroBenchmark::CompatibleRemotePaths(const TrialMeasurements& saved) const

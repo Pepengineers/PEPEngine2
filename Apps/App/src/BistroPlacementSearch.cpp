@@ -1,11 +1,12 @@
 #include "BistroPlacementSearch.h"
-#include "BistroBenchmarkCsv.h"
+#include "BistroBenchmarkModel.h"
 #include "BistroProbeSettings.h"
 #include "Techniques/SceneAO.h"
 #include "Engine.RendererDX12/GDX12LocalLights.h"
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
-#include <iomanip>
-#include <sstream>
+#include <cmath>
+#include <filesystem>
+#include <utility>
 
 namespace BistroPlacement
 {
@@ -15,6 +16,20 @@ using Provider = GDX12UpscalerProvider;
 using Preset = GDX12UpscalerQuality;
 constexpr Preset ImageOrder[]{Preset::UltraPerformance, Preset::Performance, Preset::Balanced,
     Preset::Quality, Preset::UltraQuality, Preset::UltraQualityPlus};
+
+template<size_t Field = 0, class... Values>
+const char* RankCriterion(const std::tuple<Values...>& a, const std::tuple<Values...>& b,
+    const std::array<const char*, sizeof...(Values)>& names)
+{
+    if constexpr (Field == sizeof...(Values)) return "equal rank";
+    else
+    {
+        const auto& left = std::get<Field>(a);
+        const auto& right = std::get<Field>(b);
+        if (left < right || right < left) return names[Field];
+        return RankCriterion<Field + 1>(a, b, names);
+    }
+}
 
 const char* ModeName(int preset)
 {
@@ -31,49 +46,125 @@ const char* ModeName(int preset)
 }
 }
 
-void Search::LinkBaseline(const std::filesystem::path& output, std::string conditions)
+const char* ReasonText(TrialFailure reason)
 {
-    _conditions = std::string(ProfileName[_profile]) + ' ' + conditions;
-    _baselineFile = output;
-    _baselineFile.replace_extension(".baseline");
-    std::filesystem::path latestSelection;
-    for (const auto* folder : {"SingleGPU", "MultiGPU"})
+    switch (reason)
     {
-        const auto directory = output.parent_path().parent_path() / folder;
-        if (!std::filesystem::is_directory(directory)) continue;
-        for (const auto& item : std::filesystem::directory_iterator(directory))
-        {
-            if (item.path().extension() != ".baseline" || !item.is_regular_file()) continue;
-            std::ifstream input(item.path());
-            std::string key;
-            if (!(input >> std::quoted(key)) || key != _conditions) continue;
-            Result result;
-            std::string role;
-            while (input >> role && ReadReference(input, result))
-            {
-                if (result.Output != _output || (!_allowUpscalers && result.Settings.Provider)) continue;
-                result.Settings.Owners = _high.Owners;
-                result.Settings.Sync = _high.Sync;
-                result.Settings = Canonical(std::move(result.Settings));
-                const auto source = result.SourceCsv.empty() ? std::filesystem::path(item.path()).replace_extension(".csv") :
-                    (directory / std::filesystem::u8path(result.SourceCsv)).lexically_normal();
-                result.SourceCsv = source.lexically_relative(output.parent_path()).generic_u8string();
-                if (role == "selected" && item.path().filename() >= latestSelection)
-                {
-                    _savedSelection = result;
-                    latestSelection = item.path().filename();
-                }
-                if (role == "local") _references.push_back(result);
-            }
-        }
+    case TrialFailure::None: return "";
+    case TrialFailure::OutputUnavailable: return "requested output size unavailable";
+    case TrialFailure::PostAdapterUnavailable: return "requested post adapter unavailable";
+    case TrialFailure::ImageModeUnavailable: return "requested image mode unavailable";
+    case TrialFailure::DifferentInternalResolution: return "internal resolution differs from measured probe";
+    case TrialFailure::CloudTextureUnavailable: return "requested cloud picture texture unavailable";
+    case TrialFailure::FrameGenerationActive: return "frame generation is active";
+    case TrialFailure::NoReconstructionFrame: return "no successful reconstruction frame";
+    case TrialFailure::ReconstructionFailed: return "reconstruction failed";
+    case TrialFailure::DisplayChanged: return "effective display or reconstruction changed";
+    case TrialFailure::FrameConfigurationChanged: return "effective display, reconstruction or frame generation changed";
+    case TrialFailure::PostAdapterChanged: return "post adapter changed during measurement";
+    case TrialFailure::RenderSettingsChanged: return "render settings changed during measurement";
+    case TrialFailure::IncompleteCoverage: return "incomplete route coverage";
+    case TrialFailure::UnexpectedCrossGpuWork: return "unexpected cross-GPU work";
+    case TrialFailure::NoRenderedSamples: return "no rendered samples";
+    case TrialFailure::ReflectionDeadlineMissed: return "reflection face deadline missed";
+    case TrialFailure::RemotePublicationStalled: return "remote publication did not become ready";
+    case TrialFailure::SdkBudget: return "time reserved for reference FPS probe and full route";
+    case TrialFailure::MeasurementBudget: return "phase budget exhausted";
+    case TrialFailure::FullRouteReserve: return "time reserved for full route";
+    case TrialFailure::SubmissionMissing: return "reconstruction submission missing";
+    case TrialFailure::EstimatedTooSlow: return u8"пропущен по оценке";
+    }
+    return "";
+}
+
+TrialPurpose Trial::Purpose() const
+{
+    if (IsCalibration) return TrialPurpose::Calibration;
+    if (InspectImage) return TrialPurpose::SdkAvailability;
+    if (Reference) return TrialPurpose::Reference;
+    if (Comparison) return Full ? TrialPurpose::ChallengerFullRoute : TrialPurpose::ChallengerProbe;
+    return Full ? TrialPurpose::FullRoute : TrialPurpose::Probe;
+}
+
+const char* PurposeName(TrialPurpose purpose)
+{
+    switch (purpose)
+    {
+    case TrialPurpose::Calibration: return "Checkpoint calibration";
+    case TrialPurpose::Probe: return "Candidate probe";
+    case TrialPurpose::FullRoute: return "Full route";
+    case TrialPurpose::SdkAvailability: return "SDK availability";
+    case TrialPurpose::Reference: return "Full-route reference";
+    case TrialPurpose::ChallengerProbe: return "Challenger probe";
+    case TrialPurpose::ChallengerFullRoute: return "Full-route challenger";
+    }
+    return "";
+}
+
+const char* CandidateClassName(CandidateClass candidate)
+{
+    switch (candidate)
+    {
+    case CandidateClass::Default: return "Default";
+    case CandidateClass::InitialAdapter: return "Mandatory adapter probe";
+    case CandidateClass::Scheduled: return "Scheduled probe";
+    case CandidateClass::Priority: return "Priority probe";
+    case CandidateClass::MeasuredRefinement: return "Refinement of measured placement";
+    case CandidateClass::Mixed: return "Combination of measured placements";
+    case CandidateClass::CompareLight: return "Lighter producer comparison";
+    case CandidateClass::CompareHeavy: return "Heavier producer comparison";
+    }
+    return "";
+}
+
+void Search::LinkBaseline(const std::vector<ReferenceSeed>& references)
+{
+    for (const auto& reference : references)
+    {
+        if (!reference.PassId || reference.Output != _output || (!_allowUpscalers && reference.Provider) ||
+            reference.Provider < 0 || reference.Provider >= int(Provider::Count) ||
+            reference.Preset < 0 || reference.Preset >= int(Preset::Count) ||
+            reference.ProbeFrequency < Frequency::Off || reference.ProbeFrequency > Frequency::Epic ||
+            reference.ProbeCapture < 0 || reference.ProbeCapture > 1 || reference.ProbeDelivery != 0 ||
+            !std::isfinite(reference.Fps) || reference.Fps <= 0 ||
+            !std::isfinite(reference.P95) || reference.P95 <= 0 ||
+            std::any_of(reference.Levels.begin(), reference.Levels.end(), [](Level level) { return level < Off || level > Epic; }))
+            continue;
+        if (reference.ShadowTexels && (!std::isfinite(*reference.ShadowTexels) || *reference.ShadowTexels < 0 ||
+            std::any_of(reference.SectionShadowTexels.begin(), reference.SectionShadowTexels.end(), [](double texels) {
+                return !std::isfinite(texels) || (texels < 0 && texels != -1);
+            }))) continue;
+
+        Result result;
+        result.Id = reference.TrialId;
+        result.PassId = reference.PassId;
+        result.Output = reference.Output;
+        result.Render = reference.Render;
+        result.Fps = reference.Fps;
+        result.P95 = reference.P95;
+        result.Activity = reference.Activity;
+        result.ShadowTexels = reference.ShadowTexels;
+        if (reference.ShadowTexels) result.SectionShadowTexels = reference.SectionShadowTexels;
+        result.Valid = true;
+        result.Settings.Provider = reference.Provider;
+        result.Settings.Preset = reference.Preset;
+        result.Settings.ProbeFrequency = reference.ProbeFrequency;
+        result.Settings.ProbeCapture = reference.ProbeCapture;
+        result.Settings.ProbeDelivery = reference.ProbeDelivery;
+        result.Settings.Levels = reference.Levels;
+        result.Settings.Owners = _high.Owners;
+        result.Settings.Sync = _high.Sync;
+        result.Settings = Canonical(std::move(result.Settings));
+        if (reference.Selected) _savedSelection = std::move(result);
+        else _references.push_back(std::move(result));
     }
     std::sort(_references.begin(), _references.end(), [](const auto& a, const auto& b) {
-        return std::tie(a.SourceCsv, a.Id) < std::tie(b.SourceCsv, b.Id);
+        return std::tie(a.PassId, a.Id) < std::tie(b.PassId, b.Id);
     });
 }
 
 void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
-    bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::Csv& csv,
+    bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
     bool allowUpscalers, std::map<int, int> preferredProviders)
 {
     _adapters = std::move(adapters);
@@ -150,7 +241,7 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
     _minimum.Levels[SunShadowQuality] = _minimum.Levels[LocalShadowQuality] = Low;
     _minimum = Canonical(std::move(_minimum));
     if (_adapters.empty() && _remote)
-        csv.Config("MultiGPU.Reason", "no secondary GPU available");
+        journal.Config("MultiGPU.Reason", "no secondary GPU available");
 }
 
 ConsoleVariablePatch Search::Patch(const Config& config) const
@@ -195,19 +286,19 @@ Trial Search::Calibration()
     auto trial = Make(saved ? saved->Settings : LowFirst() ? _minimum : _high,
         saved ? "remeasure saved preset and capture route checkpoints" :
         LowFirst() ? "Native minimum active levels and route checkpoints" : "Native High and route checkpoints", true);
-    _calibrationId = trial.Id;
+    trial.IsCalibration = true;
+    if (saved) trial.SourcePass = saved->PassId;
     return trial;
 }
 
-bool Search::NeedsPhase(unsigned phase) const
+bool Search::NeedsPhase(SearchPhase phase) const
 {
-    if ((phase & 1) && !_allowUpscalers) return false;
-    if (phase < 2) return true;
-    return phase < 4 && _remote && !_adapters.empty() &&
-        (HasReference(false) || (phase == 3 && HasReference(true)));
+    if (phase == SearchPhase::Count || (IsUpscaled(phase) && !_allowUpscalers)) return false;
+    if (!IsRemote(phase)) return true;
+    return _remote && !_adapters.empty() && (HasReference(false) || (IsUpscaled(phase) && HasReference(true)));
 }
 
-bool Search::BeginPhase(unsigned phase)
+bool Search::BeginPhase(SearchPhase phase)
 {
     _phase = phase;
     _tuningImage = false;
@@ -234,9 +325,9 @@ bool Search::BeginPhase(unsigned phase)
         _performance = {};
         if (const auto* saved = SavedPreset(Upscaled()))
         {
-            _performance.Full.emplace_back(saved->Settings, "remeasure saved preset");
-            if (auto other = SavedCompetitor(*saved))
-                Schedule(*other, "probe nearest saved competitor");
+            _performance.Full.push_back({saved->Settings, "remeasure saved preset", 0, saved->PassId});
+            if (const auto* other = SavedCompetitor(*saved))
+                Schedule(other->Settings, "probe nearest saved competitor", false, other->PassId);
         }
         return true;
     }
@@ -260,7 +351,7 @@ void Search::SeedRemotePhase()
     if (!Upscaled()) Seed(_high);
 }
 
-std::optional<Trial> Search::NextProbe(BistroBenchmarkData::Csv& csv)
+std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal)
 {
     while (!_initialPlacements.empty())
     {
@@ -270,6 +361,7 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::Csv& csv)
         {
             auto trial = Make(settings, "initial DXGI-order adapter probe", false);
             trial.RequireLive = true;
+            trial.Candidate = CandidateClass::InitialAdapter;
             return trial;
         }
     }
@@ -277,68 +369,82 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::Csv& csv)
     {
         ++_probeIndex;
         Trial trial;
-        if (!_proposals.empty() && (_probeIndex % 3 != 0 || (_priority.empty() && _pending.empty())))
+        enum class DispatchSlot { Scheduled, CombinePlacements, RefinePlacements };
+        constexpr unsigned DispatchCycleLength = 3;
+        const auto slot = DispatchSlot(_probeIndex % DispatchCycleLength);
+        if (!_proposals.empty() && (slot != DispatchSlot::Scheduled || (_priority.empty() && _pending.empty())))
         {
             // Alternate combinations of consumed work and refinements of measured leaders.
-            const bool preferMix = _probeIndex % 3 == 1;
+            const bool preferMix = slot == DispatchSlot::CombinePlacements;
             const auto order = [preferMix](const MeasuredProposal& proposal) {
-                return std::tuple{(proposal.Kind == ProposalKind::Mixed) != preferMix,
-                    proposal.Kind == ProposalKind::Refinement, proposal.Cost, proposal.Kind};
+                const bool outsidePreferredClass = (proposal.Kind == CandidateClass::Mixed) != preferMix;
+                const bool refinement = proposal.Kind == CandidateClass::MeasuredRefinement;
+                return std::tuple{outsidePreferredClass, refinement, proposal.Cost, proposal.Kind};
             };
             const auto best = std::min_element(_proposals.begin(), _proposals.end(), [&](const auto& a, const auto& b) {
                 return order(a.second) < order(b.second);
             });
             trial = Make(best->first, std::move(best->second.Source), false);
-            trial.RequireLive = best->second.Kind == ProposalKind::CompareLight;
+            trial.RequireLive = best->second.Kind == CandidateClass::CompareLight;
+            trial.Candidate = best->second.Kind;
             _proposals.erase(best);
         }
         else
         {
-            const bool preferPriority = RemotePhase() ? _probeIndex % 2 != 0 : _probeIndex % 3 != 0;
-            auto& queue = !_priority.empty() && (_pending.empty() || preferPriority) ? _priority : _pending;
+            constexpr unsigned RemoteQueueCycleLength = 2;
+            const bool preferPriority = RemotePhase() ? _probeIndex % RemoteQueueCycleLength != 0 : slot != DispatchSlot::Scheduled;
+            const bool priority = !_priority.empty() && (_pending.empty() || preferPriority);
+            auto& queue = priority ? _priority : _pending;
             trial = std::move(queue.front());
+            trial.Candidate = priority ? CandidateClass::Priority : CandidateClass::Scheduled;
             queue.pop_front();
             const auto measured = _proposals.find(trial.Settings);
-            if (measured != _proposals.end() && measured->second.Kind >= ProposalKind::CompareLight) continue;
+            if (measured != _proposals.end() && measured->second.Kind >= CandidateClass::CompareLight) continue;
             _proposals.erase(trial.Settings);
         }
         const auto previous = _short.find(trial.Settings);
         const bool needsLiveTiming = trial.RequireLive && previous != _short.end() && previous->second.Reused;
         if (!needsLiveTiming && (previous != _short.end() || (RemotePhase() && !_dispatched.insert(trial.Settings).second))) continue;
-        if (!RemotePhase() || trial.RequireLive || !SkipEstimated(trial, csv)) return trial;
+        if (!RemotePhase() || trial.RequireLive || !SkipEstimated(trial, journal)) return trial;
     }
     return {};
 }
 
-std::optional<Trial> Search::PerformanceConfirmation(BistroBenchmarkData::Csv& csv)
+std::optional<Trial> Search::PerformanceConfirmation(BistroBenchmarkData::RunJournal& journal)
 {
     if (!LowFirst()) return {};
     for (;;)
     {
-        if (_performance.Full.empty() && _pending.empty() && _priority.empty()) AdvancePerformance(csv);
+        if (_performance.Full.empty() && _pending.empty() && _priority.empty()) AdvancePerformance(journal);
         if (_performance.Full.empty()) return {};
-        auto [settings, source] = std::move(_performance.Full.front());
+        auto [settings, source, sourceTrial, sourcePass] = std::move(_performance.Full.front());
         _performance.Full.pop_front();
         if (!_fullSettings.count(settings))
         {
             auto trial = Make(settings, std::move(source), true);
+            trial.SourceTrial = sourceTrial;
+            trial.SourcePass = sourcePass;
             return trial;
         }
     }
 }
 
-std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::Csv& csv, bool canProbe)
+std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe)
 {
     if (_quality.RecheckSaved)
     {
         _quality.RecheckSaved = false;
         if (const auto* saved = SavedPreset(Upscaled()); saved && !_fullSettings.count(saved->Settings))
-            return Make(saved->Settings, "remeasure saved preset", true);
+        {
+            auto trial = Make(saved->Settings, "remeasure saved preset", true);
+            trial.SourcePass = saved->PassId;
+            return trial;
+        }
     }
     if (_pending.empty())
-        if (auto full = AdvanceQuality(csv, canProbe)) return full;
+        if (auto full = AdvanceQuality(journal, canProbe)) return full;
     if (canProbe)
-        if (auto probe = NextProbe(csv)) return probe;
+        if (auto probe = NextProbe(journal)) return probe;
     if (const auto* finalist = QualityFinalist()) return Confirm(*finalist);
     if (const auto* reserve = Finalist()) return Confirm(*reserve);
     return {};
@@ -377,10 +483,13 @@ Trial Search::Confirm(const Result& result)
 {
     if (ShortFps(result) < Threshold[_profile]) _triedClosest = true;
     const auto source = _retryFull.count(result.ConfirmationSettings) ? "retry finalist of trial " : "finalist of trial ";
-    return Make(result.ConfirmationSettings, source + std::to_string(result.Id), true);
+    auto trial = Make(result.ConfirmationSettings, source + std::to_string(result.Id), true);
+    trial.SourceTrial = result.Id;
+    trial.SourcePass = result.PassId;
+    return trial;
 }
 
-void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv, std::string_view rejection)
+void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection)
 {
     if (RemotePhase())
         for (size_t i = 0; i < trial.Settings.Owners.size(); ++i)
@@ -393,13 +502,12 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             seen.Completed = trial.Id;
             if (result.Settings.Owners[i] == peer) seen.Consumed = trial.Id;
         }
-    const bool outputUnavailable = rejection == "requested output size unavailable";
     if (trial.Comparison || trial.Reference)
     {
-        RecordComparison(trial, result, csv);
+        RecordComparison(trial, result, journal);
         return;
     }
-    if (trial.Id == _calibrationId)
+    if (trial.IsCalibration)
     {
         if (result.Valid && trial.Settings == result.Settings)
         {
@@ -424,7 +532,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             {
                 ObserveComposition(result);
                 _confirmed.push_back(result);
-                SaveReferences();
+                _referencesChanged = true;
             }
             return;
         }
@@ -445,24 +553,24 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 return;
             }
             _confirmed.push_back(result);
-            SaveReferences();
+            _referencesChanged = true;
         }
-        else if (outputUnavailable || rejection == "requested image mode unavailable" ||
-            rejection == "reconstruction failed" || rejection == "requested post adapter unavailable" ||
-            rejection == "frame generation is active" || !_retryFull.insert(trial.Settings).second)
+        else if (rejection == TrialFailure::OutputUnavailable || rejection == TrialFailure::ImageModeUnavailable ||
+            rejection == TrialFailure::ReconstructionFailed || rejection == TrialFailure::PostAdapterUnavailable ||
+            rejection == TrialFailure::FrameGenerationActive || !_retryFull.insert(trial.Settings).second)
             _fullSettings.insert(trial.Settings);
         return;
     }
-    ObserveCosts(trial, result, csv);
+    ObserveCosts(trial, result, journal);
     const bool differentLayout = _tuningImage && (result.MixedOwners || !(trial.Settings == result.Settings));
     if (!result.Valid || differentLayout)
     {
         _failedProbes.insert(trial.Settings);
         ++_rejected[Upscaled()];
         if (result.Valid && differentLayout)
-            csv.Config("Trial." + std::to_string(trial.Id) + ".ComparisonEligibility", "effective placement differs from requested layout");
+            journal.TrialField(trial.Id, "ComparisonEligibility", "effective placement differs from requested layout");
         if (!RemotePhase() || _tuningImage) return;
-        if (rejection == "reflection face deadline missed")
+        if (rejection == TrialFailure::ReflectionDeadlineMissed)
         {
             ExpandPolicies(trial, result);
             ScheduleReflectionVariants(trial.Settings, "different reflection workload after missed deadline", true);
@@ -497,10 +605,9 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 const auto* full = QualityFull(_quality.Candidate);
                 const double deficit = 1000. / (full ? full->Fps : ShortFps(*base)) - 1000. / Threshold[Quality];
                 const double saved = 1000. / base->Fps - 1000. / result.Fps;
-                const auto key = "Trial." + std::to_string(result.Id) + ".QualityTrade.";
-                csv.Config(key + "ComparedTrial", std::to_string(base->Id));
-                csv.Config(key + "DeficitMs", BistroBenchmarkData::Csv::Number((std::max)(0., deficit)));
-                csv.Config(key + "SavedMeanMs", BistroBenchmarkData::Csv::Number(saved));
+                journal.TrialField(result.Id, "QualityTrade.ComparedTrial", std::to_string(base->Id));
+                journal.TrialField(result.Id, "QualityTrade.DeficitMs", BistroBenchmarkData::RunJournal::Number((std::max)(0., deficit)));
+                journal.TrialField(result.Id, "QualityTrade.SavedMeanMs", BistroBenchmarkData::RunJournal::Number(saved));
             }
         return;
     }
@@ -509,7 +616,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         ObserveComposition(result);
         return;
     }
-    if (!LowFirst()) Expand(trial, result, csv);
+    if (!LowFirst()) Expand(trial, result, journal);
     else if (_performance.Stage == PerformanceStage::RemovalResults && ShortFps(result) >= Threshold[Performance])
     {
         const auto* base = PerformanceMeasure(_performance.Anchor, true);
@@ -518,10 +625,10 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     }
 }
 
-void Search::Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
-    ConsoleModule& console, const std::filesystem::path& output) const
+std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journal, std::string_view reason) const
 {
-    if (const auto* selected = Winner()) csv.Config("SelectedImage", selected->Settings.Provider ? "Upscaled" : "Native");
+    std::vector<PresetChoice> presets;
+    if (const auto* selected = Winner()) journal.Config("SelectedImage", selected->Settings.Provider ? "Upscaled" : "Native");
     const Result* native = nullptr;
     const auto changes = [&](const std::string& key, const Result& before, const Result& after, bool improvementsOnly)
     {
@@ -531,11 +638,11 @@ void Search::Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
             const auto from = before.Activity[i] ? before.Settings.Levels[i] : Off;
             const auto to = after.Activity[i] ? after.Settings.Levels[i] : Off;
             if (from != to && (!improvementsOnly || to > from))
-                csv.Config(key, std::string(_techniques[i].Pass) + " " + names[from] + " -> " + names[to]);
+                journal.Config(key, std::string(_techniques[i].Pass) + " " + names[from] + " -> " + names[to]);
         }
         if (after.Activity[ProbeQuality] && before.Activity[ProbeQuality] && after.Settings.ProbeFrequency != before.Settings.ProbeFrequency &&
             (!improvementsOnly || after.Settings.ProbeFrequency > before.Settings.ProbeFrequency))
-            csv.Config(key, "reflection probe update frequency " + std::to_string(int(before.Settings.ProbeFrequency)) +
+            journal.Config(key, "reflection probe update frequency " + std::to_string(int(before.Settings.ProbeFrequency)) +
                 " -> " + std::to_string(int(after.Settings.ProbeFrequency)));
     };
     for (bool upscaled : {false, true})
@@ -544,27 +651,13 @@ void Search::Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
         const auto prefix = std::string(upscaled ? "Upscaled." : "Native.") + ProfileName[_profile] + ".";
         const auto* remote = _remote ? Best(upscaled, true) : nullptr;
         const auto* reference = BestReference(upscaled);
-        const auto* best = remote && (!reference || Better(*remote, *reference)) ? remote : reference;
-        ReportResult(csv, prefix, best);
+        const char* criterion = nullptr;
+        const auto* best = remote && (!reference || Better(*remote, *reference, false, false, &criterion)) ? remote : reference;
+        ReportResult(journal, prefix, best);
+        if (criterion) journal.Config(prefix + "RankingCriterion", criterion);
         if (!upscaled) native = best;
         else if (native && best) changes(prefix + "ChangeFromNative", *native, *best, false);
-        if (best)
-        {
-            auto path = output.parent_path() / (output.stem().wstring() + (upscaled ? L"-upscaled.ini" : L"-native.ini"));
-            auto patch = Patch(best->Settings);
-            const auto extraBegin = patch.size();
-            constexpr auto atlasCount = L"Render.Shadows.Local.AtlasCount";
-            patch.emplace_back(atlasCount, console.FindConsoleVariable(atlasCount).GetString());
-            patch.emplace_back(L"Render.FrameGeneration.Provider", "0");
-            const auto saved = console.SavePatchIni(path, patch);
-            if (saved.Error.empty())
-            {
-                csv.Config(prefix + "PresetFile", path.filename().u8string());
-                for (size_t i = extraBegin; i < patch.size(); ++i)
-                    csv.Config(prefix + "Preset." + std::filesystem::path(patch[i].first).u8string(), patch[i].second);
-            }
-            else csv.Config(prefix + "PresetError", saved.Error);
-        }
+        if (best) presets.push_back({upscaled, prefix, Patch(best->Settings)});
         if (_remote)
         {
             for (const int peer : _adapters)
@@ -573,24 +666,24 @@ void Search::Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
                 const PeerCoverage seen = it == _peerCoverage[upscaled].end() ? PeerCoverage{} : it->second;
                 const auto key = prefix + "Peer." + std::to_string(peer) + ".";
                 if (seen.Consumed)
-                    csv.Config(key + "ConsumedTrial", std::to_string(seen.Consumed));
+                    journal.Config(key + "ConsumedTrial", std::to_string(seen.Consumed));
                 else if (seen.Completed)
-                    csv.Config(key + "NoConsumedWork", "placement fell back or no consumer observed / trial " + std::to_string(seen.Completed));
+                    journal.Config(key + "NoConsumedWork", "placement fell back or no consumer observed / trial " + std::to_string(seen.Completed));
                 else
-                    csv.Config(key + "NoCompletedMeasurement", seen.Attempt ? "last unsuccessful trial " +
+                    journal.Config(key + "NoCompletedMeasurement", seen.Attempt ? "last unsuccessful trial " +
                         std::to_string(seen.Attempt) : "no trial completed before search ended");
             }
-            ReportResult(csv, prefix + "SingleGPU.", reference);
-            ReportResult(csv, prefix + "MultiGPU.", remote);
+            ReportResult(journal, prefix + "SingleGPU.", reference);
+            ReportResult(journal, prefix + "MultiGPU.", remote);
             if (reference && !remote)
-                csv.Config(prefix + "Winner", "Single GPU");
+                journal.Config(prefix + "Winner", "Single GPU");
             if (!reference || !remote)
-                csv.Config(prefix + "Comparison", !reference ?
+                journal.Config(prefix + "Comparison", !reference ?
                     "no confirmed Single GPU route in this run for this image mode" :
                     "no verified route with a consumed remote publication");
             else
             {
-                csv.Config(prefix + "Winner", best == reference ? "Single GPU" : "Multi-GPU");
+                journal.Config(prefix + "Winner", best == reference ? "Single GPU" : "Multi-GPU");
                 const auto* comparable = SameImage(*remote, *reference) ? reference : nullptr;
                 if (upscaled && !comparable)
                     for (const auto& measured : _supersededImages)
@@ -598,29 +691,31 @@ void Search::Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
                             comparable = &measured;
                 if (comparable)
                 {
-                    csv.Config(prefix + "SameImageBaselineTrial", std::to_string(comparable->Id));
-                    csv.Config(prefix + "SameImageFpsGainPct",
-                        BistroBenchmarkData::Csv::Number(100 * (remote->Fps / comparable->Fps - 1)));
+                    journal.Config(prefix + "SameImageBaselineTrial", std::to_string(comparable->Id));
+                    if (comparable->PassId) journal.Config(prefix + "SameImageBaselinePassId", std::to_string(comparable->PassId));
+                    journal.Config(prefix + "SameImageFpsGainPct",
+                        BistroBenchmarkData::RunJournal::Number(100 * (remote->Fps / comparable->Fps - 1)));
                 }
                 else
                 {
-                    csv.Config(prefix + "Comparison", "compare measured render size, technique levels and local-shadow coverage");
+                    journal.Config(prefix + "Comparison", "compare measured render size, technique levels and local-shadow coverage");
                     changes(prefix + "ImprovedSetting", *reference, *remote, true);
                 }
             }
         }
         if (const auto& probe = _nearest[upscaled]; probe)
         {
-            csv.Config(prefix + "ProbeTrial", std::to_string(probe->Id));
-            csv.Config(prefix + "ProbeFPS", BistroBenchmarkData::Csv::Number(ShortFps(*probe)));
+            journal.Config(prefix + "ProbeTrial", std::to_string(probe->Id));
+            journal.Config(prefix + "ProbeFPS", BistroBenchmarkData::RunJournal::Number(ShortFps(*probe)));
         }
         if (const auto& detail = _detail[upscaled]; detail)
-            csv.Config(prefix + "DetailedBelowTargetTrial", std::to_string(detail->Id));
+            journal.Config(prefix + "DetailedBelowTargetTrial", std::to_string(detail->Id));
         if (const auto& closest = _nearMiss[upscaled]; closest)
-            csv.Config(prefix + "ClosestBelowTargetTrial", std::to_string(closest->Id));
-        csv.Config(prefix + "RejectedProbes", std::to_string(_rejected[upscaled]));
-        csv.Config(prefix + "StopReason", reason);
+            journal.Config(prefix + "ClosestBelowTargetTrial", std::to_string(closest->Id));
+        journal.Config(prefix + "RejectedProbes", std::to_string(_rejected[upscaled]));
+        journal.Config(prefix + "StopReason", reason);
     }
+    return presets;
 }
 
 void Search::BeginImageSearch(int owner)
@@ -734,7 +829,7 @@ std::optional<Trial> Search::InspectNextImage(bool canInspect)
     return {};
 }
 
-void Search::RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::Csv& csv)
+void Search::RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal)
 {
     if (!available)
     {
@@ -748,7 +843,7 @@ void Search::RecordImageMode(const Trial& trial, std::optional<bool> available, 
         return;
     }
     if (_referenceProviders.try_emplace(owner, trial.Settings.Provider).second)
-        csv.Config("ReconstructionOwner." + std::to_string(owner) + ".ReferenceProvider", std::to_string(trial.Settings.Provider));
+        journal.Config("ReconstructionOwner." + std::to_string(owner) + ".ReferenceProvider", std::to_string(trial.Settings.Provider));
     auto& steps = _images[owner];
     steps.push_back(trial.Settings.Preset);
     std::sort(steps.begin(), steps.end(), [](int a, int b) { return ImageRank(a) < ImageRank(b); });
@@ -923,7 +1018,7 @@ bool Search::NeedsImageNative() const
     return !ImageNativeReference();
 }
 
-std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool canInspect, bool canProbe,
+std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
     bool canConfirm, bool canMeasureNative)
 {
     const auto ownerPrefix = "ReconstructionOwner." + std::to_string(_imageOwner) + ".";
@@ -938,13 +1033,13 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
                 _imageNative = ImageNativeState::Measuring;
                 return Make(_imageLayout, "confirm Native on the candidate post layout", true);
             }
-            csv.Config(ownerPrefix + "NativeStatus", attempted ? "exact Native route rejected" :
+            journal.Config(ownerPrefix + "NativeStatus", attempted ? "exact Native route rejected" :
                 _imageOwner >= 0 ? "budget cannot fit Native, SDK discovery, reference probe and confirmation" : "no confirmed local Native route");
-            csv.Config(ownerPrefix + "Status", "upscaled search skipped without confirmed Native");
+            journal.Config(ownerPrefix + "Status", "upscaled search skipped without confirmed Native");
             return {};
         }
         _imageNative = ImageNativeState::Confirmed;
-        csv.Config(ownerPrefix + "NativeTrial", std::to_string(full->Id));
+        journal.Config(ownerPrefix + "NativeTrial", std::to_string(full->Id));
     }
     if (_imageReferenceIssued) return {};
     if (!_discoveryInterruptedByBudget)
@@ -952,7 +1047,7 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
     if (Steps(_imageOwner).empty())
     {
         const bool exhausted = !_discoveryInterruptedByBudget && _discoveryProvider == _discoveryProviders.size();
-        csv.Config(ownerPrefix + "Status", exhausted ? "no working reference SDK" : "reference discovery stopped by budget");
+        journal.Config(ownerPrefix + "Status", exhausted ? "no working reference SDK" : "reference discovery stopped by budget");
         return {};
     }
     if (canProbe)
@@ -963,8 +1058,8 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
         }
         else
         {
-            if (_pending.empty() && _priority.empty()) AdvancePerformance(csv);
-            if (auto probe = NextProbe(csv)) return probe;
+            if (_pending.empty() && _priority.empty()) AdvancePerformance(journal);
+            if (auto probe = NextProbe(journal)) return probe;
         }
     }
     const Result* best = nullptr;
@@ -973,7 +1068,7 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
             best = &result;
     if (!best || !canConfirm)
     {
-        csv.Config(ownerPrefix + "Status", best ? "reference confirmation skipped by budget" :
+        journal.Config(ownerPrefix + "Status", best ? "reference confirmation skipped by budget" :
             canProbe ? "no valid reference probe" : "reference FPS probe skipped by budget");
         return {};
     }
@@ -981,17 +1076,19 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
     auto trial = Make(best->Settings, "confirm reference upscaler / trial " + std::to_string(best->Id), true);
     trial.Reference = true;
     trial.ExpectedRender = best->Render;
+    trial.SourceTrial = best->Id;
+    trial.SourcePass = best->PassId;
     trial.Comparison = ++_nextComparison;
     const auto prefix = "ReconstructionComparison." + std::to_string(trial.Comparison) + ".";
-    csv.Config(prefix + "Mode", ModeName(trial.Settings.Preset));
-    csv.Config(prefix + "Owner", std::to_string(_imageOwner));
-    csv.Config(prefix + "ReferenceTrial", std::to_string(trial.Id));
-    csv.Config(prefix + "Participant", std::to_string(trial.Id) + " " + std::to_string(trial.Settings.Provider));
-    csv.Config(prefix + "Status", "confirming reference");
+    journal.Config(prefix + "Mode", ModeName(trial.Settings.Preset));
+    journal.Config(prefix + "Owner", std::to_string(_imageOwner));
+    journal.Config(prefix + "ReferenceTrial", std::to_string(trial.Id));
+    journal.Config(prefix + "Participant", std::to_string(trial.Id) + " " + std::to_string(trial.Settings.Provider));
+    journal.Config(prefix + "Status", "confirming reference");
     return trial;
 }
 
-std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm)
+std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe, bool canConfirm)
 {
     if (!_comparison) return {};
     auto& state = *_comparison;
@@ -1003,7 +1100,9 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::Csv& csv, 
         trial.RequireLive = true;
         trial.Comparison = _nextComparison;
         trial.ExtendedWindows = !full && state.ReferenceProbe.CoveredExtraWindows;
-        csv.Config(prefix + "Participant", std::to_string(trial.Id) + " " + std::to_string(config.Provider));
+        trial.SourceTrial = reference.Id;
+        trial.SourcePass = reference.PassId;
+        journal.Config(prefix + "Participant", std::to_string(trial.Id) + " " + std::to_string(config.Provider));
         return trial;
     };
     constexpr auto providers = std::array{Provider::DLSS, Provider::FSR, Provider::XeSS, Provider::NIS, Provider::TAA};
@@ -1015,7 +1114,7 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::Csv& csv, 
         const bool supported = CanRequestMode(config.Provider, config.Preset) &&
             !_unavailableModes.count({config.Owners[Post], config.Provider, config.Preset});
         if (supported && canProbe) return make(config, "challenger on the reference preset", false);
-        csv.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
+        journal.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
             std::to_string(config.Provider) + " " + ModeName(config.Preset));
     }
     const double target = Threshold[_profile];
@@ -1029,7 +1128,7 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::Csv& csv, 
             const bool supported = CanRequestMode(higher.Provider, higher.Preset) &&
                 !_unavailableModes.count({higher.Owners[Post], higher.Provider, higher.Preset});
             if (supported && canProbe) return make(higher, "one preset higher for the best challenger", false);
-            csv.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
+            journal.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
                 std::to_string(higher.Provider) + " " + ModeName(higher.Preset));
         }
     }
@@ -1041,31 +1140,33 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::Csv& csv, 
         {
             auto trial = make(candidate->Settings, "confirm the best challenger", true);
             trial.ExpectedRender = candidate->Render;
+            trial.SourceTrial = candidate->Id;
+            trial.SourcePass = candidate->PassId;
             return trial;
         }
-        csv.Config(prefix + "SkippedBudget", std::to_string(candidate->Settings.Provider) + " full route");
+        journal.Config(prefix + "SkippedBudget", std::to_string(candidate->Settings.Provider) + " full route");
     }
-    FinishComparison(csv, "reference retained");
+    FinishComparison(journal, "reference retained");
     return {};
 }
 
-void Search::InterruptComparison(BistroBenchmarkData::Csv& csv, const Trial& trial) const
+void Search::InterruptComparison(BistroBenchmarkData::RunJournal& journal, const Trial& trial) const
 {
     if (_comparison || trial.Reference)
-        csv.Config("ReconstructionComparison." + std::to_string(_nextComparison) + ".Status", "interrupted");
+        journal.Config("ReconstructionComparison." + std::to_string(_nextComparison) + ".Status", "interrupted");
 }
 
-void Search::FinishComparison(BistroBenchmarkData::Csv& csv, std::string_view status)
+void Search::FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status)
 {
     const auto& reference = _comparison->Reference;
     const auto prefix = "ReconstructionComparison." + std::to_string(_nextComparison) + ".";
-    csv.Config(prefix + "WinningTrial", std::to_string(reference.Id));
-    csv.Config(prefix + "Status", status);
+    journal.Config(prefix + "WinningTrial", std::to_string(reference.Id));
+    journal.Config(prefix + "Status", status);
     _lockedImages.insert_or_assign(_imageOwner, reference.Settings);
     _comparison.reset();
 }
 
-void Search::RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv)
+void Search::RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     const auto prefix = "ReconstructionComparison." + std::to_string(trial.Comparison) + ".";
     const bool requested = result.Valid && !result.MixedOwners && trial.Settings == result.Settings;
@@ -1074,15 +1175,15 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
         _fullSettings.insert(trial.Settings);
         if (!requested)
         {
-            csv.Config(prefix + "Status", "reference route rejected");
+            journal.Config(prefix + "Status", "reference route rejected");
             return;
         }
         ObserveComposition(result);
         _confirmed.push_back(result);
-        SaveReferences();
+        _referencesChanged = true;
         _lockedImages.insert_or_assign(_imageOwner, result.Settings);
         _comparison = ImageComparison{result, _short.at(trial.Settings)};
-        csv.Config(prefix + "Status", "probing challengers");
+        journal.Config(prefix + "Status", "probing challengers");
         return;
     }
 
@@ -1090,7 +1191,7 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
     auto& reference = state.Reference;
     const bool sameActivity = result.Activity == (trial.Full ? reference.Activity : state.ReferenceProbe.Activity);
     if (result.Valid && (!requested || !sameActivity))
-        csv.Config("Trial." + std::to_string(trial.Id) + ".ComparisonEligibility",
+        journal.TrialField(trial.Id, "ComparisonEligibility",
             requested ? "measured technique activity differs" : "effective placement differs from requested layout");
     const auto target = Threshold[_profile];
     if (!trial.Full)
@@ -1120,10 +1221,10 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
         const auto incumbent = std::find_if(_confirmed.begin(), _confirmed.end(), [&](const Result& r) { return r.Id == reference.Id; });
         *incumbent = result;
         reference = result;
-        SaveReferences();
+        _referencesChanged = true;
     }
     else if (requested && sameActivity) _supersededImages.push_back(result);
-    FinishComparison(csv, wins ? "challenger selected" : "reference retained");
+    FinishComparison(journal, wins ? "challenger selected" : "reference retained");
 }
 
 const Result* Search::SavedPreset(bool upscaled) const
@@ -1135,7 +1236,7 @@ const Result* Search::SavedPreset(bool upscaled) const
     return best;
 }
 
-std::optional<Config> Search::SavedCompetitor(const Result& saved) const
+const Result* Search::SavedCompetitor(const Result& saved) const
 {
     const auto& base = saved.Settings;
     const Result* nearest = nullptr;
@@ -1149,7 +1250,7 @@ std::optional<Config> Search::SavedCompetitor(const Result& saved) const
         if (bool(result.Settings.Provider) == bool(base.Provider) && !(result.Settings == base) &&
             (!nearest || distance(result) < distance(*nearest) || (distance(result) == distance(*nearest) &&
                 Better(result, *nearest)))) nearest = &result;
-    return nearest ? std::optional<Config>(nearest->Settings) : std::nullopt;
+    return nearest;
 }
 
 const Result* Search::QualityFull(const Config& settings) const
@@ -1198,7 +1299,7 @@ void Search::QueueQualityAlternative(Config settings, const std::string& source)
     if (!QualityFull(settings) && !_fullSettings.count(settings)) Schedule(settings, source);
 }
 
-std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::Csv& csv, bool canProbe)
+std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe)
 {
     auto& progress = _quality;
     const double threshold = Threshold[Quality];
@@ -1410,7 +1511,7 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::Csv& csv, bool 
             {
                 const auto* base = QualityFull(progress.Anchor);
                 if (!base) base = QualityShort(progress.Anchor);
-                WriteRemovalEvidence(*base, csv);
+                WriteRemovalEvidence(*base, journal);
                 for (size_t i = 0; i < base->Activity.size(); ++i)
                     if (base->Activity[i] && (_techniques[i].Enable || _techniques[i].ScaledOff))
                     {
@@ -1481,20 +1582,19 @@ void Search::ReducePerformanceQuality(const Result* full)
     _performance.RemainingDeficit = full ? 1000. / full->Fps - 1000. / Threshold[Performance] : 0;
 }
 
-void Search::WriteRemovalEvidence(const Result& base, BistroBenchmarkData::Csv& csv) const
+void Search::WriteRemovalEvidence(const Result& base, BistroBenchmarkData::RunJournal& journal) const
 {
-    const auto key = "Trial." + std::to_string(base.Id) + ".Removal.";
-    csv.Config(key + "ImageMode", base.Settings.Provider ? "upscaled provider " +
+    journal.TrialField(base.Id, "Removal.ImageMode", base.Settings.Provider ? "upscaled provider " +
         std::to_string(base.Settings.Provider) + " preset " + std::to_string(base.Settings.Preset) : "Native");
-    csv.Config(key + "Output", std::to_string(base.Output.first) + "x" + std::to_string(base.Output.second));
-    csv.Config(key + "FPS", BistroBenchmarkData::Csv::Number(ShortFps(base)));
+    journal.TrialField(base.Id, "Removal.Output", std::to_string(base.Output.first) + "x" + std::to_string(base.Output.second));
+    journal.TrialField(base.Id, "Removal.FPS", BistroBenchmarkData::RunJournal::Number(ShortFps(base)));
     for (size_t i = 0; i < base.Activity.size(); ++i)
         if (base.Activity[i])
-            csv.Config(key + "ActiveTechnique", std::string(_techniques[i].Pass) + "=" +
+            journal.TrialField(base.Id, "Removal.ActiveTechnique", std::string(_techniques[i].Pass) + "=" +
                 (_techniques[i].Quality ? std::to_string(QualityValue(i, base.Settings.Levels[i])) : "On"));
 }
 
-void Search::AdvancePerformance(BistroBenchmarkData::Csv& csv)
+void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
 {
     auto& progress = _performance;
     const auto passes = [&](const Result* result) { return result && ShortFps(*result) >= Threshold[Performance]; };
@@ -1537,7 +1637,7 @@ void Search::AdvancePerformance(BistroBenchmarkData::Csv& csv)
             const auto* measure = PerformanceMeasure(progress.Anchor, true);
             if (!measure) { progress.Stage = PerformanceStage::Done; break; }
             const auto& base = *measure;
-            WriteRemovalEvidence(base, csv);
+            WriteRemovalEvidence(base, journal);
             progress.Alternatives.clear();
             for (size_t i = 0; i < base.Activity.size(); ++i)
                 if (base.Activity[i] && (_techniques[i].Enable || _techniques[i].ScaledOff))
@@ -1599,7 +1699,7 @@ void Search::AdvancePerformance(BistroBenchmarkData::Csv& csv)
                 if (_tuningImage) break;
                 if (!_fullSettings.count(next))
                 {
-                    progress.Full.emplace_back(next, "confirm High / trial " + std::to_string(result->Id));
+                    progress.Full.push_back({next, "confirm High / trial " + std::to_string(result->Id), result->Id, result->PassId});
                     progress.ConfirmingHigh = true;
                 }
                 else
@@ -1655,10 +1755,9 @@ void Search::AdvancePerformance(BistroBenchmarkData::Csv& csv)
                 if (const auto* result = PerformanceMeasure(candidate))
                 {
                     const auto gain = 1000. / base.Fps - 1000. / result->Fps;
-                    const auto key = "Trial." + std::to_string(result->Id) + ".QualityTrade.";
-                    csv.Config(key + "ComparedTrial", std::to_string(base.Id));
-                    csv.Config(key + "DeficitMs", BistroBenchmarkData::Csv::Number(deficit));
-                    csv.Config(key + "SavedMeanMs", BistroBenchmarkData::Csv::Number(gain));
+                    journal.TrialField(result->Id, "QualityTrade.ComparedTrial", std::to_string(base.Id));
+                    journal.TrialField(result->Id, "QualityTrade.DeficitMs", BistroBenchmarkData::RunJournal::Number(deficit));
+                    journal.TrialField(result->Id, "QualityTrade.SavedMeanMs", BistroBenchmarkData::RunJournal::Number(gain));
                     const bool covers = passes(result) && gain >= progress.RemainingDeficit;
                     if (covers ? (!covered || Better(*result, *best, false, true)) :
                         (!covered && (!best || gain > bestSaving)))
@@ -1801,62 +1900,17 @@ void Search::ObserveComposition(const Result& result)
     }
 }
 
-bool Search::ReadReference(std::istream& file, Result& r)
+std::optional<std::vector<ReferenceSeed>> Search::TakeReferenceUpdate()
 {
-    std::string line;
-    if (!std::getline(file >> std::ws, line)) return false;
-    std::istringstream input(line);
-    r.ShadowTexels.reset();
-    r.SectionShadowTexels.fill(-1);
-    if (!(input >> r.Id >> r.Settings.Provider >> r.Settings.Preset >> r.Output.first >> r.Output.second >>
-        r.Render.first >> r.Render.second >> r.Fps >> r.P95 >> std::quoted(r.SourceCsv))) return false;
-    int frequency;
-    if (!(input >> frequency >> r.Settings.ProbeCapture >> r.Settings.ProbeDelivery) ||
-        frequency < 0 || frequency > int(Frequency::Epic) ||
-        r.Settings.ProbeCapture < 0 || r.Settings.ProbeCapture > 1 || r.Settings.ProbeDelivery != 0) return false;
-    r.Settings.ProbeFrequency = Frequency(frequency);
-    if (!std::isfinite(r.Fps) || r.Fps <= 0 || !std::isfinite(r.P95) || r.P95 <= 0 ||
-        r.Settings.Provider < 0 || r.Settings.Provider >= int(GDX12UpscalerProvider::Count) ||
-        r.Settings.Preset < 0 || r.Settings.Preset >= int(GDX12UpscalerQuality::Count)) return false;
-    for (size_t i = 0; i < r.Activity.size(); ++i)
+    if (!std::exchange(_referencesChanged, false)) return {};
+    std::vector<ReferenceSeed> references;
+    const auto append = [&](const Result& result, bool selected)
     {
-        unsigned level;
-        if (!(input >> level >> r.Activity[i]) || level > Epic) return false;
-        r.Settings.Levels[i] = Level(level);
-    }
-    if (input >> std::ws && !input.eof())
-    {
-        double texels;
-        if (!(input >> texels) || !std::isfinite(texels) || texels < 0) return false;
-        r.ShadowTexels = texels;
-        for (double& section : r.SectionShadowTexels)
-            if (!(input >> section) || !std::isfinite(section) || (section < 0 && section != -1)) return false;
-        if (!(input >> std::ws).eof()) return false;
-    }
-    r.Valid = true;
-    return true;
-}
-
-void Search::SaveReferences() const
-{
-    auto pending = _baselineFile;
-    pending += ".tmp";
-    std::ofstream output(pending, std::ios::trunc);
-    output << std::quoted(_conditions) << '\n' << std::setprecision(17);
-    const auto write = [&output](const Result& r)
-    {
-        output << r.Id << ' ' << r.Settings.Provider << ' ' << r.Settings.Preset << ' ' <<
-            r.Output.first << ' ' << r.Output.second << ' ' << r.Render.first << ' ' << r.Render.second <<
-            ' ' << r.Fps << ' ' << r.P95 << ' ' << std::quoted(r.SourceCsv) << ' ' <<
-            int(r.Settings.ProbeFrequency) << ' ' << r.Settings.ProbeCapture << ' ' << r.Settings.ProbeDelivery;
-        for (size_t i = 0; i < r.Activity.size(); ++i)
-            output << ' ' << unsigned(r.Settings.Levels[i]) << ' ' << r.Activity[i];
-        if (r.ShadowTexels)
-        {
-            output << ' ' << *r.ShadowTexels;
-            for (const double section : r.SectionShadowTexels) output << ' ' << section;
-        }
-        output << '\n';
+        if (!result.PassId) return;
+        const auto& settings = result.Settings;
+        references.push_back({selected, result.PassId, result.Id, settings.Provider, settings.Preset,
+            result.Output, result.Render, result.Fps, result.P95, settings.ProbeFrequency, settings.ProbeCapture,
+            settings.ProbeDelivery, settings.Levels, result.Activity, result.ShadowTexels, result.SectionShadowTexels});
     };
     const auto* winner = BestReference(false);
     if (const auto* upscaled = BestReference(true); upscaled && (!winner || Better(*upscaled, *winner))) winner = upscaled;
@@ -1866,14 +1920,11 @@ void Search::SaveReferences() const
         seed.Settings.Owners = _high.Owners;
         seed.Settings.Sync = _high.Sync;
         seed.Settings = Canonical(std::move(seed.Settings));
-        output << "selected ";
-        write(seed);
+        append(seed, true);
     }
-    for (const auto& r : _confirmed)
-        if (!r.Remote) { output << "local "; write(r); }
-    output.close();
-    if (!output || !MoveFileExW(pending.c_str(), _baselineFile.c_str(), MOVEFILE_REPLACE_EXISTING))
-        throw std::runtime_error("Cannot save Single GPU reference");
+    for (const auto& result : _confirmed)
+        if (!result.Remote) append(result, false);
+    return references;
 }
 
 bool Search::SameImage(const Result& a, const Result& b)
@@ -1917,13 +1968,14 @@ Trial Search::Make(const Config& config, std::string source, bool full)
     return {++_nextId, config, std::move(source), full, full};
 }
 
-void Search::Schedule(Config config, const std::string& source, bool priority)
+void Search::Schedule(Config config, const std::string& source, bool priority, std::int64_t sourcePass)
 {
     config = Canonical(std::move(config));
     if (RemotePhase() && std::all_of(config.Owners.begin(), config.Owners.end(), [](int owner) { return owner < 0; })) return;
     if (!ApplyLockedImage(config) || !SupportsImage(config) || !_scheduled.insert(config).second) return;
     auto trial = Make(config, source, false);
     trial.RequireLive = _tuningImage;
+    trial.SourcePass = sourcePass;
     if (priority) _priority.push_back(std::move(trial));
     else _pending.push_back(std::move(trial));
 }
@@ -2043,17 +2095,17 @@ void Search::SeedAdapters(const Result& reference)
         }
 }
 
-void Search::ScheduleMeasured(Config config, std::string source, double cost, ProposalKind kind)
+void Search::ScheduleMeasured(Config config, std::string source, double cost, CandidateClass kind)
 {
     if (_tuningImage) return;
     config = Canonical(std::move(config));
     const auto previous = _short.find(config);
-    const bool needsLiveTiming = kind == ProposalKind::CompareLight && previous != _short.end() && previous->second.Reused;
+    const bool needsLiveTiming = kind == CandidateClass::CompareLight && previous != _short.end() && previous->second.Reused;
     if (!SupportsImage(config) || (!needsLiveTiming && (_dispatched.count(config) || previous != _short.end())) || _failedProbes.count(config) ||
         std::none_of(config.Owners.begin(), config.Owners.end(), [](int owner) { return owner >= 0; })) return;
     auto [it, inserted] = _proposals.try_emplace(config, MeasuredProposal{cost, kind, source});
-    if (!inserted && ((it->second.Kind == ProposalKind::Refinement && kind != ProposalKind::Refinement) ||
-        (it->second.Kind == ProposalKind::CompareHeavy && kind == ProposalKind::CompareLight) ||
+    if (!inserted && ((it->second.Kind == CandidateClass::MeasuredRefinement && kind != CandidateClass::MeasuredRefinement) ||
+        (it->second.Kind == CandidateClass::CompareHeavy && kind == CandidateClass::CompareLight) ||
         (it->second.Kind == kind && cost < it->second.Cost)))
         it->second = {cost, kind, std::move(source)};
     _scheduled.insert(std::move(config));
@@ -2116,11 +2168,11 @@ void Search::CombinePlacements(const Result& result, double cost)
         combined.RemoteAOFilter |= other.RemoteAOFilter;
         ScheduleMeasured(std::move(combined), "combine consumed placements / trials " +
             std::to_string(sample.Id) + " and " + std::to_string(result.Id),
-            (std::max)(cost, PlacementRank(sample)), ProposalKind::Mixed);
+            (std::max)(cost, PlacementRank(sample)), CandidateClass::Mixed);
     }
 }
 
-void Search::ObserveCosts(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv)
+void Search::ObserveCosts(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     if (result.Reused) return;
     const double targetMs = 1000. / Threshold[_profile];
@@ -2135,7 +2187,7 @@ void Search::ObserveCosts(const Trial& trial, const Result& result, BistroBenchm
         if (cost.TimedVersions < 8 || cost.ImportedVersions < 4 || cost.ReadyIntervals < 7 ||
             cost.SlowVersions < .8 * cost.TimedVersions || cost.ReadySpanMs <= cost.ReadyIntervals * targetMs)
             continue;
-        csv.Config("Trial." + std::to_string(trial.Id) + ".OverBudgetProducer", _placements[i].Owner);
+        journal.TrialField(trial.Id, "OverBudgetProducer", _placements[i].Owner);
         if (_adapters.size() < 2 || !result.Valid || !(result.Settings == trial.Settings)) continue;
         // Obtain the matched lighter observations before spending another expensive
         // probe. Keep all other work, owners and publication settings identical.
@@ -2156,10 +2208,10 @@ void Search::ObserveCosts(const Trial& trial, const Result& result, BistroBenchm
                 auto lightB = light;
                 lightB.Owners[i] = adapter;
                 const auto source = "compare lighter producer / trial " + std::to_string(trial.Id);
-                ScheduleMeasured(light, source, rank, ProposalKind::CompareLight);
-                ScheduleMeasured(std::move(lightB), source, rank, ProposalKind::CompareLight);
+                ScheduleMeasured(light, source, rank, CandidateClass::CompareLight);
+                ScheduleMeasured(std::move(lightB), source, rank, CandidateClass::CompareLight);
                 ScheduleMeasured(expensive, "compare expensive producer / trial " + std::to_string(trial.Id),
-                    rank, ProposalKind::CompareHeavy);
+                    rank, CandidateClass::CompareHeavy);
             }
             break;
         }
@@ -2199,7 +2251,7 @@ bool ComparableProducerWindows(const Result& highA, const Result& lowA, const Re
 }
 }
 
-bool Search::SkipEstimated(const Trial& trial, BistroBenchmarkData::Csv& csv)
+bool Search::SkipEstimated(const Trial& trial, BistroBenchmarkData::RunJournal& journal)
 {
     if (!RemotePhase() || _adapters.size() < 2) return false;
     const auto& settings = trial.Settings;
@@ -2244,31 +2296,37 @@ bool Search::SkipEstimated(const Trial& trial, BistroBenchmarkData::Csv& csv)
                     (i == AO && (highA->AOImplementation != lowA->AOImplementation ||
                         highA->AOResolution != lowA->AOResolution)) ||
                     !ComparableProducerWindows(*highA, *lowA, *lowB, a, b, deadline)) continue;
-                const auto prefix = "Trial." + std::to_string(trial.Id) + ".";
-                csv.Config(prefix + "Source", trial.Source);
-                csv.Config(prefix + "Profile", ProfileName[_profile]);
-                csv.Config(prefix + "EstimatedProducer", _placements[i].Owner);
-                csv.Config(prefix + "EstimatedAdapter", std::to_string(target));
-                csv.Config(prefix + "EstimatedLevel", std::to_string(settings.Levels[technique]));
-                csv.Config(prefix + "RequiredPublicationIntervalMs", BistroBenchmarkData::Csv::Number(deadline));
+                journal.TrialField(trial.Id, "Source", trial.Source);
+                journal.TrialField(trial.Id, "Purpose", PurposeName(trial.Purpose()));
+                journal.TrialField(trial.Id, "CandidateClass", CandidateClassName(trial.Candidate));
+                journal.TrialField(trial.Id, "Phase", std::to_string(unsigned(_phase)));
+                journal.TrialField(trial.Id, "Profile", ProfileName[_profile]);
+                for (const auto& [name, value] : Patch(trial.Settings))
+                    journal.TrialField(trial.Id, std::filesystem::path(name).u8string(), value);
+                journal.TrialField(trial.Id, "EstimatedProducer", _placements[i].Owner);
+                journal.TrialField(trial.Id, "EstimatedAdapter", std::to_string(target));
+                journal.TrialField(trial.Id, "EstimatedLevel", std::to_string(settings.Levels[technique]));
+                journal.TrialField(trial.Id, "RequiredPublicationIntervalMs", BistroBenchmarkData::RunJournal::Number(deadline));
                 const auto write = [&](const char* name, const Result& r, const TimingKey& key)
                 {
-                    const auto label = prefix + name + ".";
-                    csv.Config(label + "TrialCSV", "trial-" + std::to_string(r.Id) + ".csv");
+                    const auto label = std::string(name) + ".";
+                    journal.TrialField(trial.Id, label + "TrialId", std::to_string(r.Id));
+                    if (r.PassId) journal.TrialField(trial.Id, label + "PassId", std::to_string(r.PassId));
                     for (const auto& [index, window] : r.ProducerWindows)
                         if (const auto it = window.find(key); it != window.end())
                         {
                             const auto field = label + "Window." + std::to_string(index) + ".";
-                            csv.Config(field + "ComputeP20Ms", BistroBenchmarkData::Csv::Number(it->second.P20Ms));
-                            csv.Config(field + "ComputeMedianMs", BistroBenchmarkData::Csv::Number(it->second.MedianMs));
-                            csv.Config(field + "ComputeP80Ms", BistroBenchmarkData::Csv::Number(it->second.P80Ms));
-                            csv.Config(field + "ConsumedTimedVersions", std::to_string(it->second.Samples));
+                            journal.TrialField(trial.Id, field + "ComputeP20Ms", BistroBenchmarkData::RunJournal::Number(it->second.P20Ms));
+                            journal.TrialField(trial.Id, field + "ComputeMedianMs", BistroBenchmarkData::RunJournal::Number(it->second.MedianMs));
+                            journal.TrialField(trial.Id, field + "ComputeP80Ms", BistroBenchmarkData::RunJournal::Number(it->second.P80Ms));
+                            journal.TrialField(trial.Id, field + "ConsumedTimedVersions", std::to_string(it->second.Samples));
                         }
                 };
                 write("ExpensiveOnA", *highA, a);
                 write("LighterOnA", *lowA, a);
                 write("LighterOnB", *lowB, b);
-                csv.Config(prefix + "Status", u8"пропущен по оценке");
+                journal.TrialField(trial.Id, "FailureCode", std::to_string(unsigned(TrialFailure::EstimatedTooSlow)));
+                journal.TrialField(trial.Id, "Status", ReasonText(TrialFailure::EstimatedTooSlow));
                 _estimated.insert(settings);
                 return true;
             }
@@ -2285,7 +2343,7 @@ void Search::RetryChangedEstimates()
     for (const auto& settings : _estimated)
     {
         _dispatched.erase(settings);
-        ScheduleMeasured(settings, "recheck estimate after render settings changed", 0, ProposalKind::CompareHeavy);
+        ScheduleMeasured(settings, "recheck estimate after render settings changed", 0, CandidateClass::CompareHeavy);
     }
     _estimated.clear();
 }
@@ -2316,7 +2374,7 @@ void Search::ExpandPolicies(const Trial& trial, const Result& result)
         }
 }
 
-void Search::Expand(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv)
+void Search::Expand(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     const auto& config = trial.Settings;
     const auto source = std::to_string(trial.Id);
@@ -2327,7 +2385,7 @@ void Search::Expand(const Trial& trial, const Result& result, BistroBenchmarkDat
     const auto enqueue = [&](const Config& next, const char* reason, bool priority = false)
     {
         const auto origin = std::string(reason) + " / trial " + source;
-        if (consumed && priority) ScheduleMeasured(next, origin, rank, ProposalKind::Refinement);
+        if (consumed && priority) ScheduleMeasured(next, origin, rank, CandidateClass::MeasuredRefinement);
         else Schedule(next, origin, priority);
     };
     auto next = config;
@@ -2352,7 +2410,7 @@ void Search::Expand(const Trial& trial, const Result& result, BistroBenchmarkDat
                 enqueue(minimum, "measure minimum active levels at minimum internal size", true);
             else if (result.Settings == config)
             {
-                WriteRemovalEvidence(result, csv);
+                WriteRemovalEvidence(result, journal);
                 for (size_t i = 0; i < config.Levels.size(); ++i)
                     if ((_techniques[i].Enable || _techniques[i].ScaledOff) && result.Activity[i])
                     {
@@ -2479,13 +2537,18 @@ bool Search::QualityOutranks(const Result& full, const Result& sample) const
     return QualityImageRank(full) > QualityImageRank(sample);
 }
 
-bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow) const
+bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow, const char** criterion) const
 {
+    const auto decides = [criterion](bool preferred, const char* name)
+    {
+        if (criterion) *criterion = name;
+        return preferred;
+    };
     const auto threshold = Threshold[_profile];
     const auto fps = [shortWindow](const Result& r) { return shortWindow ? ShortFps(r) : r.Fps; };
     const double fpsA = fps(a), fpsB = fps(b);
     const bool meetsA = fpsA >= threshold, meetsB = fpsB >= threshold;
-    if (meetsA != meetsB) return meetsA;
+    if (meetsA != meetsB) return decides(meetsA, "minimum FPS");
     if (meetsA && (a.Settings.Provider || b.Settings.Provider))
     {
         const auto* native = Best(false, false);
@@ -2501,16 +2564,28 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
                         return false;
                 return !native->Activity[ProbeQuality] || r.Settings.ProbeFrequency >= native->Settings.ProbeFrequency;
             };
-            if (preserves(a) != preserves(b)) return preserves(a);
+            const bool preservesA = preserves(a), preservesB = preserves(b);
+            if (preservesA != preservesB) return decides(preservesA, "preserves Native technique levels");
         }
     }
-    if (!meetsA && !preferDetail && fpsA != fpsB) return fpsA > fpsB;
+    if (!meetsA && !preferDetail && fpsA != fpsB) return decides(fpsA > fpsB, "FPS below minimum");
     if (_profile == Quality)
     {
         const auto rank = [&](const Result& result) {
             return std::tuple{QualityImageRank(result), result.ShadowTexels, fps(result), -result.P95};
         };
-        return rank(a) > rank(b);
+        const auto left = rank(a), right = rank(b);
+        if (criterion)
+        {
+            const auto& leftImage = std::get<0>(left);
+            const auto& rightImage = std::get<0>(right);
+            *criterion = leftImage < rightImage || rightImage < leftImage ? RankCriterion(leftImage, rightImage,
+                {"complete High composition", "active techniques", "all active techniques at High",
+                 "internal resolution at High", "High technique count", "Medium technique count",
+                 "internal resolution", "Epic technique count", "reflection probe level", "reflection probe frequency"}) :
+                RankCriterion(left, right, {"image quality", "local-shadow coverage", "FPS", "P95"});
+        }
+        return left > right;
     }
     if (meetsA && a.Output == b.Output && a.Render == b.Render && a.Settings.Provider == b.Settings.Provider &&
         a.Settings.Preset == b.Settings.Preset && a.Settings.Levels[LocalShadowQuality] == b.Settings.Levels[LocalShadowQuality])
@@ -2528,9 +2603,11 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
                 const int cadence = quality ? int(result.Settings.ProbeFrequency) : 0;
                 return std::pair{cadence, quality};
             };
-            if (rankProbe(a) != rankProbe(b)) return rankProbe(a) > rankProbe(b);
-            if (fpsA != fpsB) return fpsA > fpsB;
-            if (a.P95 != b.P95) return a.P95 < b.P95;
+            const auto probeA = rankProbe(a), probeB = rankProbe(b);
+            if (probeA != probeB)
+                return decides(probeA > probeB, probeA.first != probeB.first ? "reflection probe frequency" : "reflection probe level");
+            if (fpsA != fpsB) return decides(fpsA > fpsB, "FPS");
+            if (a.P95 != b.P95) return decides(a.P95 < b.P95, "P95");
         }
     }
     const auto count = [this](const Result& r, Level level)
@@ -2544,7 +2621,7 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
         return n;
     };
     const auto activeA = count(a, Low), activeB = count(b, Low);
-    if (activeA != activeB) return activeA > activeB;
+    if (activeA != activeB) return decides(activeA > activeB, "active techniques");
     const auto rank = [&](const Result& r)
     {
         const auto high = count(r, High);
@@ -2555,7 +2632,11 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
         return std::tuple{resolutionFirst, resolutionFirst ? pixels : 0, high, count(r, Medium),
             pixels, epic, r.ShadowTexels, fps(r), -r.P95};
     };
-    return rank(a) > rank(b);
+    const auto left = rank(a), right = rank(b);
+    if (criterion) *criterion = RankCriterion(left, right,
+        {"High composition maintained", "internal resolution at High", "High technique count", "Medium technique count",
+         "internal resolution", "Epic technique count", "local-shadow coverage", "FPS", "P95"});
+    return left > right;
 }
 
 bool Search::Dominates(const Result& a, const Result& b)
@@ -2597,38 +2678,35 @@ const Result* Search::Winner() const
     return best;
 }
 
-void Search::ReportResult(BistroBenchmarkData::Csv& csv, const std::string& prefix, const Result* r) const
+void Search::ReportResult(BistroBenchmarkData::RunJournal& journal, const std::string& prefix, const Result* r) const
 {
-    csv.Config(prefix + "Status", !r ? "no confirmed result" : r->Fps < Threshold[_profile] ? "reserve below target" :
-        _profile != Quality ? "confirmed" : r->Fps < 30 ? "confirmed within tolerance" : "confirmed at or above target");
+    journal.Config(prefix + "Status", !r ? "no confirmed result" : r->Fps < Threshold[_profile] ? "reserve below target" :
+        _profile != Quality ? "confirmed" : r->Fps < TargetFps[Quality] ? "confirmed within tolerance" : "confirmed at or above target");
     if (!r) return;
-    csv.Config(prefix + "Trial", std::to_string(r->Id));
-    const auto trialPath = _baselineFile.stem() / ("trial-" + std::to_string(r->Id) + ".csv");
-    std::error_code error;
-    if (std::filesystem::is_regular_file(_baselineFile.parent_path() / trialPath, error))
-        csv.Config(prefix + "TrialCSV", trialPath.generic_u8string());
-    csv.Config(prefix + "Provider", std::to_string(r->Settings.Provider));
-    csv.Config(prefix + "Preset", std::to_string(r->Settings.Preset));
+    journal.Config(prefix + "Trial", std::to_string(r->Id));
+    if (r->PassId) journal.Config(prefix + "PassId", std::to_string(r->PassId));
+    journal.Config(prefix + "Provider", std::to_string(r->Settings.Provider));
+    journal.Config(prefix + "Preset", std::to_string(r->Settings.Preset));
     for (size_t i = 0; i < r->Settings.Owners.size(); ++i)
     {
-        csv.Config(prefix + std::filesystem::path(_placements[i].Variable).u8string() + ".EffectiveOwner",
+        journal.Config(prefix + std::filesystem::path(_placements[i].Variable).u8string() + ".EffectiveOwner",
             std::to_string(r->Settings.Owners[i]));
         if (!_placements[i].Modes.empty())
-            csv.Config(prefix + std::filesystem::path(_placements[i].Sync).u8string() + ".Effective",
+            journal.Config(prefix + std::filesystem::path(_placements[i].Sync).u8string() + ".Effective",
                 r->Settings.Sync[i] < 0 ? "local" : std::to_string(r->Settings.Sync[i]));
     }
     for (const auto& [name, value] : Patch(r->Settings))
-        csv.Config(prefix + "Preset." + std::filesystem::path(name).u8string(), value);
-    csv.Config(prefix + "ReflectionPreference", _profile == Quality ?
+        journal.Config(prefix + "Preset." + std::filesystem::path(name).u8string(), value);
+    journal.Config(prefix + "ReflectionPreference", _profile == Quality ?
         "spatial quality, update cadence, FPS/P95" : "update cadence, spatial quality, FPS/P95");
     for (size_t i = 0; i < r->Activity.size(); ++i)
-        if (r->Activity[i]) csv.Config(prefix + "Technique", std::string(_techniques[i].Pass) + "=" +
+        if (r->Activity[i]) journal.Config(prefix + "Technique", std::string(_techniques[i].Pass) + "=" +
             (_techniques[i].Quality ? std::to_string(QualityValue(i, r->Settings.Levels[i])) : "enabled"));
-    csv.Config(prefix + "Output", std::to_string(r->Output.first) + "x" + std::to_string(r->Output.second));
-    csv.Config(prefix + "Render", std::to_string(r->Render.first) + "x" + std::to_string(r->Render.second));
-    csv.Config(prefix + "ScaleX", BistroBenchmarkData::Csv::Number(double(r->Render.first) / r->Output.first));
-    csv.Config(prefix + "ScaleY", BistroBenchmarkData::Csv::Number(double(r->Render.second) / r->Output.second));
-    csv.Config(prefix + "FPS", BistroBenchmarkData::Csv::Number(r->Fps));
-    csv.Config(prefix + "P95ms", BistroBenchmarkData::Csv::Number(r->P95));
+    journal.Config(prefix + "Output", std::to_string(r->Output.first) + "x" + std::to_string(r->Output.second));
+    journal.Config(prefix + "Render", std::to_string(r->Render.first) + "x" + std::to_string(r->Render.second));
+    journal.Config(prefix + "ScaleX", BistroBenchmarkData::RunJournal::Number(double(r->Render.first) / r->Output.first));
+    journal.Config(prefix + "ScaleY", BistroBenchmarkData::RunJournal::Number(double(r->Render.second) / r->Output.second));
+    journal.Config(prefix + "FPS", BistroBenchmarkData::RunJournal::Number(r->Fps));
+    journal.Config(prefix + "P95ms", BistroBenchmarkData::RunJournal::Number(r->P95));
 }
 } // namespace BistroPlacement

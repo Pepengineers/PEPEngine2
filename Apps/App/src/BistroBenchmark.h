@@ -2,7 +2,7 @@
 
 #include "App.Base/ECS/World.h"
 #include "BistroBenchmarkRoute.h"
-#include "BistroBenchmarkCsv.h"
+#include "BistroBenchmarkStorage.h"
 #include "BistroBenchmarkLaunch.h"
 #include "BistroPlacementSearch.h"
 #include "BistroProbeFreshness.h"
@@ -99,9 +99,18 @@ public:
 private:
     enum class Stage { Baseline, Control, Repeat, Singles, Pairs, Neighbors, Elimination, Tiebreak, FinalControl, Final, Exhaustive, Placement };
     using Stats = BistroBenchmarkData::Stats;
-    using Csv = BistroBenchmarkData::Csv;
+    using RunJournal = BistroBenchmarkData::RunJournal;
+    using PassId = BistroBenchmarkData::PassId;
+    using WindowRole = BistroBenchmarkData::WindowRole;
+    using TrialFailure = BistroPlacement::TrialFailure;
+    using SearchPhase = BistroPlacement::SearchPhase;
     using Config = std::vector<std::pair<std::string, std::string>>;
-    struct Window { double Begin, End, Weight, AdditionalWarmup = 0; };
+    struct Window
+    {
+        double Begin, End, Weight, AdditionalWarmup = 0;
+        WindowRole Role = WindowRole::FullRoute;
+        size_t Id = 0;
+    };
     using Windows = std::array<Window, 4>;
     using Measurements = std::array<Stats, 4>;
     using PhysicsStates = std::array<std::function<void()>, 4>;
@@ -145,17 +154,9 @@ public:
         L"Seconds at each painting stop. Zero skips the pause. Flight time includes all painting stops.",
         EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
 
-    struct CompletedPass
-    {
-        std::filesystem::path Path;
-        BistroBenchmarkData::RunMode Mode;
-    };
-    static size_t ResultSlot(BistroBenchmarkData::RunMode mode, BistroPlacement::Profile profile);
     static const char* SectionName(size_t section);
 
-    size_t LatestResultSlot() const { return _latestResultSlot; }
-    const CompletedPass& LastPass(size_t slot) const { return _lastPasses.at(slot); }
-    const auto& ReportPath() const { return _path; }
+    const auto& PresetAnchor() const { return _path; }
     const std::string& Message() const { return _message; }
     double FlightTime() const { return _active ? Duration() : FlightSeconds.GetValue(); }
     double BaseWarmup() const { return _active ? _warmup : WarmupSeconds.GetValue(); }
@@ -259,14 +260,14 @@ private:
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
-    void WritePlacementLegTiming(Clock::time_point now);
+    BistroBenchmarkData::TrialWindow PlacementLegTiming(Clock::time_point now) const;
+    void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
-    double PlacementProbeCost() const { return _placementPhysics.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
+    double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
     static constexpr double SdkCheckCost = 2.;
-    static constexpr const char* SdkCheckBudgetStatus = "time reserved for reference FPS probe and full route";
     static double PlacementDiscoveryReserve()
     {
         return BistroPlacement::Search::ReferencePresetCount() * SdkCheckCost + FinishReserve;
@@ -281,19 +282,20 @@ private:
         ::Window& window, Action action);
 
     uint64_t _legNumber = 0;
-    void BeginLeg(World& world, BistroRenderPipeline& pipeline, Window window);
+    void BeginLeg(World& world, BistroRenderPipeline& pipeline, Window window, bool nextTrial = true);
 
     void CaptureWindows(World& world, BistroRenderPipeline& pipeline, const Windows& windows, PhysicsStates& snapshots);
     std::function<void()> CaptureScene(World& world, BistroRenderPipeline& pipeline);
     void CaptureCheckpoint(World& world, BistroRenderPipeline& pipeline);
     void CaptureActivity(unsigned groups);
-    void WriteLeg(const char* status);
+    Stats WriteLeg(const char* status, const BistroRenderPipeline& pipeline,
+        const BistroBenchmarkData::TrialWindow* window = nullptr,
+        bool cacheWindow = false);
     static bool Comparable(Stats stats) { return stats.Count >= 3 && stats.Mean > 0 && stats.P95 > 0; }
 
-    void ReportBaselineWindows(const Windows& windows);
     void SetProbeActivity(Probe& probe);
     void PrepareEliminationWindows();
-    void Report(std::string_view name, double value) { _csv.Config(name, Csv::Number(value)); }
+    void Report(std::string_view name, double value) { _journal.Config(name, RunJournal::Number(value)); }
 
     double Score(const Rating& rating) const;
     void Rank(std::vector<unsigned>& masks) const;
@@ -345,12 +347,14 @@ private:
     bool _configured = false, _legConfigured = false, _hadInfluence = false, _repeatComparable = false;
     unsigned _mask = 0, _userMask = 0, _activeGroups = 0, _legGroups = 0, _runId = 0;
     size_t _windowIndex = 0;
+    size_t _asyncTrialId = 0, _asyncWindows = 0, _asyncExpectedWindows = 0;
     double _elapsed = 0, _routeTime = 0, _preroll = 0, _finalReserve = 0, _probeScale = 1;
     double _meanThreshold = .01, _p95Threshold = .02;
     Clock::time_point _started, _legStarted, _frameStart, _probeStarted;
     std::optional<Clock::time_point> _lastPresent;
     std::filesystem::path _path;
-    Csv _csv;
+    BistroBenchmarkData::RunStore _store;
+    RunJournal _journal;
     Window _window{};
     Windows _windows{}, _extraWindows{};
     std::array<double, 6> _sections{};
@@ -359,7 +363,6 @@ private:
     Stats _baseline{};
     Stats _sweepBest{};
     unsigned _sweepBestMask = 0;
-    std::optional<unsigned> _startupDefault;
     Measurements _reference{}, _measurements{};
     std::bitset<Cases> _seen;
     std::array<std::optional<double>, Cases> _scores;
@@ -377,10 +380,8 @@ private:
     double _observedMeanNoise = 0;
     std::deque<unsigned> _pending;
     std::vector<BistroBenchmarkData::Frame> _frames;
-    std::string _message, _savedPath;
+    std::string _message;
     BistroBenchmarkData::RunMode _runMode = BistroBenchmarkData::RunMode::Manual;
-    size_t _latestResultSlot = 0;
-    std::array<CompletedPass, 6> _lastPasses{};
     double _warmup = 3;
     float _paintingHold = 5;
     bool _multiGPU = false;
@@ -388,7 +389,7 @@ private:
     bool _manualPlacement = false, _manualGpuTimings = false, _calibrating = false, _placementWaitsOpen = false;
     bool _placementInitialProbesReady = false;
     BistroRender::CompletionToken _placementPreparationFence;
-    unsigned _placementPhase = 0;
+    SearchPhase _placementPhase = SearchPhase::LocalNative;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;
     Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _singleDeadline,
         _basePlacementDeadline, _phaseDeadline, _comparisonDeadline;
@@ -408,7 +409,12 @@ private:
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;
-    std::array<std::function<void()>, 8> _placementPhysics;
+    struct PlacementCheckpoint
+    {
+        Window Range;
+        std::function<void()> Restore;
+    };
+    std::array<PlacementCheckpoint, 8> _placementWindows;
     std::function<void()> _replayScene;
     size_t _startupBodies = 0;
     uint64_t _startupLayout = 14695981039346656037ull;
@@ -434,7 +440,17 @@ private:
         std::array<uint64_t, 4> TransferBytes{};
         std::array<uint64_t, 7> SectionShadowTexels{}, SectionShadowSamples{};
         std::set<std::string> Passes;
-        std::set<std::tuple<std::string, BistroRender::Id, std::string>> Publications;
+        struct Publication
+        {
+            std::string Role;
+            BistroRender::Id Owner;
+            std::string Consumer;
+
+            auto Key() const { return std::tie(Role, Owner, Consumer); }
+            bool operator<(const Publication& rhs) const { return Key() < rhs.Key(); }
+            bool operator==(const Publication& rhs) const { return Key() == rhs.Key(); }
+        };
+        std::set<Publication> Publications;
         std::map<std::string, std::set<BistroRender::Id>> ActiveOwners, UsefulOwners;
         BistroRenderPipeline::Owners PreviousOwners;
         std::pair<BistroRender::Id, BistroRender::Id> PostPublication{BistroRender::Invalid, BistroRender::Invalid};
@@ -445,24 +461,58 @@ private:
         BistroPlacement::PlacementCosts Costs;
     };
     TrialMeasurements _trialMeasurements, _legMeasurements;
+    std::vector<BistroBenchmarkData::Field> PlacementObservations(const BistroRenderPipeline& pipeline,
+        const TrialMeasurements& measurements, const decltype(TrialMeasurements::Activity)& activity) const;
     void AccumulatePlacementWindow(bool primary);
-    void OpenPlacementMeasurements(const std::string& conditions);
-    std::string PlacementMeasurementKey(const BistroRenderPipeline& pipeline) const;
+    std::string RequestedWindowKey(const Window& window) const;
+    struct WindowObservation
+    {
+        struct Import
+        {
+            BistroRender::Id Owner;
+            std::string Name;
+            int Queue;
+            uint64_t Bytes;
+            bool operator==(const Import& rhs) const
+            {
+                return std::tie(Owner, Name, Queue, Bytes) == std::tie(rhs.Owner, rhs.Name, rhs.Queue, rhs.Bytes);
+            }
+        };
+        Config Effective, RequestedChanges;
+        decltype(TrialMeasurements::Activity) Activity{};
+        decltype(TrialMeasurements::ActiveOwners) ActiveOwners, UsefulOwners;
+        decltype(TrialMeasurements::Publications) Publications;
+        std::vector<Import> Imports;
+
+        bool operator==(const WindowObservation& rhs) const
+        {
+            return std::tie(Effective, RequestedChanges, Activity, ActiveOwners, UsefulOwners, Publications, Imports) ==
+                std::tie(rhs.Effective, rhs.RequestedChanges, rhs.Activity, rhs.ActiveOwners, rhs.UsefulOwners, rhs.Publications, rhs.Imports);
+        }
+    };
+    WindowObservation ObserveWindow(const BistroRenderPipeline& pipeline) const;
+    static std::optional<WindowObservation> UnpackWindowObservation(std::string_view data);
+    static std::string PackWindowObservation(const WindowObservation& observed);
+    void PreparePlacementWindow(const Window& window);
     bool RestorePlacementWindow();
     bool CompatibleRemotePaths(const TrialMeasurements& saved) const;
-    void SavePlacementWindow() const;
-    struct WindowRecord { std::filesystem::path File; std::streampos Offset; };
-    std::map<std::string, WindowRecord> _measurementIndex;
+    BistroBenchmarkData::CachedWindow PackPlacementWindow() const;
+    static std::optional<TrialMeasurements> UnpackPlacementWindow(std::string_view data);
+    struct WindowRecord { PassId Source; WindowObservation Observed; TrialMeasurements Evidence; };
+    std::vector<WindowRecord> _preparedWindows;
     std::map<std::wstring, std::string> _measurementDefaults;
-    std::filesystem::path _measurementFile;
-    std::string _measurementKey, _reusedPass;
+    std::string _measurementConditions, _measurementRequest;
+    Config _measurementChanges;
+    std::optional<WindowObservation> _windowObservation;
+    PassId _reusedPass = 0;
     Config _trialConfig;
     std::string _trialFallback;
     std::optional<double> _preparationSeconds;
     ConsoleVariablePatch _trialRequested;
     GDX12UpscalerProvider _trialProvider{};
     GDX12FrameGenerationProvider _trialFrameGeneration{};
-    std::string _trialPrefix, _trialReason, _trialLastPass;
+    TrialFailure _trialFailure = TrialFailure::None;
+    PassId _trialLastPass = 0;
     size_t _trialCompletedPasses = 0;
     bool _trialPending = false, _trialReconstructionFailed = false, _trialSdkFrameVerified = false;
 };

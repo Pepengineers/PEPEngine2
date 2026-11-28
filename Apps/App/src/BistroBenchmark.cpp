@@ -85,14 +85,6 @@ Vector3 BistroBenchmark::Shot::Tangent(size_t i) const
     return result;
 }
 
-size_t BistroBenchmark::ResultSlot(BistroBenchmarkData::RunMode mode, BistroPlacement::Profile profile)
-{
-    using BistroBenchmarkData::RunMode;
-    if (mode == RunMode::Manual) return 0;
-    if (mode == RunMode::Async) return 1;
-    return (mode == RunMode::SingleGPU ? 2u : 4u) + unsigned(profile);
-}
-
 const char* BistroBenchmark::SectionName(size_t section)
 {
     constexpr std::array names{"Approach", "Fountain", "Arch and tree", "Bistro interior", "Cloud painting",
@@ -220,8 +212,6 @@ void BistroBenchmark::Initialize(World& world, BistroCharacters::Scene& characte
         for (unsigned char c : body) _startupLayout = (_startupLayout ^ c) * 1099511628211ull;
         _startupLayout = (_startupLayout ^ '\n') * 1099511628211ull;
     }
-    _startupDefault.reset();
-    if (std::filesystem::exists(DefaultsPath())) _startupDefault = CurrentMask(ConsoleModule{});
     world.GetECS().ForEach<NameComponent>([&](Entity entity, const NameComponent& name)
     {
         for (size_t leaf = 0; leaf < _doors.size(); ++leaf)
@@ -235,7 +225,7 @@ void BistroBenchmark::ReleaseScene()
     _route.reset();
     _characters = nullptr;
     _replayScene = {};
-    _placementPhysics = {};
+    _placementWindows = {};
     _initialScene = {};
     _windowPhysics = {};
     _extraPhysics = {};
@@ -246,7 +236,7 @@ void BistroBenchmark::ReleaseScene()
     _roundProbe = nullptr;
     _scheduleEvidence.clear();
     _placementSearch = BistroPlacement::Search{};
-    _measurementIndex.clear();
+    _preparedWindows.clear();
     _measurementDefaults.clear();
     _legMeasurements = {};
     _trialMeasurements = {};
@@ -360,10 +350,10 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
             if (_trial.InspectImage && _trialConfig.empty() && presentedAt < _placementDeadline)
             {
                 ObservePlacementImage(render, pipeline);
-                if (_trialReason.empty())
+                if (_trialFailure == TrialFailure::None)
                 {
                     _placementPreparationFence = pipeline.BenchmarkReconstructionFence();
-                    if (!_placementPreparationFence) _trialReason = "reconstruction submission missing";
+                    if (!_placementPreparationFence) _trialFailure = TrialFailure::SubmissionMissing;
                 }
             }
             if (CheckPlacementDeadline(world, console, pipeline, presentedAt) || _trial.InspectImage) return {};
@@ -373,7 +363,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
             if (!_manualPlacement)
             {
                 ObservePlacementImage(render, pipeline);
-                if (!_trialReason.empty() && !_calibrating)
+                if (_trialFailure != TrialFailure::None && !_calibrating)
                 {
                     _frameConfigPending = true;
                     _legDone = true;
@@ -382,7 +372,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
                 _trialConfig.clear();
             }
             const auto [published, expected] = pipeline.GetWorldProbeReadiness();
-            if (published == expected && (_manualPlacement || (_calibrating && !_trialReason.empty()) ||
+            if (published == expected && (_manualPlacement || (_calibrating && _trialFailure != TrialFailure::None) ||
                 expected == size_t(_trial.Settings.Levels[BistroPlacement::ProbeQuality])) && pipeline.BenchmarkPublicationsReady())
             {
                 if (!_placementPreparationFence) _placementPreparationFence = pipeline.BenchmarkFrameFence();
@@ -657,6 +647,15 @@ void BistroBenchmark::SetWindows()
         window(entry, clouds, entry, 2., _windows[2].Weight),
         window(paintingEnd, returnFlight, yellow + _route->Yellow.At(16) + 1., 2., _windows[3].Weight),
     }};
+    for (size_t i = 0; i < _placementWindows.size(); ++i)
+    {
+        const bool primary = i < _windows.size();
+        auto& range = primary ? _windows[i] : _extraWindows[i - _windows.size()];
+        range.Role = primary ? WindowRole::Primary : WindowRole::Supplemental;
+        range.Id = i;
+        _placementWindows[i] = {range, {}};
+        if (!primary) _placementWindows[i].Range.Role = WindowRole::ThresholdRecheck;
+    }
 }
 
 BistroBenchmark::Config BistroBenchmark::EffectiveConfig(RenderModule& render)
@@ -678,7 +677,7 @@ BistroBenchmark::Config BistroBenchmark::EffectiveConfig(RenderModule& render)
 ConsoleVariablePatch BistroBenchmark::RenderConfig(ConsoleModule& console)
 {
     ConsoleVariablePatch config;
-    for (auto prefix : {L"App.", L"Render."})
+    for (auto prefix : {L"App.", L"Render.", L"Jobs."})
         for (const auto* variable : console.GetConsoleVariables(prefix))
             config.emplace_back(variable->GetName(), variable->GetString());
     return config;
@@ -697,7 +696,7 @@ ConsoleVariablePatch BistroBenchmark::SearchConfig(ConsoleModule& console)
 void BistroBenchmark::WriteRequestedConfig(ConsoleModule& console)
 {
     for (const auto& [name, value] : RenderConfig(console))
-        if (name != L"Render.Shadows.Local.AtlasCount") _csv.Config(std::filesystem::path(name).u8string(), value);
+        if (name != L"Render.Shadows.Local.AtlasCount") _journal.Config(std::filesystem::path(name).u8string(), value);
     _configured = true;
 }
 
@@ -752,7 +751,6 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     _sweepBest = {};
     _sweepBestMask = 0;
     _message.clear();
-    _savedPath.clear();
     _configured = _frameConfigPending = false;
     _effective.clear();
     _pendingAdapters.clear();
@@ -788,7 +786,8 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     SetFlightDuration(FlightSeconds.GetValue());
     SetWindows();
 
-    auto directory = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
+    const auto root = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
+    auto directory = root;
     if (_stage == Stage::Exhaustive) directory /= "Exhaustive";
     if (_stage == Stage::Placement)
         directory /= action == Action::PlacementRun ? "Manual" : _multiGPU ? "MultiGPU" : "SingleGPU";
@@ -796,45 +795,49 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     const auto started = std::chrono::system_clock::now();
     const auto stamp = started.time_since_epoch().count();
     const auto id = std::to_string(stamp) + "-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++_runId);
-    _path = directory / ("bistro-" + id + ".csv");
-    _csv.Open(_path);
-    _csv.Config("RunId", id);
+    _path = directory / ("bistro-" + id + ".ini");
+    _journal = {};
+    _asyncTrialId = 0;
+    _store.Open(root, id, _path);
+    _journal.Config("RunId", id);
+    _journal.Config("MeasurementVersion", BistroBenchmarkData::MeasurementVersion);
     const auto time = std::chrono::system_clock::to_time_t(started);
     std::tm local{};
     char date[11];
     if (localtime_s(&local, &time) == 0 && std::strftime(date, sizeof(date), "%d-%m-%Y", &local))
-        _csv.Config("RunDate", date);
-    _csv.Config("MapId", _launch.Level->Id);
-    _csv.Config("RouteId", _launch.Level->Route);
-    _csv.Config("RequestedOutput", std::to_string(_launch.Output.first) + "x" + std::to_string(_launch.Output.second));
-    _csv.Config("PrimaryAdapter", submissions.AdapterLabel(0));
+        _journal.Config("RunDate", date);
+    _journal.Config("MapId", _launch.Level->Id);
+    _journal.Config("RouteId", _launch.Level->Route);
+    _journal.Config("RequestedOutput", std::to_string(_launch.Output.first) + "x" + std::to_string(_launch.Output.second));
+    _journal.Config("PrimaryAdapter", submissions.AdapterLabel(0));
     if (action == Action::MultiGPU)
     {
-        _csv.Config("AllowUpscalers", _launch.AllowUpscalers ? "true" : "false");
+        _journal.Config("AllowUpscalers", _launch.AllowUpscalers ? "true" : "false");
         for (int index : submissions.BenchmarkAdapterIndices(true))
         {
             const bool eligible = std::find(adapters.begin(), adapters.end(), index) != adapters.end();
-            _csv.Config(eligible ? "EligiblePeer" : "UnavailablePeer", submissions.AdapterLabel(index + 1));
+            _journal.Config(eligible ? "EligiblePeer" : "UnavailablePeer", submissions.AdapterLabel(index + 1));
         }
     }
     for (const auto& [name, value] : RenderConfig(console))
-        _csv.Config("Before." + std::filesystem::path(name).u8string(), value);
+        _journal.Config("Before." + std::filesystem::path(name).u8string(), value);
     for (const auto& [name, value] : EffectiveConfig(render))
-        _csv.Config("Before." + name, value);
+        _journal.Config("Before." + name, value);
 #if defined(_DEBUG) || defined(DEBUG)
-    _csv.Config("Build", "Debug");
+    _journal.Config("Build", "Debug");
 #else
-    _csv.Config("Build", "Release");
+    _journal.Config("Build", "Release");
 #endif
-    _csv.Config("Mode", action == Action::Exhaustive ? "exhaustive_search" :
+    _journal.Config("Mode", action == Action::Exhaustive ? "exhaustive_search" :
         action == Action::Automatic ? "automatic_search" : _search ? "manual_search" :
         action == Action::PlacementRun ? "manual_placement" : _multiGPU ? "multi_gpu_profiles" : "single_gpu_profiles");
-    _csv.Config("RouteVersion", "1");
-    _csv.Config("RouteSeconds", Csv::Number(Duration()));
-    _csv.Config("WarmupSeconds", Csv::Number(_warmup));
-    _csv.Config("PaintingHoldSeconds", Csv::Number(_paintingHold));
+    if (TimedSearch()) Report("BudgetSeconds", Budget);
+    _journal.Config("RouteVersion", "1");
+    _journal.Config("RouteSeconds", RunJournal::Number(Duration()));
+    _journal.Config("WarmupSeconds", RunJournal::Number(_warmup));
+    _journal.Config("PaintingHoldSeconds", RunJournal::Number(_paintingHold));
     for (size_t i = 0; i < Techniques.size(); ++i)
-        _csv.Config("MaskBit" + std::to_string(i), std::filesystem::path(Techniques[i]).u8string());
+        _journal.Config("MaskBit" + std::to_string(i), std::filesystem::path(Techniques[i]).u8string());
 
     auto& ecs = world.GetECS();
     _camera = world.ActiveCamera;
@@ -872,8 +875,19 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     BeginLeg(world, pipeline, {0, Duration(), 0});
 }
 
-void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Window window)
+void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Window window, bool nextTrial)
 {
+    if (nextTrial && _runMode == BistroBenchmarkData::RunMode::Async)
+    {
+        ++_asyncTrialId;
+        _asyncWindows = 0;
+        const bool common = _stage >= Stage::Control && _stage <= Stage::Neighbors;
+        _asyncExpectedWindows = common ? _windows.size() : 1;
+        _journal.TrialField(_asyncTrialId, "Purpose", StageName());
+        _journal.TrialField(_asyncTrialId, "Mask", std::to_string(_mask));
+        _journal.TrialField(_asyncTrialId, "Scope", common ? "common windows" :
+            window.Role == WindowRole::FullRoute ? "full route" : "boundary window");
+    }
     ++_legNumber;
     _window = window;
     _preroll = std::max(0., window.Begin - 1.);
@@ -881,6 +895,7 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     _routeTime = _preroll;
     _legDone = false;
     _legOpen = true;
+    _store.SetMeasuring(true);
     _legConfigured = false;
     _placementInitialProbesReady = false;
     _placementPreparationFence = {};
@@ -894,7 +909,7 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
         if (_stage == Stage::Placement)
         {
             const auto& restore = _trial.Full ? (_manualPlacement ? _initialScene : _replayScene) :
-                _placementPhysics[_placementWindowIndex];
+                _placementWindows[window.Id].Restore;
             restore();
             pipeline.RetireLocalShadows();
         }
@@ -960,59 +975,121 @@ void BistroBenchmark::CaptureActivity(unsigned groups)
         const auto checkpoint = std::find_if(_checkpoints.rbegin(), _checkpoints.rend(),
             [entry](const auto& sample) { return sample.Time <= entry; });
         if (checkpoint == _checkpoints.rend()) continue;
-        probe = {{begin, begin + 1.5, 0, entry - checkpoint->Time}, {}, 0, Phase(begin), checkpoint->Restore};
+        probe = {{begin, begin + 1.5, 0, entry - checkpoint->Time, WindowRole::Supplemental}, {}, 0, Phase(begin), checkpoint->Restore};
     }
 }
 
-void BistroBenchmark::WriteLeg(const char* status)
+BistroBenchmark::Stats BistroBenchmark::WriteLeg(const char* status, const BistroRenderPipeline& pipeline,
+    const BistroBenchmarkData::TrialWindow* window, bool cacheWindow)
 {
-    if (!_legOpen) return;
+    if (!_legOpen) return {};
     _legOpen = false;
+    _store.SetMeasuring(false);
+    const auto saveStarted = Clock::now();
+
+    const bool placement = _stage == Stage::Placement;
     if (_frameConfigPending)
     {
-        if (_stage == Stage::Placement)
-            for (const auto& [name, value] : _trialConfig) _csv.Config(_trialPrefix + name, value);
+        if (placement)
+            for (const auto& [name, value] : _trialConfig) TrialField(name, value);
         else
         {
-            for (const auto& [name, value] : _effective) _csv.Config(name, value);
-            for (const auto& [name, value] : _pendingAdapters) _csv.Config(name, value);
-            _pendingAdapters.clear();
+            for (const auto& [name, value] : _effective) _journal.Config(name, value);
+            for (const auto& [name, value] : _pendingAdapters) _journal.Config(name, value);
         }
         _frameConfigPending = false;
     }
-    if (_stage == Stage::Placement)
+    if (placement)
     {
-        if (_trialReconstructionFailed) _csv.Config(_trialPrefix + "ReconstructionApplied", "Display transform fallback");
+        if (_trialReconstructionFailed) TrialField("ReconstructionApplied", "Display transform fallback");
         if (!_trialFallback.empty())
         {
-            _csv.Config(_trialPrefix + "ReconstructionFallback", _trialFallback);
+            TrialField("ReconstructionFallback", _trialFallback);
             _trialFallback.clear();
         }
         if (_preparationSeconds)
         {
-            _csv.Config(_trialPrefix + "PreparationAndWarmupSeconds", Csv::Number(*_preparationSeconds));
+            TrialField("PreparationAndWarmupSeconds", RunJournal::Number(*_preparationSeconds));
             _preparationSeconds.reset();
         }
     }
-    const double end = std::clamp(_preroll + _elapsed - LegWarmup(), _window.Begin, _window.End);
-    Stats timing;
-    auto pass = _csv.Leg(StageName(), _mask, _frames, _window.Begin, end, _elapsed, status, SectionName,
-        _stage == Stage::Placement ? unsigned(_trial.Id) :
-            _stage == Stage::Elimination || _stage == Stage::Tiebreak ? _round : 0,
-        _window.Begin == 0 && _window.End == Duration(), _runMode, timing);
-    if (std::string_view(status) == "completed" && timing.Count)
-    {
-        _latestResultSlot = ResultSlot(_runMode, _placementProfile);
-        _lastPasses[_latestResultSlot] = {_path.parent_path() / std::filesystem::u8path(pass), _runMode};
-    }
-    if (_stage == Stage::Placement) _trialLastPass = std::move(pass);
-}
 
-void BistroBenchmark::ReportBaselineWindows(const Windows& windows)
-{
-    for (const auto& window : windows)
-        _csv.Window("Baseline window", 0, SectionName(Section(window.Begin)), window.Begin, window.End,
-            BistroBenchmarkData::Measure(_frames, window.Begin, window.End));
+    BistroBenchmarkData::PassSummary pass;
+    pass.Round = _stage == Stage::Elimination || _stage == Stage::Tiebreak ? _round : 0;
+    pass.Mask = _mask;
+    pass.Mode = _runMode;
+    pass.Stage = StageName();
+    pass.Status = status;
+    pass.Section = _window.Role == WindowRole::FullRoute && _window.Begin == 0 && _window.End == Duration() ?
+        "Full route" : SectionName(Section(_window.Begin));
+    pass.Role = _window.Role;
+    pass.Begin = _window.Begin;
+    pass.End = std::clamp(_preroll + _elapsed - LegWarmup(), _window.Begin, _window.End);
+    pass.Elapsed = _elapsed;
+    pass.Present = BistroBenchmarkData::MeasurePresent(_frames);
+    pass.Cpu = BistroBenchmarkData::Measure(_frames, pass.Begin, pass.End);
+    const double warmup = std::clamp(_elapsed, 0., LegWarmup());
+    BistroBenchmarkData::TrialWindow asyncWindow{};
+    if (!window && _asyncTrialId)
+    {
+        asyncWindow = {_asyncTrialId, _asyncWindows, _window.Role, _window.Begin, _window.End, _window.Weight,
+            0., warmup, pass.End - pass.Begin, 0, pass.Section};
+        window = &asyncWindow;
+        asyncWindow.TrialStatus = pass.Status != "completed" ? pass.Status :
+            _asyncWindows + 1 == _asyncExpectedWindows ? "measured" : "in progress";
+    }
+    if (placement && window)
+    {
+        pass.Fields = PlacementObservations(pipeline, _legMeasurements, _legMeasurements.Activity);
+        pass.Fields.push_back({"PreparationSeconds", RunJournal::Number(window->Preparation)});
+        pass.Fields.push_back({"WarmupSeconds", RunJournal::Number(window->Warmup)});
+        pass.Fields.push_back({"RouteSeconds", RunJournal::Number(window->Route)});
+        pass.Fields.push_back({"Source", _trial.Source});
+        if (!_manualPlacement)
+            pass.Fields.push_back({"ReplayScene", _trial.Full ? "placement full" : "placement window " + std::to_string(_window.Id)});
+        if (!_trialConfig.empty())
+            pass.Fields.push_back({"EffectivePostDevice", pipeline.BenchmarkSubmissions().AdapterLabel(_trialPostDevice)});
+        for (const auto& [name, value] : _trialRequested)
+            pass.Fields.push_back({std::filesystem::path(name).u8string(), value});
+        for (const auto& [name, value] : _trialConfig) pass.Fields.push_back({name, value});
+    }
+    else
+    {
+        pass.Fields.push_back({"WarmupSeconds", RunJournal::Number(warmup)});
+        pass.Fields.push_back({"RouteSeconds", RunJournal::Number(pass.End - pass.Begin)});
+        if (_stage == Stage::FinalControl || _stage == Stage::Final || _stage == Stage::Exhaustive)
+            pass.Fields.push_back({"ReplayScene", "async full"});
+        else if (window && !_roundProbe && _window.Role == WindowRole::Primary)
+            pass.Fields.push_back({"ReplayScene", "async window " + std::to_string(_window.Id)});
+        for (const auto& [name, value] : _searchConfig)
+            pass.Fields.push_back({std::filesystem::path(name).u8string(), value});
+        for (const auto& [name, value] : _effective) pass.Fields.push_back({name, value});
+        for (const auto& [name, value] : _pendingAdapters) pass.Fields.push_back({name, value});
+    }
+
+    if (pass.Present.Count && pass.Present.Mean > 0)
+        Log::Info("BistroBenchmark", "Before SQLite publication: ", pass.Status, " / ", pass.Stage,
+            "; frames=", pass.Present.Count, "; FPS=", 1000 / pass.Present.Mean, "; P95 ms=", pass.Present.P95);
+    const auto cache = cacheWindow ? std::optional{PackPlacementWindow()} : std::nullopt;
+    PassId id;
+    try
+    {
+        id = _store.Publish(_journal, pass, _frames, SectionName, window, _measurementConditions,
+            _measurementRequest, cache ? &*cache : nullptr, saveStarted);
+    }
+    catch (const std::exception& error)
+    {
+        if (window == &asyncWindow)
+        {
+            _journal.TrialField(_asyncTrialId, "Status", "window publication failed");
+            _journal.TrialField(_asyncTrialId, "PublicationError", error.what());
+        }
+        throw;
+    }
+    if (window == &asyncWindow) ++_asyncWindows;
+    Log::Info("BistroBenchmark", "SQLite pass ", id, " published; cumulative save ms=", _store.SaveSeconds() * 1000);
+    if (placement) _trialLastPass = id;
+    return pass.Present;
 }
 
 void BistroBenchmark::SetProbeActivity(Probe& probe)
@@ -1142,7 +1219,13 @@ void BistroBenchmark::NextProbe(World& world, ConsoleModule& console, BistroRend
             if (_seen[mask]) continue;
             double cost = NominalCost(_windows);
             if (_stage == Stage::Neighbors) cost += 6 * ((Leaders().size() + 1) / 2);
-            if (!Fits(cost)) break;
+            if (!Fits(cost))
+            {
+                _journal.Decision(_round, mask, "probe skipped: budget", StageName());
+                for (auto queued : _pending)
+                    if (!_seen[queued]) _journal.Decision(_round, queued, "probe skipped: budget", StageName());
+                break;
+            }
             _seen[mask] = true;
             _mask = mask;
             _windowIndex = 0;
@@ -1249,17 +1332,17 @@ bool BistroBenchmark::TryBoundaryCheck(World& world, ConsoleModule& console, Bis
     auto* probe = BoundaryProbe(missing);
     if (!probe || !Fits((Comparable(probe->Reference) ? 2 : 3) * ProbeCost(*probe) + 1))
     {
-        _csv.Decision(_round, passing, "recheck", probe ? "skipped: budget" : "skipped: no comparable active window");
+        _journal.Decision(_round, passing, "recheck", probe ? "skipped: budget" : "skipped: no comparable active window");
         return false;
     }
     _stage = Stage::Tiebreak;
     _roundProbe = probe;
     _roundMasks = {passing, _ranked[_cut]};
     _roundIndex = 0;
-    _csv.Decision(_round, passing, "recheck", "scheduled");
-    _csv.Decision(_round, passing, "recheck_activity_mask", std::to_string(probe->Groups));
+    _journal.Decision(_round, passing, "recheck", "scheduled");
+    _journal.Decision(_round, passing, "recheck_activity_mask", std::to_string(probe->Groups));
     if (Comparable(probe->Reference))
-        _csv.Decision(_round, 0, "matched_control_mean_ms", Csv::Number(probe->Reference.Mean));
+        _journal.Decision(_round, 0, "matched_control_mean_ms", RunJournal::Number(probe->Reference.Mean));
     StartRoundLeg(world, console, pipeline);
     return true;
 }
@@ -1267,7 +1350,7 @@ bool BistroBenchmark::TryBoundaryCheck(World& world, ConsoleModule& console, Bis
 void BistroBenchmark::CutRound(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
     for (const auto mask : _ranked)
-        _csv.Decision(_round, mask, "ranked_gain", Csv::Number(*_scores[mask]));
+        _journal.Decision(_round, mask, "ranked_gain", RunJournal::Number(*_scores[mask]));
     if (_ranked.size() < 2)
     {
         StartFinal(world, console, pipeline);
@@ -1279,11 +1362,11 @@ void BistroBenchmark::CutRound(World& world, ConsoleModule& console, BistroRende
     const double gap = *_scores[passing] - *_scores[dropping];
     const unsigned missing = (passing ^ dropping) & ~_coveredGroups;
     const bool close = gap <= _observedMeanNoise;
-    _csv.Decision(_round, passing, "last_advancing", Csv::Number(*_scores[passing]));
-    _csv.Decision(_round, dropping, "first_eliminated", Csv::Number(*_scores[dropping]));
-    _csv.Decision(_round, passing, "boundary_gap", Csv::Number(gap));
-    _csv.Decision(_round, passing, "uncovered_mask", std::to_string(missing));
-    _csv.Decision(_round, passing, "boundary_reason",
+    _journal.Decision(_round, passing, "last_advancing", RunJournal::Number(*_scores[passing]));
+    _journal.Decision(_round, dropping, "first_eliminated", RunJournal::Number(*_scores[dropping]));
+    _journal.Decision(_round, passing, "boundary_gap", RunJournal::Number(gap));
+    _journal.Decision(_round, passing, "uncovered_mask", std::to_string(missing));
+    _journal.Decision(_round, passing, "boundary_reason",
         missing ? (close ? "noise and uncovered activity" : "uncovered activity") : (close ? "noise" : "clear"));
     if ((missing || close) && TryBoundaryCheck(world, console, pipeline, missing)) return;
     AdvanceRound(world, console, pipeline);
@@ -1292,7 +1375,7 @@ void BistroBenchmark::CutRound(World& world, ConsoleModule& console, BistroRende
 void BistroBenchmark::AdvanceRound(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
     for (size_t i = 0; i < _ranked.size(); ++i)
-        _csv.Decision(_round, _ranked[i], "decision", i < _cut ? "advance" : "eliminate");
+        _journal.Decision(_round, _ranked[i], "decision", i < _cut ? "advance" : "eliminate");
     _ranked.resize(_cut);
     if (_ranked.size() < 2)
     {
@@ -1312,12 +1395,12 @@ void BistroBenchmark::AdvanceRound(World& world, ConsoleModule& console, BistroR
         _roundMasks = _ranked;
         _roundIndex = 0;
         if (Comparable(probe.Reference))
-            _csv.Decision(_round, 0, "matched_control_mean_ms", Csv::Number(probe.Reference.Mean));
-        for (auto mask : _ranked) _csv.Decision(_round, mask, "entered", Csv::Number(*_scores[mask]));
+            _journal.Decision(_round, 0, "matched_control_mean_ms", RunJournal::Number(probe.Reference.Mean));
+        for (auto mask : _ranked) _journal.Decision(_round, mask, "entered", RunJournal::Number(*_scores[mask]));
         StartRoundLeg(world, console, pipeline);
         return;
     }
-    _csv.Decision(_round, _ranked.front(), "expansion", "skipped: budget or no comparable new window");
+    _journal.Decision(_round, _ranked.front(), "expansion", "skipped: budget or no comparable new window");
     StartFinal(world, console, pipeline);
 }
 
@@ -1334,14 +1417,14 @@ void BistroBenchmark::CompleteRoundLeg(World& world, ConsoleModule& console, Bis
         {
             probe.Reference = stats;
             probe.Groups = _legGroups;
-            _csv.Decision(_round, 0, "matched_control_mean_ms", Csv::Number(stats.Mean));
-            _csv.Decision(_round, 0, "matched_control_activity_mask", std::to_string(probe.Groups));
+            _journal.Decision(_round, 0, "matched_control_mean_ms", RunJournal::Number(stats.Mean));
+            _journal.Decision(_round, 0, "matched_control_activity_mask", std::to_string(probe.Groups));
             if (recheck)
             {
                 const unsigned missing = (_roundMasks[0] ^ _roundMasks[1]) & ~_coveredGroups;
                 if (missing && !(probe.Groups & missing))
                 {
-                    _csv.Decision(_round, 0, "recheck", "control did not show the distinguishing activity");
+                    _journal.Decision(_round, 0, "recheck", "control did not show the distinguishing activity");
                     if (!TryBoundaryCheck(world, console, pipeline, missing)) AdvanceRound(world, console, pipeline);
                     return;
                 }
@@ -1359,7 +1442,7 @@ void BistroBenchmark::CompleteRoundLeg(World& world, ConsoleModule& console, Bis
 
     if (!enoughData || _roundIndex < _roundMasks.size())
     {
-        _csv.Decision(_round, _mask, recheck ? "recheck" : "expansion",
+        _journal.Decision(_round, _mask, recheck ? "recheck" : "expansion",
             enoughData ? "incomplete: budget; prior scores kept" : "incomplete: insufficient frames; prior scores kept");
         if (recheck) AdvanceRound(world, console, pipeline);
         else StartFinal(world, console, pipeline);
@@ -1373,7 +1456,7 @@ void BistroBenchmark::CompleteRoundLeg(World& world, ConsoleModule& console, Bis
             auto rating = _ratings[mask];
             rating.Add(probe.Phase, _roundGains[mask]);
             const auto score = Score(rating);
-            _csv.Decision(_round, mask, "recheck_gain", Csv::Number(score));
+            _journal.Decision(_round, mask, "recheck_gain", RunJournal::Number(score));
             return score;
         };
         const auto passing = _roundMasks[0];
@@ -1384,7 +1467,7 @@ void BistroBenchmark::CompleteRoundLeg(World& world, ConsoleModule& console, Bis
         const bool swap = tied ? dropping < passing : b > a;
         if (swap) std::swap(_ranked[_cut - 1], _ranked[_cut]);
         if (_cut == 1) _scores[_ranked.front()] = swap ? b : a;
-        _csv.Decision(_round, _ranked[_cut - 1], "recheck",
+        _journal.Decision(_round, _ranked[_cut - 1], "recheck",
             tied ? "advanced by mask order after tied recheck" : "advanced after paired recheck");
         AdvanceRound(world, console, pipeline);
         return;
@@ -1424,7 +1507,7 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
             TimedSearch() ? std::optional<unsigned>{0} : std::nullopt, 0, Outcome::Failed);
         return;
     }
-    WriteLeg("completed");
+    WriteLeg("completed", pipeline);
     if (_stage == Stage::Exhaustive)
     {
         if (_mask == 0) _baseline = stats;
@@ -1452,8 +1535,6 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
     if (_stage == Stage::Baseline)
     {
         _baseline = stats;
-        ReportBaselineWindows(_windows);
-        ReportBaselineWindows(_extraWindows);
         PrepareEliminationWindows();
         _finalReserve = 2 * SecondsSince(_started) + FinishReserve;
         _activeGroups = 0;
@@ -1527,7 +1608,7 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
         Report("P95Change", p95Change);
         const bool win = Comparable(stats) && gain > _meanThreshold && p95Change <= _p95Threshold;
         Finish(world, console, pipeline, !Comparable(stats) ? "finalist data insufficient" :
-            win ? "winner applied" : gain <= _meanThreshold ? "mean gain below threshold" : "p95 above tolerance",
+            win ? "winner confirmed" : gain <= _meanThreshold ? "mean gain below threshold" : "p95 above tolerance",
             win ? _mask : 0, gain, Comparable(stats) ? Outcome::Completed : Outcome::Failed);
         return;
     }
@@ -1539,8 +1620,12 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
     _probeScale = std::max(_probeScale, SecondsSince(_probeStarted) / used);
     if (_windowIndex < windows.size())
     {
-        if (Fits(NominalCost(windows, _windowIndex))) BeginLeg(world, pipeline, windows[_windowIndex]);
-        else NextProbe(world, console, pipeline);
+        if (Fits(NominalCost(windows, _windowIndex))) BeginLeg(world, pipeline, windows[_windowIndex], false);
+        else
+        {
+            _journal.TrialField(_asyncTrialId, "Status", "remaining windows skipped: budget");
+            NextProbe(world, console, pipeline);
+        }
         return;
     }
     if (_stage == Stage::Control)
@@ -1598,37 +1683,69 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     std::optional<unsigned> selected, double gain, Outcome outcome)
 {
     std::string error;
+    double presetSaveSeconds = 0;
+    const auto savePreset = [&](const auto& path, const auto& patch)
+    {
+        const auto start = Clock::now();
+        const auto result = console.SavePatchIni(path, patch);
+        presetSaveSeconds += SecondsSince(start);
+        return result;
+    };
     try
     {
         if (_stage == Stage::Placement)
         {
             if (!_manualPlacement) SettlePlacementComparison(true);
             WritePlacementWaits(pipeline);
-            WriteLeg(status);
+            if (_legOpen)
+            {
+                const auto window = PlacementLegTiming(Clock::now());
+                WriteLeg(status, pipeline, &window);
+            }
+            _store.SetMeasuring(false);
             if (_trialPending)
             {
-                if (!_trial.InspectImage) WritePlacementLegTiming(Clock::now());
-                _csv.Config(_trialPrefix + "WallSeconds", Csv::Number(SecondsSince(_trialStarted)));
+                TrialField("WallSeconds", RunJournal::Number(SecondsSince(_trialStarted)));
                 WritePlacementTrialReport(pipeline, status);
             }
-            if (!_manualPlacement) _placementSearch.Report(_csv, status, console, _path);
-            const auto* winner = _manualPlacement ? nullptr : _placementSearch.Winner();
+            const bool failed = outcome == Outcome::Failed;
+            if (!_manualPlacement && !failed)
+            {
+                for (auto preset : _placementSearch.Report(_journal, status))
+                {
+                    const auto path = _path.parent_path() /
+                        (_path.stem().wstring() + (preset.Upscaled ? L"-upscaled.ini" : L"-native.ini"));
+                    constexpr auto atlasCount = L"Render.Shadows.Local.AtlasCount";
+                    const auto extraBegin = preset.Settings.size();
+                    preset.Settings.emplace_back(atlasCount, console.FindConsoleVariable(atlasCount).GetString());
+                    preset.Settings.emplace_back(L"Render.FrameGeneration.Provider", "0");
+                    const auto saved = savePreset(path, preset.Settings);
+                    if (saved.Error.empty())
+                    {
+                        _journal.Config(preset.Prefix + "PresetFile", path.filename().u8string());
+                        for (size_t i = extraBegin; i < preset.Settings.size(); ++i)
+                            _journal.Config(preset.Prefix + "Preset." + std::filesystem::path(preset.Settings[i].first).u8string(),
+                                preset.Settings[i].second);
+                    }
+                    else _journal.Config(preset.Prefix + "PresetError", saved.Error);
+                }
+            }
+            const auto* winner = _manualPlacement || failed ? nullptr : _placementSearch.Winner();
             const char* finalStatus = "no confirmed result";
-            if (outcome == Outcome::Cancelled) finalStatus = "cancelled";
+            if (failed) finalStatus = _manualPlacement && std::string_view(status) != "error" ? "invalid measurement" : "error";
+            else if (outcome == Outcome::Cancelled) finalStatus = "cancelled";
             else if (winner) finalStatus = winner->Fps >= BistroPlacement::Threshold[_placementProfile] ? "target reached" : "reserve";
             else if (_manualPlacement)
                 finalStatus = outcome == Outcome::Completed && _trialResult.Valid && _trialCompletedPasses ?
                     "completed" : "invalid measurement";
-            _csv.Config("FinalStatus", finalStatus);
-            if (winner) _csv.Config("WinningTrial", std::to_string(winner->Id));
+            _journal.Config("FinalStatus", finalStatus);
+            if (winner) _journal.Config("WinningTrial", std::to_string(winner->Id));
             if (!winner && outcome == Outcome::Completed && !_manualPlacement) outcome = Outcome::Failed;
-            _csv.Config("StopReason", status);
-            _csv.Config("ElapsedSeconds", Csv::Number(SecondsSince(_started)));
         }
         else
         {
             if (!_configured) WriteRequestedConfig(console);
-            WriteLeg(status);
+            WriteLeg(status, pipeline);
         }
         if (TimedSearch())
         {
@@ -1636,7 +1753,6 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             Report("ObservedMeanNoise", _observedMeanNoise);
             Report("P95Tolerance", _p95Threshold);
         }
-        _csv.Flush();
     }
     catch (const std::exception& failure) { error = failure.what(); }
     _active = false;
@@ -1670,97 +1786,122 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
         selected.reset();
         status = "error";
     }
-    const auto defaultMask = _startupDefault.value_or(0);
-    bool timedWinner = TimedSearch() && selected.value_or(0) != 0;
-    if (TimedSearch() && selected && !timedWinner) selected = defaultMask;
-    if (timedWinner && Remaining() <= 1)
+    bool appliedWinner = false;
+    bool applicationFailed = false;
+    const bool timed = TimedSearch();
+    const bool exhaustive = _stage == Stage::Exhaustive;
+    const bool shouldApply = error.empty() && outcome == Outcome::Completed && selected &&
+        (exhaustive || (timed && *selected != 0));
+    const auto keepOriginal = [&]
     {
-        selected = defaultMask;
-        timedWinner = false;
-        status = "deadline";
+        selected.reset();
+        RestoreSettings(console, {});
+    };
+    if (shouldApply)
+    {
+        bool applicationStarted = false;
+        try
+        {
+            _journal.Config("FinalStatus", "application pending");
+            _store.Publish(_journal);
+            if (timed && Remaining() <= 1)
+                status = "deadline";
+            else
+            {
+                applicationStarted = true;
+                RestoreSettings(console, selected);
+                if (timed && Remaining() <= 0)
+                    status = "deadline";
+                else if (exhaustive)
+                {
+                    const auto path = DefaultsPath();
+                    const auto saved = savePreset(path, EnabledPlacement(*selected));
+                    if (!saved.Error.empty()) throw std::runtime_error("Cannot save queue defaults: " + saved.Error);
+                    status = "full sweep defaults saved";
+                    appliedWinner = true;
+                    Log::Info("BistroBenchmark", "Full sweep ", Cases, "/", Cases, "; mask=", *selected,
+                        "; ", PlacementName(*selected), "; mean=", _sweepBest.Mean, " ms; p95=", _sweepBest.P95,
+                        " ms; baseline mean=", _baseline.Mean, " ms; baseline p95=", _baseline.P95,
+                        " ms; mean gain=", 100 * gain, "%; defaults: ", path.u8string());
+                }
+                else
+                {
+                    status = "winner applied";
+                    appliedWinner = true;
+                }
+            }
+        }
+        catch (const std::exception& failure)
+        {
+            error = failure.what();
+            applicationFailed = applicationStarted;
+            status = applicationFailed ? "apply failed" : "error";
+        }
+    }
+    if (!appliedWinner)
+    {
+        try { keepOriginal(); }
+        catch (const std::exception& failure)
+        {
+            error += (error.empty() ? "" : " | ") + std::string(failure.what());
+            applicationFailed = true;
+            status = "apply failed";
+        }
     }
     try
     {
-        RestoreSettings(console, _stage == Stage::Exhaustive ? selected : std::nullopt);
-        if (timedWinner && Remaining() <= 0)
-        {
-            selected = defaultMask;
-            timedWinner = false;
-            status = "deadline";
-        }
-        if (TimedSearch()) _csv.Result(selected.value_or(_userMask), SecondsSince(_started), status);
-        _csv.Close();
-        if (timedWinner && Remaining() <= 0)
-        {
-            selected = defaultMask;
-            timedWinner = false;
-            status = "deadline while closing CSV";
-            _csv.AppendResult(_path, *selected, SecondsSince(_started), status);
-        }
+        if (!error.empty()) _journal.Config("FailureReason", error);
+        if (presetSaveSeconds > 0) Report("PresetSaveSeconds", presetSaveSeconds);
+        if (appliedWinner) _journal.Config("FinalMask", std::to_string(*selected));
+        else if (timed && error.empty() && outcome == Outcome::Completed)
+            _journal.Config("FinalMask", std::to_string(CurrentMask(console)));
+        _journal.Config("StopReason", status);
+        if (applicationFailed) _journal.Config("FinalStatus", "apply failed");
+        else if (!error.empty()) _journal.Config("FinalStatus", "error");
+        else if (_stage != Stage::Placement)
+            _journal.Config("FinalStatus", outcome == Outcome::Failed ? "error" :
+                outcome == Outcome::Cancelled ? "cancelled" : "completed");
+        _store.Finish(_journal, _started);
     }
     catch (const std::exception& failure)
     {
-        error = failure.what();
-        selected.reset();
-        RestoreSettings(console, {});
-        _csv.Close();
-    }
-
-    if (_stage == Stage::Exhaustive)
-    {
-        if (selected)
+        error += (error.empty() ? "" : " | ") + std::string(failure.what());
+        if (appliedWinner && timed)
         {
-            const auto path = DefaultsPath();
-            const auto result = console.SavePatchIni(path, EnabledPlacement(*selected));
-            if (result.Error.empty())
-            {
-                _startupDefault = *selected;
-                status = "full sweep defaults saved";
-                Log::Info("BistroBenchmark", "Full sweep ", Cases, "/", Cases, "; mask=", *selected,
-                    "; ", PlacementName(*selected), "; mean=", _sweepBest.Mean, " ms; p95=", _sweepBest.P95,
-                    " ms; baseline mean=", _baseline.Mean, " ms; baseline p95=", _baseline.P95,
-                    " ms; mean gain=", 100 * gain, "%; defaults: ", path.u8string());
-            }
-            else
-            {
-                error = "Cannot save queue defaults: " + result.Error;
-                selected.reset();
-                RestoreSettings(console, {});
-                status = "defaults write failed";
-            }
+            try { keepOriginal(); }
+            catch (const std::exception& restore) { error += " | " + std::string(restore.what()); }
         }
-        try { _csv.AppendResult(_path, selected.value_or(_userMask), SecondsSince(_started), status); }
-        catch (const std::exception& failure) { if (error.empty()) error = failure.what(); }
     }
+    _store.Close();
 
     _outcome = error.empty() ? outcome : Outcome::Failed;
     _message = status;
-    if (selected)
+    if (appliedWinner && selected)
     {
         char measured[64]{};
-        if (timedWinner || _stage == Stage::Exhaustive)
-            std::snprintf(measured, sizeof(measured), " | %.1fs | %.1f%% lower mean", SecondsSince(_started), 100 * gain);
-        else
-            std::snprintf(measured, sizeof(measured), " | %.1fs", SecondsSince(_started));
-        const auto layout = timedWinner || _stage == Stage::Exhaustive ? PlacementName(*selected) :
-            _startupDefault ? "Startup defaults kept: " + PlacementName(*selected) : "Default kept";
-        _message = layout + " (" + status + ")" + measured;
+        std::snprintf(measured, sizeof(measured), " | %.1fs | %.1f%% lower mean", SecondsSince(_started), 100 * gain);
+        _message = PlacementName(*selected) + " (" + status + ")" + measured;
     }
+    else if (timed && error.empty() && outcome == Outcome::Completed)
+        _message = std::string("Original queues kept (") + status + ")";
     if (!error.empty())
     {
         _message = error;
-        Log::Error("BistroBenchmark", _message, " | CSV: ", _path.u8string());
+        Log::Error("BistroBenchmark", _message);
     }
-    else _savedPath = _path.u8string();
-    Log::Info("BistroBenchmark", _message, " | CSV: ", _savedPath);
+    else Log::Info("BistroBenchmark", _message, "; SQLite save ms=", _store.SaveSeconds() * 1000);
 }
 
 void BistroBenchmark::Fail(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, std::string error)
 {
     try
     {
-        if (_active) Finish(world, console, pipeline, "error", {}, 0, Outcome::Failed);
-        else if (_csv.IsOpen()) _csv.Close();
+        if (_active)
+        {
+            _journal.Config("FailureReason", error);
+            Finish(world, console, pipeline, "error", {}, 0, Outcome::Failed);
+        }
+        else _store.Close();
     }
     catch (const std::exception& cleanup)
     {

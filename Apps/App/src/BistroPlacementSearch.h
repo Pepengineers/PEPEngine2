@@ -3,24 +3,36 @@
 #include "BistroPlacementMetrics.h"
 #include "Engine.Core/ConsoleModule.h"
 #include "Engine.RendererDX12/GDX12ReflectionSchedule.h"
-#include <filesystem>
-#include <iosfwd>
+#include <cstdint>
 #include <array>
 #include <deque>
 #include <map>
 #include <optional>
 #include <random>
 #include <set>
+#include <string>
+#include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
-namespace BistroBenchmarkData { class Csv; }
+namespace BistroBenchmarkData { class RunJournal; }
 
 namespace BistroPlacement
 {
 using Size = std::pair<unsigned, unsigned>;
 
+enum class TechniqueId : size_t
+{
+    AmbientOcclusion = 0, Grass = 1, Wind = 2, Particles = 3, Water = 4, VolumetricClouds = 5,
+    ReflectionProbes = 6, ScreenSpaceReflections = 7, DepthOfField = 8, MotionBlur = 9, Atmosphere = 10,
+    Sky = 11, Skinning = 12, Hud = 13, Canvas = 14, Trees = 15, CloudPicture = 16,
+    SunShadows = 17, LocalShadows = 18, Count = 19
+};
+
 struct Technique
 {
+    TechniqueId Id;
     const wchar_t* Enable;
     const wchar_t* Quality;
     const char* Pass;
@@ -28,26 +40,32 @@ struct Technique
 };
 
 inline constexpr Technique Techniques[]{
-    {L"Render.AO.Enabled", L"Render.AO.Quality", "AO"},
-    {L"Render.Grass.Enabled", L"Render.Grass.Quality", "grass"},
-    {L"Render.Wind.Enabled", L"Render.Wind.Quality", "wind"},
-    {L"Render.Particles.Enabled", L"Render.Particles.Quality", "particle"},
-    {L"Render.Water.Enabled", L"Render.Water.Quality", "water"},
-    {L"Render.Sky.Clouds.Enabled", L"Render.Sky.Clouds.Quality", "volumetric clouds"},
-    {L"Render.ReflectionProbes.Enabled", L"Render.ReflectionProbes.Quality", "reflection probes"},
-    {L"Render.SSR.Enabled", L"Render.SSR.Quality", "SSR"},
-    {L"Render.DOF.Enabled", L"Render.DOF.Quality", "DoF"},
-    {L"Render.MotionBlur.Enabled", L"Render.MotionBlur.Quality", "motion blur"},
-    {L"Render.Sky.Atmosphere.Enabled", L"Render.Sky.Atmosphere.Quality", "atmosphere"},
-    {L"Render.Sky.SkyBox.Enabled", L"Render.Sky.SkyBox.Quality", "sky"},
-    {L"Render.Skinning.Enabled", L"Render.Skinning.Quality", "skin deformation"},
-    {L"Render.GameHUD.Enabled", L"Render.GameHUD.Quality", "HUD"},
-    {nullptr, L"Render.WorldCanvas.Quality", "canvas"},
-    {nullptr, L"Render.Tree.Quality", "Linden"},
-    {L"Render.CloudPicture.Enabled", L"Render.CloudPicture.Quality", "cloud picture"},
-    {nullptr, L"Render.Shadows.Sun.Resolution", "sun shadow", true},
-    {nullptr, L"Render.Shadows.Local.Resolution", "local shadow", true},
+    {TechniqueId::AmbientOcclusion, L"Render.AO.Enabled", L"Render.AO.Quality", "AO"},
+    {TechniqueId::Grass, L"Render.Grass.Enabled", L"Render.Grass.Quality", "grass"},
+    {TechniqueId::Wind, L"Render.Wind.Enabled", L"Render.Wind.Quality", "wind"},
+    {TechniqueId::Particles, L"Render.Particles.Enabled", L"Render.Particles.Quality", "particle"},
+    {TechniqueId::Water, L"Render.Water.Enabled", L"Render.Water.Quality", "water"},
+    {TechniqueId::VolumetricClouds, L"Render.Sky.Clouds.Enabled", L"Render.Sky.Clouds.Quality", "volumetric clouds"},
+    {TechniqueId::ReflectionProbes, L"Render.ReflectionProbes.Enabled", L"Render.ReflectionProbes.Quality", "reflection probes"},
+    {TechniqueId::ScreenSpaceReflections, L"Render.SSR.Enabled", L"Render.SSR.Quality", "SSR"},
+    {TechniqueId::DepthOfField, L"Render.DOF.Enabled", L"Render.DOF.Quality", "DoF"},
+    {TechniqueId::MotionBlur, L"Render.MotionBlur.Enabled", L"Render.MotionBlur.Quality", "motion blur"},
+    {TechniqueId::Atmosphere, L"Render.Sky.Atmosphere.Enabled", L"Render.Sky.Atmosphere.Quality", "atmosphere"},
+    {TechniqueId::Sky, L"Render.Sky.SkyBox.Enabled", L"Render.Sky.SkyBox.Quality", "sky"},
+    {TechniqueId::Skinning, L"Render.Skinning.Enabled", L"Render.Skinning.Quality", "skin deformation"},
+    {TechniqueId::Hud, L"Render.GameHUD.Enabled", L"Render.GameHUD.Quality", "HUD"},
+    {TechniqueId::Canvas, nullptr, L"Render.WorldCanvas.Quality", "canvas"},
+    {TechniqueId::Trees, nullptr, L"Render.Tree.Quality", "Linden"},
+    {TechniqueId::CloudPicture, L"Render.CloudPicture.Enabled", L"Render.CloudPicture.Quality", "cloud picture"},
+    {TechniqueId::SunShadows, nullptr, L"Render.Shadows.Sun.Resolution", "sun shadow", true},
+    {TechniqueId::LocalShadows, nullptr, L"Render.Shadows.Local.Resolution", "local shadow", true},
 };
+static_assert([] {
+    if (std::size(Techniques) != size_t(TechniqueId::Count)) return false;
+    for (size_t i = 0; i < std::size(Techniques); ++i)
+        if (size_t(Techniques[i].Id) != i) return false;
+    return true;
+}());
 
 struct Placement
 {
@@ -76,14 +94,45 @@ inline const Placement Placements[]{
 };
 inline constexpr size_t AO = 0, Water = 3, Wind = 4, Post = 11, HUD = 12, SunShadow = 13, Clouds = 14;
 inline constexpr size_t FirstProbe = std::size(Placements);
-inline constexpr size_t WaterQuality = 4, ProbeQuality = 6, SSRQuality = 7, SkinningQuality = 12;
-inline constexpr size_t SunShadowQuality = std::size(Techniques) - 2, LocalShadowQuality = std::size(Techniques) - 1;
+inline constexpr auto WaterQuality = size_t(TechniqueId::Water);
+inline constexpr auto ProbeQuality = size_t(TechniqueId::ReflectionProbes);
+inline constexpr auto SSRQuality = size_t(TechniqueId::ScreenSpaceReflections);
+inline constexpr auto SkinningQuality = size_t(TechniqueId::Skinning);
+inline constexpr auto SunShadowQuality = size_t(TechniqueId::SunShadows);
+inline constexpr auto LocalShadowQuality = size_t(TechniqueId::LocalShadows);
 
 enum Level { Off, Low, Medium, High, Epic };
 enum Profile { Performance, Quality };
 using Frequency = GDX12ReflectionSchedule::Frequency;
 inline constexpr double Threshold[]{60, 28};
+inline constexpr double TargetFps[]{60, 30};
 inline constexpr const char* ProfileName[]{"Performance", "Quality"};
+
+enum class SearchPhase : unsigned { LocalNative, LocalUpscaled, RemoteNative, RemoteUpscaled, Count };
+inline constexpr bool IsRemote(SearchPhase phase)
+{
+    return phase == SearchPhase::RemoteNative || phase == SearchPhase::RemoteUpscaled;
+}
+inline constexpr bool IsUpscaled(SearchPhase phase)
+{
+    return phase == SearchPhase::LocalUpscaled || phase == SearchPhase::RemoteUpscaled;
+}
+
+enum class TrialFailure
+{
+    None, OutputUnavailable, PostAdapterUnavailable, ImageModeUnavailable, DifferentInternalResolution,
+    CloudTextureUnavailable, FrameGenerationActive, NoReconstructionFrame, ReconstructionFailed, DisplayChanged,
+    FrameConfigurationChanged, PostAdapterChanged, RenderSettingsChanged, IncompleteCoverage, UnexpectedCrossGpuWork,
+    NoRenderedSamples, ReflectionDeadlineMissed, RemotePublicationStalled, SdkBudget, MeasurementBudget, FullRouteReserve,
+    SubmissionMissing, EstimatedTooSlow
+};
+const char* ReasonText(TrialFailure reason);
+
+enum class TrialPurpose { Calibration, Probe, FullRoute, SdkAvailability, Reference, ChallengerProbe, ChallengerFullRoute };
+const char* PurposeName(TrialPurpose purpose);
+
+enum class CandidateClass { Default, InitialAdapter, Scheduled, Priority, MeasuredRefinement, Mixed, CompareLight, CompareHeavy };
+const char* CandidateClassName(CandidateClass candidate);
 
 struct Config
 {
@@ -125,7 +174,30 @@ struct Result
     PlacementCosts Costs;
     std::map<size_t, ProducerTimings> ProducerWindows;
     int AOImplementation = -1, AOResolution = -1;
-    std::string SourceCsv;
+    std::int64_t PassId = 0;
+};
+
+struct ReferenceSeed
+{
+    bool Selected = false;
+    std::int64_t PassId = 0;
+    size_t TrialId = 0;
+    int Provider = 0, Preset = 0;
+    Size Output{}, Render{};
+    double Fps = 0, P95 = 0;
+    Frequency ProbeFrequency = Frequency::Low;
+    int ProbeCapture = 1, ProbeDelivery = 0;
+    std::array<Level, std::size(Techniques)> Levels{};
+    std::array<bool, std::size(Techniques)> Activity{};
+    std::optional<double> ShadowTexels;
+    std::array<double, 7> SectionShadowTexels{{-1, -1, -1, -1, -1, -1, -1}};
+};
+
+struct PresetChoice
+{
+    bool Upscaled;
+    std::string Prefix;
+    ConsoleVariablePatch Settings;
 };
 
 struct Trial
@@ -140,6 +212,12 @@ struct Trial
     bool Reference = false;
     bool ExtendedWindows = false;
     Size ExpectedRender{};
+    size_t SourceTrial = 0;
+    std::int64_t SourcePass = 0;
+    bool IsCalibration = false;
+    CandidateClass Candidate = CandidateClass::Default;
+
+    TrialPurpose Purpose() const;
 };
 
 class Search
@@ -148,24 +226,25 @@ public:
     explicit Search(Profile profile = Performance, decltype(Techniques)& techniques = Techniques)
         : _profile(profile), _techniques(techniques) {}
 
-    void LinkBaseline(const std::filesystem::path& output, std::string conditions);
+    void LinkBaseline(const std::vector<ReferenceSeed>& references);
+    std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
-        bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::Csv& csv,
+        bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
         bool allowUpscalers, std::map<int, int> preferredProviders);
 
     Size Output() const { return _output; }
     const Result* Winner() const;
     static size_t ReferencePresetCount();
-    void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::Csv& csv);
+    void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal);
     void BeginImageSearch(int owner);
     bool NeedsImageNative() const;
     void BeginLockedPlacements();
-    std::optional<Trial> NextImageTrial(BistroBenchmarkData::Csv& csv, bool canInspect, bool canProbe,
+    std::optional<Trial> NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canConfirm, bool canMeasureNative);
     bool Comparing() const { return _comparison.has_value(); }
     int ImageOwner() const { return _imageOwner; }
-    std::optional<Trial> NextComparisonTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm);
-    void InterruptComparison(BistroBenchmarkData::Csv& csv, const Trial& trial) const;
+    std::optional<Trial> NextComparisonTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe, bool canConfirm);
+    void InterruptComparison(BistroBenchmarkData::RunJournal& journal, const Trial& trial) const;
     const auto& Candidates() const { return _placements; }
     Config EffectiveConfig(Config config) const { return Canonical(std::move(config)); }
     int QualityValue(size_t technique, Level level) const { return _values[technique][level]; }
@@ -177,23 +256,22 @@ public:
     bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
     Trial Calibration();
-    bool NeedsPhase(unsigned phase) const;
+    bool NeedsPhase(SearchPhase phase) const;
     bool HasReference(bool upscaled) const { return BestReference(upscaled) != nullptr; }
-    bool BeginPhase(unsigned phase);
+    bool BeginPhase(SearchPhase phase);
 
-    std::optional<Trial> NextProbe(BistroBenchmarkData::Csv& csv);
+    std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal);
     void RetryChangedEstimates();
-    std::optional<Trial> PerformanceConfirmation(BistroBenchmarkData::Csv& csv);
-    std::optional<Trial> NextQualityTrial(BistroBenchmarkData::Csv& csv, bool canProbe);
+    std::optional<Trial> PerformanceConfirmation(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe);
     const Result* Finalist() const;
     Trial Confirm(const Result& result);
 
-    void Record(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv, std::string_view rejection);
-    void Report(BistroBenchmarkData::Csv& csv, std::string_view reason,
-        ConsoleModule& console, const std::filesystem::path& output) const;
+    void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection);
+    std::vector<PresetChoice> Report(BistroBenchmarkData::RunJournal& journal, std::string_view reason) const;
 
-    bool Upscaled() const { return (_phase & 1u) != 0; }
-    bool RemotePhase() const { return _phase >= 2; }
+    bool Upscaled() const { return IsUpscaled(_phase); }
+    bool RemotePhase() const { return IsRemote(_phase); }
 
 private:
     enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, RaiseDetail, Done };
@@ -212,6 +290,13 @@ private:
 
     struct PerformanceProgress
     {
+        struct Confirmation
+        {
+            Config Settings;
+            std::string Source;
+            size_t SourceTrial;
+            std::int64_t SourcePass;
+        };
         PerformanceStage Stage = PerformanceStage::Lower;
         Config Anchor, Quality;
         size_t RefineStep = 0;
@@ -219,7 +304,7 @@ private:
         bool ConfirmingHigh = false;
         bool DeepReduction = false;
         std::vector<Config> Alternatives;
-        std::deque<std::pair<Config, std::string>> Full;
+        std::deque<Confirmation> Full;
     };
 
     using ImageSteps = std::vector<int>;
@@ -230,14 +315,14 @@ private:
     bool SupportsImage(const Config& config) const;
     const Result* ImageNativeReference() const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
-    void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv);
-    void FinishComparison(BistroBenchmarkData::Csv& csv, std::string_view status);
+    void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
     std::optional<Trial> NextImageQualityProbe();
     Config OnImageLayout(Config config) const;
     size_t Step(const Config& settings) const;
     std::vector<Config> AtStep(const Config& base, size_t step) const;
     const Result* SavedPreset(bool upscaled) const;
-    std::optional<Config> SavedCompetitor(const Result& saved) const;
+    const Result* SavedCompetitor(const Result& saved) const;
 
     static double ShortFps(const Result& result) { return result.ThresholdFps; }
 
@@ -245,13 +330,13 @@ private:
     const Result* QualityShort(const Config& settings) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
     void QueueQualityAlternative(Config settings, const std::string& source);
-    std::optional<Trial> AdvanceQuality(BistroBenchmarkData::Csv& csv, bool canProbe);
+    std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
     Config PerformanceHigh(Config settings) const;
     void ReducePerformanceQuality(const Result* full);
-    void WriteRemovalEvidence(const Result& base, BistroBenchmarkData::Csv& csv) const;
-    void AdvancePerformance(BistroBenchmarkData::Csv& csv);
+    void WriteRemovalEvidence(const Result& base, BistroBenchmarkData::RunJournal& journal) const;
+    void AdvancePerformance(BistroBenchmarkData::RunJournal& journal);
     void ImprovePerformance(const Config& settings);
 
     Config EffectiveSettings(Config config) const;
@@ -261,8 +346,6 @@ private:
     bool KeepsComposition(const Config& config) const;
     void ObserveComposition(const Result& result);
 
-    static bool ReadReference(std::istream& file, Result& r);
-    void SaveReferences() const;
     static bool SameImage(const Result& a, const Result& b);
 
     const Result* BestReference(bool upscaled) const;
@@ -270,19 +353,18 @@ private:
     const Result* DetailedReference(bool upscaled) const;
     Trial Make(const Config& config, std::string source, bool full);
 
-    void Schedule(Config config, const std::string& source, bool priority = false);
+    void Schedule(Config config, const std::string& source, bool priority = false, std::int64_t sourcePass = 0);
     void ScheduleReflectionVariants(const Config& config, const std::string& source, bool priority = false);
     void Seed(const Config& config, bool postOnly = false, bool priority = false);
     void SeedAdapters(const Result& reference);
-    enum class ProposalKind { Refinement, Mixed, CompareLight, CompareHeavy };
-    void ScheduleMeasured(Config config, std::string source, double cost, ProposalKind kind);
+    void ScheduleMeasured(Config config, std::string source, double cost, CandidateClass kind);
     void CombinePlacements(const Result& result, double cost);
     double PlacementRank(const Result& result) const;
 
-    void ObserveCosts(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv);
-    bool SkipEstimated(const Trial& trial, BistroBenchmarkData::Csv& csv);
+    void ObserveCosts(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    bool SkipEstimated(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     void ExpandPolicies(const Trial& trial, const Result& result);
-    void Expand(const Trial& trial, const Result& result, BistroBenchmarkData::Csv& csv);
+    void Expand(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
 
     bool HasQualityScale(size_t i) const;
     bool PerformanceScale(size_t i) const;
@@ -291,13 +373,14 @@ private:
     auto QualityImageRank(const Result& result) const;
     bool QualityOutranks(const Result& full, const Result& sample) const;
 
-    bool Better(const Result& a, const Result& b, bool preferDetail = false, bool shortWindow = false) const;
+    bool Better(const Result& a, const Result& b, bool preferDetail = false, bool shortWindow = false,
+        const char** criterion = nullptr) const;
     static bool Dominates(const Result& a, const Result& b);
     const Result* Best(bool upscaled, bool remote) const;
 
-    void ReportResult(BistroBenchmarkData::Csv& csv, const std::string& prefix, const Result* r) const;
+    void ReportResult(BistroBenchmarkData::RunJournal& journal, const std::string& prefix, const Result* r) const;
 
-    unsigned _phase = 0;
+    SearchPhase _phase = SearchPhase::LocalNative;
     Profile _profile;
     const Technique* _techniques;
     bool _remote = false, _aoDepthNormals = false;
@@ -332,7 +415,6 @@ private:
     Config _high, _minimum;
     PerformanceProgress _performance;
     QualityProgress _quality;
-    size_t _calibrationId = 0;
     std::optional<Result> _calibration;
     std::vector<int> _adapters;
     std::vector<Placement> _placements;
@@ -351,7 +433,7 @@ private:
     struct MeasuredProposal
     {
         double Cost;
-        ProposalKind Kind;
+        CandidateClass Kind;
         std::string Source;
     };
     std::map<Config, MeasuredProposal> _proposals;
@@ -363,8 +445,7 @@ private:
     std::set<Config> _fullSettings, _retryFull;
     std::vector<Result> _confirmed, _supersededImages;
     std::vector<Result> _references;
-    std::filesystem::path _baselineFile;
-    std::string _conditions;
+    bool _referencesChanged = false;
     std::optional<Result> _savedSelection;
     bool _triedClosest = false;
     std::array<std::optional<Result>, 2> _nearest, _detail, _nearMiss;
