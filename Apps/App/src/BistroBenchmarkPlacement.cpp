@@ -198,8 +198,8 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         if (!first) Apply(console, _placementSearch.Patch(_trial.Settings));
         if (_trial.InspectImage)
         {
-            // Render one frame with this provider. Its SDK chooses the internal
-            // grid; no route sample, physics reset or cache entry is produced.
+            // Use the first verified reconstruction frame without resetting the route or caching a sample.
+            _placementPreparationFence = {};
             _legOpen = _legDone = _frameConfigPending = false;
             _csv.Config(_trialPrefix + "Render.Upscaler.Provider", std::to_string(_trial.Settings.Provider));
             _csv.Config(_trialPrefix + "Render.Upscaler.Quality", std::to_string(_trial.Settings.Preset));
@@ -514,7 +514,8 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
 {
     if (_trial.InspectImage)
     {
-        _placementSearch.RecordImageMode(_trial, _trialReason.empty(), _csv);
+        const auto available = _trialReason == SdkCheckBudgetStatus ? std::nullopt : std::optional{_trialReason.empty()};
+        _placementSearch.RecordImageMode(_trial, available, _csv);
         const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
         const auto requested = owner < 0 ? 0 : BistroRender::Id(owner + 1);
         const auto& submissions = pipeline.BenchmarkSubmissions();
@@ -885,11 +886,12 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
     const auto deadline = comparing ? _comparisonDeadline : _phaseDeadline;
     const bool stalled = !_trial.InspectImage && _placementSearch.RemotePhase() &&
         !_placementInitialProbesReady && Seconds(_placementLegStarted, now) >= PlacementProbeCost();
-    // Leave time to close the current window and publish its CSV before admitting a full route.
-    const double reserve = _trial.Full ? 0 : PlacementFullReserve();
+    // Budget the handoff from discovery to the FPS probe, or from the FPS probe to the full route.
+    const double reserve = _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve :
+        _trial.Full ? 0 : PlacementFullReserve();
     if (!stalled && Seconds(now, deadline) > reserve) return false;
 
-    _trialReason = stalled ? "remote publication did not become ready" :
+    _trialReason = stalled ? "remote publication did not become ready" : _trial.InspectImage ? SdkCheckBudgetStatus :
         _trial.Full ? "phase budget exhausted" : "time reserved for full route";
     if (_calibrating)
     {
@@ -902,13 +904,13 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
 
 void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
-    const double probeAndFull = PlacementProbeCost() + PlacementFullReserve();
+    const double probeAndFull = PlacementProbeAndFullReserve();
     for (; _placementPhase < 4 && Clock::now() < _placementDeadline; ++_placementPhase)
     {
         const bool local = _placementPhase < 2;
         const auto deadline = local ? _singleDeadline : _basePlacementDeadline;
         const auto now = Clock::now();
-        if (Seconds(now, deadline) < PlacementFullCost()) continue;
+        if (!(_placementPhase & 1) && Seconds(now, deadline) < PlacementFullCost()) continue;
         if (!_placementSearch.BeginPhase(_placementPhase)) continue;
         if (_placementPhase == 2 || (_placementPhase == 3 && !_placementSearch.HasReference(false)))
             _csv.Config("MultiGPUStartSeconds", Csv::Number(SecondsSince(_started)));
@@ -916,7 +918,7 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         if (!(_placementPhase & 1) && _placementSearch.NeedsPhase(_placementPhase + 1))
         {
             const double minimum = local ? PlacementFullReserve() : probeAndFull;
-            const double nextMinimum = local ? probeAndFull : probeAndFull + PlacementFullReserve();
+            const double nextMinimum = probeAndFull + PlacementDiscoveryReserve() + (local ? 0. : PlacementFullReserve());
             const double preferred = std::max(budget / 2., minimum);
             budget = budget >= minimum + nextMinimum ? std::min(preferred, budget - nextMinimum) : preferred;
         }
@@ -926,6 +928,7 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         _csv.Config(prefix + "BudgetSeconds", Csv::Number(Seconds(now, _phaseDeadline)));
         _imageOwners.clear();
         _imageOwnerActive = _lockedPlacementSearch = false;
+        _lockedPlacementReserve = 0;
         if (_placementPhase == 1 && _comparisonBudgets.count(-1)) _imageOwners.push_back(-1);
         if (_placementPhase == 3)
             for (const auto& [owner, entry] : _comparisonBudgets)
@@ -988,7 +991,9 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
 {
     const double fullCost = PlacementFullCost();
     const double fullReserve = PlacementFullReserve();
-    const double probeAndFull = PlacementProbeCost() + fullReserve;
+    const double probeAndFull = PlacementProbeAndFullReserve();
+    const double imageReserve = probeAndFull + PlacementDiscoveryReserve();
+    const double inspectAndMeasure = probeAndFull + SdkCheckCost + FinishReserve;
     const auto start = [&](BistroPlacement::Trial trial)
     {
         BeginPlacementTrial(world, console, pipeline, std::move(trial));
@@ -1026,19 +1031,22 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
                 _imageOwnerActive = true;
                 if (_placementPhase == 3)
                 {
+                    now = Clock::now();
                     const auto remaining = std::max(0., Seconds(now, _basePlacementDeadline));
-                    const auto required = probeAndFull + (_placementSearch.NeedsImageNative() ? fullReserve : 0.);
+                    const auto required = imageReserve + (_placementSearch.NeedsImageNative() ? fullReserve : 0.);
                     // Preserve a separate placement probe and confirmation when both sequences fit.
-                    const auto reserve = remaining >= required + probeAndFull ? probeAndFull : 0.;
-                    const auto available = remaining - reserve;
+                    if (!_lockedPlacementReserve && remaining >= required + probeAndFull)
+                        _lockedPlacementReserve = probeAndFull;
+                    const auto available = std::max(0., remaining - _lockedPlacementReserve);
                     const auto slice = std::min(available, std::max(required, available / (_imageOwners.size() + 1)));
                     _phaseDeadline = std::min(_basePlacementDeadline,
-                        now + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(slice)));
+                        now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(slice)));
                 }
             }
+            now = Clock::now();
             const auto remaining = Seconds(now, _phaseDeadline);
-            if (auto trial = _placementSearch.NextImageTrial(_csv, remaining >= probeAndFull,
-                remaining >= fullCost, remaining >= probeAndFull + fullReserve))
+            if (auto trial = _placementSearch.NextImageTrial(_csv, remaining >= inspectAndMeasure,
+                remaining >= probeAndFull, remaining >= fullCost, remaining >= inspectAndMeasure + fullReserve))
             {
                 start(std::move(*trial));
                 return;

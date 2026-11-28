@@ -155,11 +155,13 @@ public:
 
     Size Output() const { return _output; }
     const Result* Winner() const;
-    void RecordImageMode(const Trial& trial, bool available, BistroBenchmarkData::Csv& csv);
+    static size_t ReferencePresetCount();
+    void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::Csv& csv);
     void BeginImageSearch(int owner);
     bool NeedsImageNative() const;
     void BeginLockedPlacements();
-    std::optional<Trial> NextImageTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm, bool canMeasureNative);
+    std::optional<Trial> NextImageTrial(BistroBenchmarkData::Csv& csv, bool canInspect, bool canProbe,
+        bool canConfirm, bool canMeasureNative);
     bool Comparing() const { return _comparison.has_value(); }
     int ImageOwner() const { return _imageOwner; }
     std::optional<Trial> NextComparisonTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm);
@@ -221,7 +223,7 @@ private:
     };
 
     using ImageSteps = std::vector<int>;
-    std::optional<Trial> InspectNextImage();
+    std::optional<Trial> InspectNextImage(bool canInspect);
     void SeedRemotePhase();
     const ImageSteps& Steps(int owner) const;
     bool ApplyLockedImage(Config& config) const;
@@ -309,6 +311,7 @@ private:
     std::set<std::tuple<int, int, int>> _unavailableModes;
     std::vector<int> _discoveryProviders;
     size_t _discoveryProvider = 0, _discoveryStep = 0;
+    bool _discoveryInterruptedByBudget = false;
     std::map<int, ImageSteps> _images;
     std::map<int, int> _referenceProviders;
     int _imageOwner = -1;

@@ -645,15 +645,20 @@ void Search::BeginImageSearch(int owner)
             if (!result.Settings.Provider && result.Remote && !result.MixedOwners && result.Settings.Owners[Post] == owner &&
                 (!native || Better(result, *native))) native = &result;
     if (native) _imageLayout = native->Settings;
-    else if (const auto layout = _nativePlacements.find(owner); layout != _nativePlacements.end())
-        _imageLayout = layout->second.Settings;
-    _imageLayout.Owners[Post] = owner;
+    else
+    {
+        if (const auto layout = _nativePlacements.find(owner); layout != _nativePlacements.end())
+            _imageLayout = layout->second.Settings;
+        _imageLayout.Owners[Post] = owner;
+        _imageLayout = Canonical(std::move(_imageLayout));
+    }
     _discoveryProviders.clear();
     const auto preferred = _preferredProviders.at(owner);
     if (preferred) _discoveryProviders.push_back(preferred);
     for (auto provider : {Provider::FSR, Provider::XeSS, Provider::NIS, Provider::TAA})
         if (int(provider) != preferred) _discoveryProviders.push_back(int(provider));
     _discoveryProvider = _discoveryStep = 0;
+    _discoveryInterruptedByBudget = false;
 }
 
 void Search::BeginLockedPlacements()
@@ -697,7 +702,12 @@ size_t ImageRank(int preset)
 }
 }
 
-std::optional<Trial> Search::InspectNextImage()
+size_t Search::ReferencePresetCount()
+{
+    return std::size(ImageOrder);
+}
+
+std::optional<Trial> Search::InspectNextImage(bool canInspect)
 {
     while (_discoveryProvider < _discoveryProviders.size())
     {
@@ -705,9 +715,11 @@ std::optional<Trial> Search::InspectNextImage()
         while (_discoveryStep < std::size(ImageOrder))
         {
             const auto step = _profile == Quality ? std::size(ImageOrder) - 1 - _discoveryStep : _discoveryStep;
-            ++_discoveryStep;
             const auto preset = int(ImageOrder[step]);
-            if (!CanRequestMode(provider, preset)) continue;
+            const bool supported = CanRequestMode(provider, preset);
+            if (supported && !canInspect) return {};
+            ++_discoveryStep;
+            if (!supported) continue;
             auto config = OnImageLayout(_profile == Performance ? _minimum : _high);
             config.Provider = provider;
             config.Preset = preset;
@@ -722,10 +734,15 @@ std::optional<Trial> Search::InspectNextImage()
     return {};
 }
 
-void Search::RecordImageMode(const Trial& trial, bool available, BistroBenchmarkData::Csv& csv)
+void Search::RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::Csv& csv)
 {
-    const auto owner = trial.Settings.Owners[Post];
     if (!available)
+    {
+        _discoveryInterruptedByBudget = true;
+        return;
+    }
+    const auto owner = trial.Settings.Owners[Post];
+    if (!*available)
     {
         _unavailableModes.emplace(owner, trial.Settings.Provider, trial.Settings.Preset);
         return;
@@ -861,16 +878,14 @@ std::optional<Trial> Search::NextImageQualityProbe()
             }
         return {};
     }
+    auto medium = high;
+    for (size_t i = 0; i < medium.Levels.size(); ++i)
+        if (PerformanceScale(i)) medium.Levels[i] = Medium;
+    medium = Canonical(std::move(medium));
+    if (auto trial = tryProbe(medium, "full Medium after High missed the target")) return trial;
     auto reduced = high;
     if (auto trial = reduce(reduced, High, Medium, "measure High to Medium frame-time change")) return trial;
-    if (!passed(QualityShort(reduced)))
-    {
-        reduced = high;
-        for (size_t i = 0; i < reduced.Levels.size(); ++i)
-            if (PerformanceScale(i)) reduced.Levels[i] = Medium;
-        if (auto trial = tryProbe(reduced, "full Medium after mixed levels missed the target")) return trial;
-        reduced = Canonical(std::move(reduced));
-    }
+    if (!passed(QualityShort(reduced))) reduced = medium;
     auto minimum = high;
     minimum.Levels = _minimum.Levels;
     minimum = Canonical(std::move(minimum));
@@ -899,7 +914,7 @@ std::optional<Trial> Search::NextImageQualityProbe()
 
 const Result* Search::ImageNativeReference() const
 {
-    const auto* result = _imageOwner < 0 ? BestReference(false) : QualityFull(Canonical(_imageLayout));
+    const auto* result = _imageOwner < 0 ? BestReference(false) : QualityFull(_imageLayout);
     return result && !result->MixedOwners ? result : nullptr;
 }
 
@@ -908,7 +923,8 @@ bool Search::NeedsImageNative() const
     return !ImageNativeReference();
 }
 
-std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool canProbe, bool canConfirm, bool canMeasureNative)
+std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool canInspect, bool canProbe,
+    bool canConfirm, bool canMeasureNative)
 {
     const auto ownerPrefix = "ReconstructionOwner." + std::to_string(_imageOwner) + ".";
     if (_imageNative != ImageNativeState::Confirmed)
@@ -916,15 +932,14 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
         const auto* full = ImageNativeReference();
         if (!full)
         {
-            const auto native = Canonical(_imageLayout);
-            const bool attempted = _imageNative == ImageNativeState::Measuring || _fullSettings.count(native);
+            const bool attempted = _imageNative == ImageNativeState::Measuring || _fullSettings.count(_imageLayout);
             if (!attempted && _imageOwner >= 0 && canMeasureNative)
             {
                 _imageNative = ImageNativeState::Measuring;
-                return Make(native, "confirm Native on the candidate post layout", true);
+                return Make(_imageLayout, "confirm Native on the candidate post layout", true);
             }
             csv.Config(ownerPrefix + "NativeStatus", attempted ? "exact Native route rejected" :
-                _imageOwner >= 0 ? "budget cannot fit Native, reference probe and confirmation" : "no confirmed local Native route");
+                _imageOwner >= 0 ? "budget cannot fit Native, SDK discovery, reference probe and confirmation" : "no confirmed local Native route");
             csv.Config(ownerPrefix + "Status", "upscaled search skipped without confirmed Native");
             return {};
         }
@@ -932,12 +947,12 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
         csv.Config(ownerPrefix + "NativeTrial", std::to_string(full->Id));
     }
     if (_imageReferenceIssued) return {};
-    if (canProbe)
-        if (auto inspection = InspectNextImage()) return inspection;
+    if (!_discoveryInterruptedByBudget)
+        if (auto inspection = InspectNextImage(canInspect)) return inspection;
     if (Steps(_imageOwner).empty())
     {
-        csv.Config("ReconstructionOwner." + std::to_string(_imageOwner) + ".Status",
-            _discoveryProvider == _discoveryProviders.size() ? "no working reference SDK" : "reference discovery skipped by budget");
+        const bool exhausted = !_discoveryInterruptedByBudget && _discoveryProvider == _discoveryProviders.size();
+        csv.Config(ownerPrefix + "Status", exhausted ? "no working reference SDK" : "reference discovery stopped by budget");
         return {};
     }
     if (canProbe)
@@ -958,8 +973,8 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::Csv& csv, bool 
             best = &result;
     if (!best || !canConfirm)
     {
-        csv.Config("ReconstructionOwner." + std::to_string(_imageOwner) + ".Status",
-            canConfirm ? "no valid reference probe" : "reference confirmation skipped by budget");
+        csv.Config(ownerPrefix + "Status", best ? "reference confirmation skipped by budget" :
+            canProbe ? "no valid reference probe" : "reference FPS probe skipped by budget");
         return {};
     }
     _imageReferenceIssued = true;
@@ -1729,7 +1744,8 @@ Config Search::Canonical(Config config) const
         if (config.Levels[technique] == Off) config.Owners[owner] = -1;
     if (config.Owners[AO] >= 0)
     {
-        const auto settings = GetAmbientOcclusionSettings(QualityValue(AO, config.Levels[AO]));
+        auto settings = GetAmbientOcclusionSettings(QualityValue(AO, config.Levels[AO]));
+        settings.Enabled = config.Levels[AO] != Off;
         if (!BistroRender::SceneAO::SupportsRemote(settings, _aoDepthNormals)) config.Owners[AO] = -1;
         if (settings.Implementation == 3) config.RemoteAOFilter = false;
     }

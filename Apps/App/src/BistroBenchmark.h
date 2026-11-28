@@ -264,6 +264,13 @@ private:
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
     double PlacementProbeCost() const { return _placementPhysics.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
+    double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
+    static constexpr double SdkCheckCost = 2.;
+    static constexpr const char* SdkCheckBudgetStatus = "time reserved for reference FPS probe and full route";
+    static double PlacementDiscoveryReserve()
+    {
+        return BistroPlacement::Search::ReferencePresetCount() * SdkCheckCost + FinishReserve;
+    }
 
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
     void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
@@ -397,6 +404,7 @@ private:
     std::deque<int> _imageOwners;
     bool _imageOwnerActive = false;
     bool _lockedPlacementSearch = false;
+    double _lockedPlacementReserve = 0;
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;

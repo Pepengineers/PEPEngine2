@@ -356,14 +356,16 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
         if (_stage == Stage::Placement && CheckPlacementDeadline(world, console, pipeline, pipeline.PresentCompletedAt())) return {};
         if (_stage == Stage::Placement && _trial.InspectImage)
         {
-            ObservePlacementImage(render, pipeline);
-            if (_trialReason.empty())
+            if (!_placementPreparationFence)
             {
-                const auto fence = pipeline.BenchmarkReconstructionFence();
-                if (!fence) _trialReason = "reconstruction submission missing";
-                else pipeline.BenchmarkSubmissions().Wait(fence);
+                ObservePlacementImage(render, pipeline);
+                if (_trialReason.empty())
+                {
+                    _placementPreparationFence = pipeline.BenchmarkReconstructionFence();
+                    if (!_placementPreparationFence) _trialReason = "reconstruction submission missing";
+                }
             }
-            _legDone = true;
+            _legDone = !_trialReason.empty() || pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
             return {};
         }
         if (_stage == Stage::Placement && !_placementInitialProbesReady)
