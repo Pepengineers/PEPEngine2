@@ -47,16 +47,24 @@ class BistroComparePanel
     };
     struct PlacementResult
     {
-        Values Fields, Techniques, GpuSettings;
+        Values Fields, Settings, Techniques, GpuSettings;
         bool Confirmed() const;
         int RunIndex = -1, PassIndex = -1;
     };
     struct Winner : PlacementResult
     {
         bool Available() const;
-        Values Settings;
-        std::vector<std::string> Improvements;
         std::array<PlacementResult, 2> Placements;
+    };
+    struct PlacementComparison
+    {
+        static constexpr const char* SingleLabel = "Single GPU";
+        static constexpr const char* MultiLabel = "Multi-GPU";
+        const PlacementResult& Single;
+        const PlacementResult& Multi;
+        std::string SingleStatus, MultiStatus, Winner;
+        std::optional<double> EqualQualityGain;
+        std::array<std::array<std::string, 3>, 6> Rows() const;
     };
     struct ReconstructionComparison
     {
@@ -87,10 +95,11 @@ class BistroComparePanel
         std::map<std::string, BistroBenchmarkData::TrialTiming> ReconstructionTimes;
         double Target() const { return TargetFps.value_or(0.); }
         const char* TargetStatus(double fps, const Winner* winner) const;
+        PlacementComparison ComparePlacement(const Winner& winner) const;
         bool DetailsLoaded = false;
-        Values Settings, Before, MaskBits;
+        Values Settings, MaskBits;
         std::array<Winner, 2> Winners;
-        std::string FinalMask, FastestMask, StopReason, FailureReason, ManualReconstructionFallback;
+        std::string FinalMask, FastestMask, StopReason, FailureReason, NoMultiGPUReason, ManualReconstructionFallback;
         std::vector<Pass> Passes;
         std::vector<BistroBenchmarkData::ReusedWindow> ReusedWindows;
         int DisplayPass() const;
@@ -175,7 +184,8 @@ class BistroComparePanel
     static constexpr std::array<size_t, 8> ComparisonColumns{0, 1, 2, 3, 4, 5, 6, 7};
     static constexpr std::array ReconstructionColumns{"Trial", "Requested upscaler", "Effective upscaler", "Post device",
         "Internal resolution", "FPS", "P95 (ms)", "Result"};
-    static void DrawPlacementComparison(const Winner& winner);
+    static void DrawPlacementComparison(const Run& run, const Winner& winner);
+    static void DrawSearchDetails(const Run& run);
     static void DrawTechniques(const PlacementResult& before, const PlacementResult& after,
         const char* title, const char* left, const char* right);
     void DrawRun(int index, std::filesystem::path& pendingPreset);

@@ -2,6 +2,7 @@
 #include "BistroReportValues.h"
 #include "../../../Resources/Resource.h"
 #include <windows.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -109,7 +110,6 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
     const Pass* pass = trace.PassId ? &_runs[trace.RunIndex].Passes[trace.PassIndex] : nullptr;
     const auto outcome = run.FinalStatus.empty() ? run.StopReason : run.FinalStatus;
     const auto& measuredGpu = Value(selected.Settings, "PrimaryAdapter");
-    const auto& post = Value(selected.Settings, "EffectivePostDevice");
 
     std::ostringstream html;
     html.imbue(std::locale::classic());
@@ -120,7 +120,6 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
     TextField(html, "Route", run.RouteId);
     TextField(html, "Mode", run.DisplayMode);
     TextField(html, "Scene GPU", measuredGpu.empty() ? Value(run.Settings, "PrimaryAdapter") : measuredGpu);
-    TextField(html, "Post GPU", post);
     TextField(html, "Output resolution", output);
     TextField(html, "Run status", outcome.empty() ? "Unknown" : outcome);
     if (run.StopReason != outcome) TextField(html, "Stop reason", run.StopReason);
@@ -135,26 +134,52 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
 
     if (!run.Profile.empty())
     {
-        html << "<details><summary>Inter-adapter transfer budget</summary>"
-             << "<p>Estimates use decimal MB and the profile's target frame rate.</p>"
-             << "<details><summary>Calibration</summary>";
-        for (const auto& [key, value] : run.TransferCalibration) TextField(html, key.c_str(), value);
-        html << "</details>";
-        for (const auto& [id, fields] : run.ReconstructionTrials)
+        html << "<h2>Single GPU vs Multi-GPU</h2>";
+        const auto heading = [&](const char* title) {
+            html << "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"" << Escape(title)
+                 << "\"><table class=\"settings-table\"><thead><tr><th scope=\"col\">" << PlacementComparison::SingleLabel
+                 << "</th><th scope=\"col\">" << Escape(title) << "</th><th scope=\"col\">"
+                 << PlacementComparison::MultiLabel << "</th></tr></thead><tbody>";
+        };
+        const auto row = [&](const std::string& label, const std::string& single, const std::string& multi) {
+            html << "<tr><td>" << (single.empty() ? "&mdash;" : Escape(single)) << "</td><th scope=\"row\">"
+                 << Escape(label) << "</th><td>" << (multi.empty() ? "&mdash;" : Escape(multi)) << "</td></tr>";
+        };
+        const auto writeSettings = [&](const char* title, const Values& single, const Values& multi, FieldKind kind) {
+            if (single.empty() && multi.empty()) return;
+            html << "<details><summary>" << Escape(title) << "</summary>";
+            heading(title);
+            const auto write = [&](const std::string& key, const std::string& a, const std::string& b) {
+                const auto field = CompareField(key, a, b, kind, !single.empty() && !multi.empty());
+                row(field.Label, field.Before, field.After);
+            };
+            for (const auto& [key, value] : single) write(key, value, Value(multi, key));
+            for (const auto& [key, value] : multi) if (!single.count(key)) write(key, {}, value);
+            html << "</tbody></table></div></details>";
+        };
+        for (size_t i = 0; i < run.Winners.size(); ++i)
         {
-            const auto& decision = Value(fields, "TransferBudget.Decision");
-            if (decision.empty()) continue;
-            html << "<details><summary>#" << Escape(id) << " " << Escape(Value(fields, "Source"))
-                 << " / " << Escape(decision) << " / " << Escape(Value(fields, "TransferBudget.Outcome")) << "</summary>";
-            constexpr auto prefix = std::string_view("TransferBudget.");
-            for (const auto& [key, value] : fields)
-                if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
-                    TextField(html, key.c_str() + prefix.size(), value);
-            TextField(html, "FPS", Value(fields, "FPS"));
-            TextField(html, "p95 (ms)", Value(fields, "P95ms"));
+            const auto& candidate = run.Winners[i];
+            if (i == 1 && candidate.Fields.empty() &&
+                candidate.Placements[0].Fields.empty() && candidate.Placements[1].Fields.empty()) continue;
+            const char* mode = i == 0 ? "Native" : "Upscaled";
+            const bool open = winner ? winner == &candidate : run.SelectedImage.empty() ? i == 0 : run.SelectedImage == mode;
+            const auto result = run.ComparePlacement(candidate);
+            html << "<details" << (open ? " open" : "") << "><summary>" << mode << "</summary>";
+            TextField(html, "Winner", result.Winner);
+            TextField(html, "Ranking criterion", Value(candidate.Fields, "RankingCriterion"));
+            if (result.EqualQualityGain)
+                html << "<p>Multi-GPU FPS at equal quality: " << std::showpos << *result.EqualQualityGain
+                     << std::noshowpos << "%</p>";
+            heading("Result");
+            for (const auto& [label, single, multi] : result.Rows()) row(label, single, multi);
+            html << "</tbody></table></div>";
+            writeSettings("Preset settings", result.Single.Settings, result.Multi.Settings, FieldKind::Setting);
+            writeSettings("Measured techniques", result.Single.Techniques, result.Multi.Techniques, FieldKind::Technique);
+            writeSettings("GPU placement", result.Single.GpuSettings, result.Multi.GpuSettings, FieldKind::Placement);
+            TextField(html, "Preset save error", Value(candidate.Fields, "PresetError"));
             html << "</details>";
         }
-        html << "</details>";
     }
 
     const auto writeMetrics = [&](const Pass& measured) {
@@ -180,7 +205,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
     else TextField(html, "Result", trace.Error);
 
     const auto timing = SummaryTiming(winner, selected);
-    if (timing.Fps > 0 || timing.P95 > 0)
+    if (run.Profile.empty() && (timing.Fps > 0 || timing.P95 > 0))
     {
         const auto metric = [&](const char* label, double value, const char* unit) {
             html << "<div class=\"metric\"><dt>" << label << "</dt><dd>";
@@ -255,9 +280,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
 
     if (!run.Profile.empty())
     {
-        html << "<h2>Search result</h2>";
-        if (run.SelectedImage.empty()) html << "<p>No confirmed preset was selected.</p>";
-        else TextField(html, "Confirmed choice", run.SelectedImage);
+        html << "<details><summary>Advanced details</summary>";
         if (!run.PlacementStages.empty())
         {
             html << "<details><summary>Placement budget by GPU</summary>";
@@ -273,37 +296,59 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
             }
             html << "</details>";
         }
-        for (size_t i = 0; i < run.Winners.size(); ++i)
-        {
-            const auto& winner = run.Winners[i];
-            if (!winner.Confirmed())
+        const auto writeReconstruction = [&](const auto& groups, const auto& columns, const char* title) {
+            if (groups.empty()) return;
+            html << "<details><summary>" << Escape(title) << "</summary>";
+            for (const auto& [key, group] : groups)
             {
-                if (i == 0)
+                const auto owner = run.ReconstructionOwners.find(group.Owner);
+                const auto device = owner == run.ReconstructionOwners.end() ? std::string{} : Value(owner->second, "Device") + " / ";
+                html << "<h3>" << Escape(device + group.Mode + " / " + group.Status) << "</h3>"
+                     << "<div class=\"scroll\"><table><thead><tr>";
+                for (const auto column : columns) html << "<th scope=\"col\">" << ReconstructionColumns[column] << "</th>";
+                html << "</tr></thead><tbody>";
+                for (const auto& trial : group.Participants)
                 {
-                    TextField(html, "Native AA unavailable", Value(winner.Fields, "Reason"));
-                    TextField(html, "Closest measured FPS", Value(winner.Fields, "ClosestMeasuredFPS"));
+                    html << "<tr>";
+                    const auto row = ReconstructionRow(run, group, trial);
+                    for (const auto column : columns) html << "<td>" << Escape(row[column]) << "</td>";
+                    html << "</tr>";
                 }
-                continue;
-            }
-            html << "<details" << (run.SelectedImage == (i == 0 ? "Native" : "Upscaled") ? " open" : "") << "><summary>"
-                 << (i == 0 ? "Native" : "Upscaled") << " preset</summary>";
-            TextField(html, "Reconstruction", ImageSummary(winner.Settings));
-            TextField(html, "Post GPU", Value(winner.Fields, "PostDevice"));
-            TextField(html, "Placement", Value(winner.Fields, "Winner"));
-            TextField(html, "Confirmed pass ID", Value(winner.Fields, "PassId"));
-            TextField(html, "Preset save error", Value(winner.Fields, "PresetError"));
-            if (!winner.Settings.empty())
-            {
-                html << "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Preset settings\">"
-                     << "<table class=\"settings-table\"><thead><tr><th scope=\"col\">Setting</th><th scope=\"col\">Value</th></tr></thead><tbody>";
-                for (const auto& [key, value] : winner.Settings)
-                    if (!value.empty())
-                        html << "<tr><th scope=\"row\">" << Escape(SettingLabel(key)) << "</th><td>"
-                             << Escape(DisplayValue(key, value)) << "</td></tr>";
                 html << "</tbody></table></div>";
+                for (const auto& skipped : group.Skipped) html << "<p>" << Escape(skipped) << "</p>";
+            }
+            html << "</details>";
+        };
+        writeReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");
+        writeReconstruction(run.Reconstructions, ComparisonColumns, "Reconstruction comparisons");
+        const bool hasTransfers = !run.TransferCalibration.empty() ||
+            std::any_of(run.ReconstructionTrials.begin(), run.ReconstructionTrials.end(), [](const auto& trial) {
+                return !Value(trial.second, "TransferBudget.Decision").empty();
+            });
+        if (hasTransfers)
+        {
+            html << "<details><summary>Inter-adapter transfer budget</summary>"
+                 << "<p>Estimates use decimal MB and the profile's target frame rate.</p>"
+                 << "<details><summary>Calibration</summary>";
+            for (const auto& [key, value] : run.TransferCalibration) TextField(html, key.c_str(), value);
+            html << "</details>";
+            for (const auto& [id, fields] : run.ReconstructionTrials)
+            {
+                const auto& decision = Value(fields, "TransferBudget.Decision");
+                if (decision.empty()) continue;
+                html << "<details><summary>#" << Escape(id) << " " << Escape(Value(fields, "Source"))
+                     << " / " << Escape(decision) << " / " << Escape(Value(fields, "TransferBudget.Outcome")) << "</summary>";
+                constexpr auto prefix = std::string_view("TransferBudget.");
+                for (const auto& [key, value] : fields)
+                    if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
+                        TextField(html, key.c_str() + prefix.size(), value);
+                TextField(html, "FPS", Value(fields, "FPS"));
+                TextField(html, "p95 (ms)", Value(fields, "P95ms"));
+                html << "</details>";
             }
             html << "</details>";
         }
+        html << "</details>";
     }
     else if (!run.FinalMask.empty() || !run.FastestMask.empty())
     {
