@@ -1740,7 +1740,6 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             _store.SetMeasuring(false);
             if (_trialPending)
             {
-                TrialField("WallSeconds", RunJournal::Number(SecondsSince(_trialStarted)));
                 WritePlacementTrialReport(pipeline, status);
             }
             const bool failed = outcome == Outcome::Failed;

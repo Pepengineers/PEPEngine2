@@ -2241,8 +2241,10 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 Number(Value(fields, "Native.SpentSeconds")).value_or(seconds("NativeSpentSeconds")),
                 Number(Value(fields, "Upscaled.SpentSeconds")).value_or(seconds("UpscaledSpentSeconds")),
                 Number(Value(fields, "Upscaled.ComparisonSeconds")).value_or(seconds("UpscaledComparisonSeconds")));
-            const auto nativeExtra = seconds("Native.ExtraPlacementSpentSeconds");
-            const auto upscaledExtra = seconds("Upscaled.ExtraPlacementSpentSeconds");
+            const auto nativeExtra = Number(Value(fields, "Native.ExtraPlacementSpentSeconds")).value_or(
+                seconds("NativeExtraPlacementSpentSeconds"));
+            const auto upscaledExtra = Number(Value(fields, "Upscaled.ExtraPlacementSpentSeconds")).value_or(
+                seconds("UpscaledExtraPlacementSpentSeconds"));
             if (nativeExtra > 0. || upscaledExtra > 0.)
                 ImGui::TextWrapped("Released reserve used: Native %.1f s, Upscaled %.1f s", nativeExtra, upscaledExtra);
         }

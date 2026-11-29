@@ -288,6 +288,8 @@ public:
     Trial Calibration();
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
     void BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal);
+    bool CanContinueWithExtra(const Config& config, bool sameVendor) const;
+    bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
     bool CanReuseWinningControl() const;
@@ -370,6 +372,7 @@ private:
     const Result* MatchingControl(const Result& full) const;
     const Result* ModeLeader(bool upscaled) const;
     const ImageSteps& Steps(int owner) const;
+    std::optional<std::pair<int, int>> ExtraPostMode(bool sameVendor) const;
     bool ApplyLockedImage(Config& config) const;
     bool SupportsImage(const Config& config) const;
     bool FullRouteCovered(const Result& result) const;

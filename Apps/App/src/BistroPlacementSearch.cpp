@@ -506,16 +506,29 @@ std::optional<Trial> Search::InspectNative(bool canInspect, BistroBenchmarkData:
     return trial;
 }
 
+std::optional<std::pair<int, int>> Search::ExtraPostMode(bool sameVendor) const
+{
+    if (sameVendor && Upscaled() && _stageAnchor && _stageAnchor->Settings.Owners[Post] < 0)
+        if (const auto* primary = BestReference(true))
+            return std::pair{primary->Settings.Provider, primary->Settings.Preset};
+    return {};
+}
+
+bool Search::CanContinueWithExtra(const Config& config, bool sameVendor) const
+{
+    const auto owner = config.Owners[Post];
+    if (_extraPlacement || !_stageAnchor || owner == _stageAnchor->Settings.Owners[Post])
+        return SupportsImage(config);
+    return owner == _stagePeer && ExtraPostMode(sameVendor) == std::pair{config.Provider, config.Preset} &&
+        !_unavailableModes.count({owner, config.Provider, config.Preset});
+}
+
 void Search::BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal)
 {
     assert(!_tuningImage && !_comparison);
     _extraPlacement = true;
-    if (!sameVendor || !Upscaled() || !_stageAnchor || _stageAnchor->Settings.Owners[Post] >= 0) return;
-    if (const auto* primary = BestReference(true))
-    {
-        _extraPostMode.emplace(primary->Settings.Provider, primary->Settings.Preset);
-        SeedRemotePhase(journal, true);
-    }
+    _extraPostMode = ExtraPostMode(sameVendor);
+    if (_extraPostMode) SeedRemotePhase(journal, true);
 }
 
 void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly)
@@ -775,6 +788,12 @@ Trial Search::Confirm(const Result& result)
 
 void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection)
 {
+    if (_extraPostMode && !result.Valid && trial.Settings.Owners[Post] == _stagePeer &&
+        _extraPostMode == std::pair{trial.Settings.Provider, trial.Settings.Preset} &&
+        (rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::PostPresentationUnavailable ||
+            rejection == TrialFailure::ImageModeUnavailable || rejection == TrialFailure::ReconstructionFailed))
+        _unavailableModes.emplace(_stagePeer, trial.Settings.Provider, trial.Settings.Preset);
+
     if (_profile == Quality && result.Valid && !result.Reused && !result.MixedOwners && result.ShadowTexels)
     {
         const auto value = *result.ShadowTexels;
