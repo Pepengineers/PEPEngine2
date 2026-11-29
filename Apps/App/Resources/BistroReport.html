@@ -125,6 +125,10 @@ figure svg:focus-visible { outline:1px solid var(--lime) }
 .frame-unpin:disabled { opacity:.38; cursor:default }
 .frame-samples { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:.4em 1em; padding:.4em .65em }
 .frame-samples p { margin:0 }
+.frame-tooltip { position:fixed; z-index:3; pointer-events:none; width:max-content; max-width:min(23rem,calc(100vw - 16px));
+  padding:.45em .7em; border:1px solid var(--border); border-radius:5px; background:var(--panel);
+  color:var(--paper); font-size:.86rem; font-variant-numeric:tabular-nums }
+.frame-tooltip p { margin:0 }
 svg polyline.second { stroke:#f8c36e; stroke-dasharray:6 4 }
 svg .cursor { stroke:var(--paper); stroke-dasharray:2 3 }
 svg circle { fill:var(--mint); stroke:var(--ink) }
@@ -183,6 +187,10 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   const details = chart.querySelector(".frame-details");
   const unpin = chart.querySelector(".frame-unpin");
   const samples = chart.querySelector(".frame-samples");
+  const tooltip = document.createElement("div");
+  tooltip.className = "frame-tooltip";
+  tooltip.hidden = true;
+  chart.append(tooltip);
   const pair = lines.length === 2;
   const comparable = chart.dataset.comparable === "true";
   const chartTitle = chart.querySelector(".plot-title").textContent;
@@ -231,6 +239,8 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     pinned = state;
     routeField.term.textContent = pinned ? "Pinned" : "Route";
     unpin.disabled = !pinned;
+    tooltip.hidden = true;
+    if (pinned) details.open = true;
   }
   function setAxis(axis, min, max) {
     const span = clamp(max - min, .000001, 1);
@@ -310,9 +320,8 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     if (i < frames.length) points.push(i);
     return points;
   }
-  function renderDetails() {
-    if (!details.open) return;
-    samples.replaceChildren();
+  function renderDetails(container) {
+    container.replaceChildren();
     for (const [i, frame] of inspected.entries()) {
       const block = document.createElement("div");
       const title = document.createElement("strong");
@@ -322,13 +331,14 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
         const [time, interval, cpu, number, section] = frame;
         title.textContent = source + "Frame #" + number + " · " + time.toFixed(3) + " s";
         const context = [lines[i].sections[section], "Interval " + interval.toFixed(3) + " ms"];
+        if (fps && interval > 0) context.push("Rate " + (1000 / interval).toFixed(1) + " FPS");
         if (cpu >= 0) context.push("CPU scope " + cpu.toFixed(3) + " ms");
         extra.textContent = context.filter(Boolean).join(" · ");
       } else {
         title.textContent = source + "Outside measured interval";
       }
       block.append(title, extra);
-      samples.append(block);
+      container.append(block);
     }
   }
   function inspect(t) {
@@ -358,7 +368,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
       const cpu = inspected[0]?.[2];
       cpuField.result.textContent = cpu >= 0 ? cpu.toFixed(3) + " ms" : "—";
     }
-    if (pinned) renderDetails();
+    if (details.open) renderDetails(samples);
   }
   function draw() {
     if (!svg.clientWidth || !svg.clientHeight) return;
@@ -417,10 +427,22 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     return {x:event.clientX - rect.left, y:event.clientY - rect.top};
   }
   const inside = p => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+  function showTooltip(event) {
+    renderDetails(tooltip);
+    tooltip.hidden = false;
+    const rect = tooltip.getBoundingClientRect();
+    const place = (pointer, size, limit) =>
+      Math.max(4, pointer + 12 + size <= limit - 4 ? pointer + 12 : pointer - 12 - size);
+    tooltip.style.left = place(event.clientX, rect.width, document.documentElement.clientWidth) + "px";
+    tooltip.style.top = place(event.clientY, rect.height, document.documentElement.clientHeight) + "px";
+  }
+  svg.onpointerleave = () => { tooltip.hidden = true; };
+  window.addEventListener("scroll", () => { tooltip.hidden = true; }, {capture:true, passive:true});
   svg.onpointerdown = event => {
     if (drag) return;
     const p = position(event);
     if (!inside(p) || (event.button !== 0 && event.button !== 2)) return;
+    tooltip.hidden = true;
     if (!dialog.open) {
       if (event.button === 0) {
         setPinned(true);
@@ -435,7 +457,9 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   svg.onpointermove = event => {
     const p = position(event);
     if (!drag) {
-      if (!pinned && (!dialog.open || inside(p))) inspect(timeAt(p.x));
+      if (pinned || !inside(p)) { tooltip.hidden = true; return; }
+      inspect(timeAt(p.x));
+      if (event.pointerType !== "touch") showTooltip(event);
       return;
     }
     if (drag.id !== event.pointerId) return;
@@ -491,6 +515,8 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   svg.onkeydown = event => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
+    tooltip.hidden = true;
+    details.open = true;
     if (event.key === "End") { inspect(end); return; }
     if (event.key === "Home" || cursorTime === null) { inspect(begin); return; }
     const right = event.key === "ArrowRight";
@@ -535,10 +561,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   }
   helpButton.onclick = () => setHelp(help.hidden);
   details.ontoggle = () => {
-    if (details.open) {
-      setPinned(true);
-      renderDetails();
-    }
+    if (details.open) renderDetails(samples);
   };
   unpin.onclick = () => {
     setPinned(false);
