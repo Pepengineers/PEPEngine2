@@ -68,6 +68,7 @@ public:
     };
     TransferSample MeasureTransfer(const D3D12_RESOURCE_DESC& shape, TransferPath first,
         std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline);
+    bool TransferCalibrationRetired();
     void CheckHealth() const;
     bool Complete(CompletionToken) const;
     void NotifyOnCompletion(CompletionToken, HANDLE event) const;
@@ -108,6 +109,7 @@ private:
         ComPtr<IUnknown> ComIdentity;
         std::array<Timeline, 3> Queues;
     };
+    struct TransferCalibration;
     void Check() const;
     const Timeline& Resolve(CompletionToken) const;
     ID3D12Fence* CompletionFence(CompletionToken) const;
@@ -126,6 +128,7 @@ private:
     std::vector<BenchmarkWait> _benchmarkWaits;
     std::vector<BenchmarkPacket> _benchmarkPackets;
     std::vector<std::shared_ptr<BenchmarkSlot>> _benchmarkSlots;
+    std::unique_ptr<TransferCalibration> _transferRetirement;
     mutable std::atomic<bool> _quarantined{false};
 };
 }

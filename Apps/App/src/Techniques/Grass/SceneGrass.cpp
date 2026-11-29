@@ -32,6 +32,11 @@ constexpr uint64_t WindGridBytes(UINT resolution)
 	return uint64_t(resolution) * resolution * sizeof(XMFLOAT4);
 }
 
+constexpr uint64_t LindenResponseBytes(size_t fragments)
+{
+	return uint64_t(fragments) * sizeof(FragmentPose);
+}
+
 bool IsDeviceLoss(HRESULT code)
 {
 	return code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET ||
@@ -222,7 +227,7 @@ struct SceneGrass::RemoteWind
 		{
 			const auto& field = Solver->_wind.at(entry.first);
 			const auto mesh = response && entry.first == LindenWindOwner ? CrownMesh : nullptr;
-			const uint64_t size = mesh ? mesh->Fragments.size() * sizeof(FragmentPose) :
+			const uint64_t size = mesh ? LindenResponseBytes(mesh->Fragments.size()) :
 			    WindGridBytes(field.Resolution);
 			frame.Fields.push_back({primary._wind.at(entry.first), bytes, size, mesh});
 			const auto addCopy = [&](auto& buffer)
@@ -418,6 +423,7 @@ void SceneGrass::Prepare(RenderPipelineContext& c, float dt, Executor& primary,
 {
 	_scene.CollectScene(dt);
 	const auto* crown = mesh ? &mesh->CrownBounds : nullptr;
+	_lindenFragmentCount = mesh ? mesh->Fragments.size() : 0;
 	const bool enable = crown && BistroGrass::WindEnabled.GetValue() && _scene._controls.WindEnabled &&
 	                    _scene._controls.WindQuality > 0;
 	if (enable)
@@ -544,9 +550,9 @@ std::array<uint64_t, 4> SceneGrass::BenchmarkWindPayload(bool grassEnabled) cons
 	return bytes;
 }
 
-bool SceneGrass::BenchmarkWindCadenceUnknown() const
+uint64_t SceneGrass::BenchmarkLindenResponsePayload() const
 {
-	return LindenResponseOnSecondary.GetValue() && _gpu->_wind.count(LindenWindOwner);
+	return LindenResponseOnSecondary.GetValue() ? LindenResponseBytes(_lindenFragmentCount) : 0;
 }
 
 void SceneGrass::AppendWindImport(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work)

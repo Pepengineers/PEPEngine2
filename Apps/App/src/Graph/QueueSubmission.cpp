@@ -8,6 +8,7 @@
 #include <climits>
 #include <cassert>
 #include <filesystem>
+#include <thread>
 namespace BistroRender {
 namespace {
 std::atomic<uint64_t> NextIncarnation{1};
@@ -37,6 +38,34 @@ ComPtr<ID3D12Fence> OpenFence(ID3D12Device& source, ID3D12Fence& fence, ID3D12De
     return opened;
 }
 }
+
+struct QueueSubmission::TransferCalibration
+{
+    static constexpr unsigned Deliveries = 8, SlotCount = 3;
+    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
+    struct Stream
+    {
+        TransferPath Path{};
+        Queue Target{};
+        std::array<TransferBuffer, SlotCount> Shared;
+        std::array<GDX12ResourceHandle, 2> Local;
+        std::array<ComPtr<ID3D12CommandAllocator>, 2> Allocators;
+        std::array<std::array<ComPtr<ID3D12GraphicsCommandList>, Deliveries>, 2> Commands;
+        std::array<std::array<std::vector<ID3D12CommandList*>, Deliveries>, 2> Packets;
+        ComPtr<ID3D12Fence> Gate;
+    };
+    struct Progress
+    {
+        std::array<CompletionToken, SlotCount> Imported{};
+        CompletionToken LastExport, LastImport;
+        uint64_t GateRetirement = 0;
+        bool Gated = false, Released = false;
+        bool EventRegistered = false, EventObserved = false;
+    };
+    std::array<Stream, 2> Streams;
+    std::array<Progress, 2> Run;
+    std::array<Event, 2> Events{Event(nullptr, CloseHandle), Event(nullptr, CloseHandle)};
+};
 
 QueueSubmission::DeviceContext::DeviceContext(GDX12Device& device, std::unique_ptr<GDX12Device> owned)
     : Owned(std::move(owned)), Device(device), Identity(device.GetDevice())
@@ -221,8 +250,12 @@ void QueueSubmission::LogFirstImport(const char* technique, CompletionToken sour
 
 QueueSubmission::~QueueSubmission() {
     // A failed Signal leaves unknown in-flight work. Quarantine every connected queue and fence.
-    try { Check(); } catch(...) { _quarantined.store(true); }
+    try {
+        Check();
+        while (!TransferCalibrationRetired()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } catch(...) { _quarantined.store(true); }
     if(!_quarantined.load()) return;
+    static_cast<void>(_transferRetirement.release());
     for (auto& [route, fence] : _peerFences) fence.Detach();
     for (auto& device : _devices) if (device)
     {
@@ -276,34 +309,57 @@ QueueSubmission::TransferBuffer QueueSubmission::CreateTransferBuffer(Id first, 
     return buffer;
 }
 
+bool QueueSubmission::TransferCalibrationRetired()
+{
+    if (!_transferRetirement) return true;
+    auto& work = *_transferRetirement;
+    try
+    {
+        CheckHealth();
+        for (size_t i = 0; i < work.Run.size(); ++i)
+        {
+            auto& p = work.Run[i];
+            if (!p.Gated) continue;
+            if (p.LastExport && !Complete(p.LastExport)) return false;
+            if (p.LastImport && !Complete(p.LastImport)) return false;
+            if (p.GateRetirement)
+            {
+                const auto completed = work.Streams[i].Gate->GetCompletedValue();
+                if (completed == UINT64_MAX) ThrowIfFailed(DXGI_ERROR_DEVICE_REMOVED);
+                if (completed < p.GateRetirement) return false;
+            }
+            if (p.EventRegistered && !p.EventObserved)
+            {
+                const auto status = WaitForSingleObject(work.Events[i].get(), 0);
+                if (status == WAIT_TIMEOUT) return false;
+                // Preserve the event handle if the OS cannot confirm that notification was delivered.
+                if (status == WAIT_FAILED) static_cast<void>(work.Events[i].release());
+                p.EventObserved = true;
+            }
+        }
+    }
+    catch (...)
+    {
+        _quarantined.store(true);
+        static_cast<void>(_transferRetirement.release());
+        throw;
+    }
+    _transferRetirement.reset();
+    return true;
+}
+
 QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RESOURCE_DESC& shape,
     TransferPath first, std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline)
 {
     using Clock = std::chrono::steady_clock;
-    constexpr unsigned deliveries = 8;
-    constexpr unsigned slotCount = 3;
+    constexpr unsigned deliveries = TransferCalibration::Deliveries;
+    constexpr unsigned slotCount = TransferCalibration::SlotCount;
     const size_t count = second ? 2 : 1;
     const auto requireTime = [&] {
         if (Clock::now() >= deadline) throw std::runtime_error("calibration time expired");
     };
-    struct Stream
-    {
-        TransferPath Path{};
-        Queue Target{};
-        std::array<TransferBuffer, slotCount> Shared;
-        std::array<GDX12ResourceHandle, 2> Local;
-        std::array<ComPtr<ID3D12CommandAllocator>, 2> Allocators;
-        std::array<std::array<ComPtr<ID3D12GraphicsCommandList>, deliveries>, 2> Commands;
-        std::array<std::array<std::vector<ID3D12CommandList*>, deliveries>, 2> Packets;
-        ComPtr<ID3D12Fence> Gate;
-    };
-    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
-    struct Calibration
-    {
-        std::array<Stream, 2> Streams;
-        std::array<Event, 2> Events{Event(nullptr, CloseHandle), Event(nullptr, CloseHandle)};
-    };
-    auto work = std::make_unique<Calibration>();
+    if (!TransferCalibrationRetired()) throw std::runtime_error("previous calibration copies still retiring");
+    auto work = std::make_unique<TransferCalibration>();
     auto& streams = work->Streams;
     TransferSample result;
     for (size_t i = 0; i < count; ++i)
@@ -360,15 +416,14 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
 
     const auto run = [&](unsigned rounds, uint64_t gateValue)
     {
-        struct Progress
-        {
-            std::array<CompletionToken, slotCount> Imported{};
-            CompletionToken LastExport, LastImport;
-            bool Gated = false, Released = false;
-            bool EventRegistered = false, EventObserved = false;
-        };
-        std::array<Progress, 2> progress{};
+        auto& progress = work->Run;
+        progress = {};
         std::array<HANDLE, 2> pending{};
+        const auto checkGate = [&](HRESULT hr)
+        {
+            if (FAILED(hr)) _quarantined.store(true);
+            ThrowIfFailed(hr);
+        };
         const auto wait = [&](DWORD active)
         {
             for (;;)
@@ -390,7 +445,7 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
                 auto& s = streams[i];
                 auto& queue = _devices[s.Path.From]->Queues[Index(s.Target)].Queue;
                 progress[i].Gated = true;
-                ThrowIfFailed(queue->GetCommandQueue()->Wait(s.Gate.Get(), gateValue));
+                checkGate(queue->GetCommandQueue()->Wait(s.Gate.Get(), gateValue));
             }
             for (unsigned round = 0; round < rounds; ++round)
                 for (size_t i = 0; i < count; ++i)
@@ -410,14 +465,14 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
             {
                 requireTime();
                 pending[i] = work->Events[i].get();
-                progress[i].EventRegistered = true;
                 NotifyOnCompletion(progress[i].LastImport, pending[i]);
+                progress[i].EventRegistered = true;
             }
             requireTime();
             const auto start = Clock::now();
             for (size_t i = 0; i < count; ++i)
             {
-                ThrowIfFailed(streams[i].Gate->Signal(gateValue));
+                checkGate(streams[i].Gate->Signal(gateValue));
                 progress[i].Released = true;
             }
             std::array<double, 2> seconds{};
@@ -439,31 +494,47 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
         {
             // Release every armed gate before checking health. A failed Submit may
             // already have executed a list even when it never returned a token.
+            HRESULT releaseFailure = S_OK;
             for (size_t i = 0; i < count; ++i)
             {
-                auto& p = progress[i];
-                if (p.Gated && !p.Released) p.Released = SUCCEEDED(streams[i].Gate->Signal(gateValue));
+                const auto& p = progress[i];
+                if (!p.Gated || p.Released) continue;
+                const auto hr = streams[i].Gate->Signal(gateValue);
+                if (FAILED(hr)) releaseFailure = hr;
             }
-            bool retired = !_quarantined.load();
-            try
-            {
-                for (size_t i = 0; retired && i < count; ++i)
-                {
-                    const auto& p = progress[i];
-                    if (!p.Gated) continue;
-                    retired = p.Released && p.LastExport && Complete(p.LastExport) &&
-                        (!p.LastImport || Complete(p.LastImport)) &&
-                        (!p.EventRegistered || p.EventObserved ||
-                            WaitForSingleObject(work->Events[i].get(), 0) == WAIT_OBJECT_0);
-                }
-            }
-            catch (...) { retired = false; }
-            if (!retired)
+            const auto retainQuarantinedWork = [&]
             {
                 _quarantined.store(true);
-                // Keep the GPU objects and registered event handles alive, like
-                // the queues and command allocators in the domain's quarantine.
+                // Native failure can leave GPU objects or registered events in use.
                 static_cast<void>(work.release());
+            };
+            try
+            {
+                ThrowIfFailed(releaseFailure);
+                if (_quarantined.load()) throw; // Preserve the native submission failure.
+                CheckHealth();
+                bool armed = false;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    auto& p = progress[i];
+                    if (!p.Gated) continue;
+                    armed = true;
+                    if (!p.LastExport)
+                    {
+                        // A queued gate may still reference its fence with no export to retire it.
+                        const auto& stream = streams[i];
+                        auto* queue = _devices[stream.Path.From]->Queues[Index(stream.Target)].Queue;
+                        p.GateRetirement = gateValue + 1;
+                        checkGate(queue->GetCommandQueue()->Signal(stream.Gate.Get(), p.GateRetirement));
+                    }
+                }
+                // Return to the benchmark immediately. Its first window waits for retirement.
+                if (armed) _transferRetirement = std::move(work);
+            }
+            catch (...)
+            {
+                retainQuarantinedWork();
+                throw;
             }
             throw;
         }

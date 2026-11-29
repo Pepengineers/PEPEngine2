@@ -362,6 +362,16 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
         }
         if (_stage == Stage::Placement && !_placementInitialProbesReady)
         {
+            if (!pipeline.BenchmarkSubmissions().TransferCalibrationRetired())
+            {
+                if (_calibrating && Seconds(pipeline.PresentCompletedAt(), _phaseDeadline) < PlacementFullCost())
+                {
+                    const auto* reason = "stage budget cannot fit Native route while transfer calibration copies retire";
+                    _journal.Config("PlacementStage.0.NativeStatus", reason);
+                    Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
+                }
+                return {};
+            }
             if (!_manualPlacement)
             {
                 ObservePlacementImage(render, pipeline);

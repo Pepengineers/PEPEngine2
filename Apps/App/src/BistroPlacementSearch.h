@@ -248,7 +248,9 @@ public:
     using AtmospherePayloads = std::array<std::array<uint64_t, 2>, size_t(GDX12LegacyQuality::High)>;
     void ObserveTransferScene(unsigned lights, uint64_t waterPayload,
         const std::array<std::array<bool, 2>, 2>& transparency,
-        const std::array<std::array<uint64_t, 4>, 2>& wind, bool windCadenceUnknown,
+        const std::array<std::array<bool, 2>, 2>& invariantTransparency,
+        const std::array<std::array<bool, 2>, 2>& possibleTransparency,
+        const std::array<std::array<uint64_t, 4>, 2>& wind, uint64_t lindenResponse,
         const std::array<bool, 2>& atmosphereUpdates, const std::array<unsigned, 2>& sunCascades);
     void SetTransferAtmosphere(AtmospherePayloads payloads) { _atmospherePayloads = payloads; }
     bool HasTransferAtmosphere() const { return _atmospherePayloads.has_value(); }
@@ -488,8 +490,10 @@ private:
     std::optional<uint64_t> _minWaterPayload;
     size_t _transferSceneFrames = 0;
     std::array<std::array<size_t, 2>, 2> _wboitTransferFrames{};
+    std::array<std::array<size_t, 2>, 2> _wboitInvariantFrames{};
+    std::array<std::array<bool, 2>, 2> _wboitPossible{};
     std::array<std::array<uint64_t, 4>, 2> _minWindPayload{};
-    bool _windCadenceUnknown = false;
+    uint64_t _maxLindenResponse = 0;
     std::array<size_t, 2> _atmosphereUpdateFrames{};
     std::optional<AtmospherePayloads> _atmospherePayloads;
     std::optional<unsigned> _minDirtySunCascades;

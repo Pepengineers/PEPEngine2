@@ -49,25 +49,28 @@ auto WboitPlanes(const XMFLOAT4X4& viewProjection)
 	                              m.r[3] - m.r[1], m.r[2], m.r[3] - m.r[2]};
 }
 
-std::pair<bool, bool> InspectTransparentMeshes(const GDX12DeviceResources& resources, UINT slot, UINT camera)
+struct TransparentMeshes { bool Visible = false, Skinned = false, Present = false; };
+
+TransparentMeshes InspectTransparentMeshes(const GDX12DeviceResources& resources, UINT slot, UINT camera)
 {
 	const auto& constants = *resources.FrameConstants.at(slot);
 	const auto planes = WboitPlanes(constants.CameraCB->GetCPUData()[camera].ViewProj);
 	const auto* cmds = resources.IndirectCommandsCache->GetCPUData();
 	const auto* instances = constants.InstanceCache->GetCPUData();
 	const auto* materials = constants.MaterialCache->GetCPUData();
-	bool visible = false, skinned = false;
+	TransparentMeshes meshes;
 	for (UINT i = 0; i < resources.IndirectCommandsCache->GetElementCount(); ++i)
 	{
 		if (!cmds[i].InstanceCount || !cmds[i].IndexCountPerInstance) continue;
 		const auto& instance = instances[cmds[i].InstanceID];
 		const auto& material = materials[instance.MaterialIndex];
 		if (material.RenderLayer != UINT(MaterialType::Transparent) || material.ReflectionProbePreview) continue;
-		visible = visible || WboitVisible(planes, instance);
-		skinned |= instance.SkinOutputVertex != UINT_MAX;
-		if (visible && skinned) break;
+		meshes.Present = true;
+		meshes.Visible = meshes.Visible || WboitVisible(planes, instance);
+		meshes.Skinned |= instance.SkinOutputVertex != UINT_MAX;
+		if (meshes.Visible && meshes.Skinned) break;
 	}
-	return {visible, skinned};
+	return meshes;
 }
 
 enum WboitFallback : unsigned { SkinnedTransparent = 1, InteractionFieldEmitter = 2 };
@@ -79,7 +82,7 @@ struct WboitInputs
 		bool Depth, Draw, Active;
 	};
 
-	bool VisibleMesh, ParticlePool = false, DepthCollision = false;
+	bool VisibleMesh, MeshPresent, ParticlePool = false, DepthCollision = false;
 	unsigned Fallback;
 
 	bool CanOffload() const { return !Fallback && (VisibleMesh || ParticlePool); }
@@ -94,8 +97,8 @@ struct WboitInputs
 
 WboitInputs InspectWboitInputs(const GDX12DeviceResources& resources, UINT slot, UINT camera)
 {
-	const auto [visibleMesh, skinned] = InspectTransparentMeshes(resources, slot, camera);
-	WboitInputs inputs{visibleMesh, false, false, skinned ? unsigned(SkinnedTransparent) : 0u};
+	const auto meshes = InspectTransparentMeshes(resources, slot, camera);
+	WboitInputs inputs{meshes.Visible, meshes.Present, false, false, meshes.Skinned ? unsigned(SkinnedTransparent) : 0u};
 	for (const auto& emitter : resources.ParticleEmitters)
 	{
 		if (emitter.Blend == ParticleBlend::Opaque) continue;
@@ -218,13 +221,22 @@ Id SceneTransparency::RequestedOwner(const std::shared_ptr<QueueSubmission>& sub
 	return owner;
 }
 
-std::array<std::array<bool, 2>, 2> SceneTransparency::BenchmarkRequestedTransfers(UINT slot) const
+SceneTransparency::TransferUsage SceneTransparency::BenchmarkRequestedTransfers(UINT slot) const
 {
-	const auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex);
-	if (!inputs.CanOffload()) return {};
-	const auto off = inputs.RequiredWork(false, false);
-	const auto on = inputs.RequiredWork(true, GetParticleSettings().DrawEnabled);
-	return {{{off.Depth, off.Draw}, {on.Depth, on.Draw}}};
+	auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex);
+	if (inputs.Fallback) return {};
+	const bool drawParticles = GetParticleSettings().DrawEnabled;
+	const auto legs = [&]() -> TransferLegs {
+		const auto off = inputs.RequiredWork(false, false);
+		const auto on = inputs.RequiredWork(true, drawParticles);
+		return {{{off.Depth, off.Draw}, {on.Depth, on.Draw}}};
+	};
+	const auto observed = legs();
+	// Particle pool requirements do not depend on the jittered view projection.
+	inputs.VisibleMesh = false;
+	const auto invariant = legs();
+	inputs.VisibleMesh = inputs.MeshPresent;
+	return {observed, invariant, legs()};
 }
 
 Id SceneTransparency::Begin(const std::shared_ptr<QueueSubmission>& submit, UINT slot, uint64_t frame,
@@ -265,7 +277,7 @@ Id SceneTransparency::BenchmarkExecutionDevice() const
 	        [](const auto& emitter) { return emitter.Blend != ParticleBlend::Opaque; }))
 		return 0;
 	return InspectTransparentMeshes(_resources, _resources.CurrFrameConstantsIndex,
-	    _common.ActiveCameraCBufferIndex).first ? 0 : Invalid;
+	    _common.ActiveCameraCBufferIndex).Visible ? 0 : Invalid;
 }
 void SceneTransparency::PrepareOpaqueDepth(Graph& primary, std::vector<ID3D12Resource*>& bindings,
     UINT slot, GDX12Texture* depth)

@@ -18,7 +18,9 @@ class SceneTransparency
 	Id Begin(const std::shared_ptr<QueueSubmission>&, UINT slot, uint64_t frame, Id owner);
 	Id BenchmarkExecutionDevice() const;
 	// Particle off/on, each with depth export and layer import.
-	std::array<std::array<bool, 2>, 2> BenchmarkRequestedTransfers(UINT slot) const;
+	using TransferLegs = std::array<std::array<bool, 2>, 2>;
+	struct TransferUsage { TransferLegs Observed, Invariant, Possible; };
+	TransferUsage BenchmarkRequestedTransfers(UINT slot) const;
 	void PrepareOpaqueDepth(Graph&, std::vector<ID3D12Resource*>&, UINT slot, GDX12Texture*);
 	void AddExchange(const Schedule&, std::vector<Executor::PacketExchange>&);
 	void Submitted(const std::vector<CompletionToken>&);
