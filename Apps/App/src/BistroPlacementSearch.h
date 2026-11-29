@@ -288,6 +288,7 @@ public:
     Trial Calibration();
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
     void BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal);
+    bool ExtraPlacementActive() const { return _extraPlacement; }
     bool CanContinueWithExtra(const Config& config, bool sameVendor) const;
     bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
@@ -304,7 +305,8 @@ public:
     const Result* Finalist() const;
     Trial Confirm(const Result& result);
 
-    void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection);
+    void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
+        bool placementExtra);
     std::vector<PresetChoice> Report(BistroBenchmarkData::RunJournal& journal, std::string_view reason) const;
 
     bool Upscaled() const { return IsUpscaled(_phase); }

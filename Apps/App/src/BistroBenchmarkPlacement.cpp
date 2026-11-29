@@ -225,7 +225,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         if (peer >= 0)
             TrialField("AddedAdapter", pipeline.BenchmarkSubmissions().AdapterLabel(peer + 1));
     }
-    _trialExtraStart = _phaseExtraStart;
+    _trialExtraStart = _phaseDeadline > _phaseExtraStart ? _phaseExtraStart : Clock::time_point{};
     if (_trial.SourceTrial) TrialField("SourceTrial", std::to_string(_trial.SourceTrial));
     if (_trial.SourcePass) TrialField("SourcePassId", std::to_string(_trial.SourcePass));
     if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", "probe started");
@@ -904,7 +904,7 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
     _trialResult.PassId = _trialLastPass;
     if (_trialResult.Valid && !_trialResult.Reused)
         _placementSearch.ObserveTransferLayout(_trialResult.Settings, _trialResult.Render, _trialResult.PresentOwner);
-    _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure);
+    _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure, _trialExtraStart != Clock::time_point{});
     if (auto references = _placementSearch.TakeReferenceUpdate())
         _store.SaveReferences(_measurementConditions, _placementProfile, std::move(*references));
     _store.Publish(_journal);
@@ -1249,22 +1249,28 @@ double BistroBenchmark::AvailablePlacementExtra() const
 bool BistroBenchmark::TryUsePlacementExtra(BistroRenderPipeline& pipeline, Clock::time_point now, double required,
     const BistroPlacement::Config* inFlight)
 {
-    const bool entering = _phaseExtraStart == Clock::time_point{};
-    const auto baseEnd = entering ? _phaseDeadline : _phaseExtraStart;
-    const auto extraEnd = std::min(_placementDeadline, baseEnd + std::chrono::ceil<Clock::duration>(
-        std::chrono::duration<double>(AvailablePlacementExtra())));
-    if (extraEnd <= baseEnd || extraEnd <= _phaseDeadline || Seconds(now, extraEnd) <= required) return false;
-
+    const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
     const auto& submissions = pipeline.BenchmarkSubmissions();
     const auto vendor = submissions.AdapterVendor(0);
     const auto peer = _placementStages[_placementStage];
     const bool sameVendor = peer >= 0 && vendor && vendor == submissions.AdapterVendor(peer + 1);
     if (inFlight && !_placementSearch.CanContinueWithExtra(*inFlight, sameVendor)) return false;
 
+    if (_placementPhase == SearchPhase::RemoteUpscaled && Seconds(now, baseEnd) < PlacementProbeAndFullReserve())
+    {
+        // Later GPUs share this mode's base and cannot start a comparison with less time.
+        for (size_t stage = _placementStage; stage < _placementStages.size(); ++stage)
+            ReleaseComparisonBudget(_placementStages[stage]);
+        _imageOwnerPending = false;
+    }
+    const auto extraEnd = std::min(_placementDeadline, baseEnd + std::chrono::ceil<Clock::duration>(
+        std::chrono::duration<double>(AvailablePlacementExtra())));
+    if (extraEnd <= baseEnd || extraEnd <= _phaseDeadline || Seconds(now, extraEnd) <= required) return false;
+
     _phaseExtraStart = baseEnd;
     _phaseDeadline = extraEnd;
-    if (entering) _placementSearch.BeginExtraPlacement(sameVendor, _journal);
     if (inFlight) _trialExtraStart = baseEnd;
+    else if (!_placementSearch.ExtraPlacementActive()) _placementSearch.BeginExtraPlacement(sameVendor, _journal);
     _journal.Config(PlacementPhasePrefix(_placementStage) + ".ExtraPlacementBudgetSeconds",
         RunJournal::Number(Seconds(baseEnd, extraEnd)));
     return true;
@@ -1297,6 +1303,13 @@ void BistroBenchmark::SettlePlacementComparison(bool interrupted)
 void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
     Clock::time_point now)
 {
+    const bool inBase = !_placementSearch.ExtraPlacementActive();
+    if (inBase && _phaseExtraStart != Clock::time_point{})
+    {
+        // Extending one trial does not switch the queue to the rules for extra time.
+        _phaseDeadline = _phaseExtraStart;
+        if (now <= _phaseDeadline) _phaseExtraStart = {};
+    }
     const double fullCost = PlacementFullCost();
     const double fullReserve = PlacementFullReserve();
     const double probeAndFull = PlacementProbeAndFullReserve();
@@ -1347,7 +1360,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
                 start(_placementSearch.Confirm(*challenger));
                 return;
             }
-        if (_imageOwnerPending && _phaseExtraStart == Clock::time_point{} && remaining >= probeAndFull)
+        if (_imageOwnerPending && inBase && remaining >= probeAndFull)
         {
             if (auto probe = _placementSearch.NextProbe(_journal, true))
             {
@@ -1391,7 +1404,6 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         start(std::move(*inspection));
         return;
     }
-    const bool inBase = _phaseExtraStart == Clock::time_point{};
     const double baseRemaining = Seconds(now, inBase ? _phaseDeadline : _phaseExtraStart);
     if (baseRemaining < probeAndFull)
     {
@@ -1401,13 +1413,6 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
                 start(_placementSearch.Confirm(*finalist));
                 return;
             }
-        if (_placementPhase == SearchPhase::RemoteUpscaled)
-        {
-            // Later GPUs share this mode's base and cannot start a comparison with less time.
-            for (size_t stage = _placementStage; stage < _placementStages.size(); ++stage)
-                ReleaseComparisonBudget(_placementStages[stage]);
-            _imageOwnerPending = false;
-        }
         TryUsePlacementExtra(pipeline, now, baseRemaining < fullCost ? fullCost : probeAndFull);
     }
     const double remaining = Seconds(now, _phaseDeadline);

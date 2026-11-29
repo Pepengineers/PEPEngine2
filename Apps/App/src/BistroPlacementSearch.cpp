@@ -786,12 +786,13 @@ Trial Search::Confirm(const Result& result)
     return trial;
 }
 
-void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection)
+void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
+    bool placementExtra)
 {
-    if (_extraPostMode && !result.Valid && trial.Settings.Owners[Post] == _stagePeer &&
-        _extraPostMode == std::pair{trial.Settings.Provider, trial.Settings.Preset} &&
+    if (placementExtra && Upscaled() && _stageAnchor && _stageAnchor->Settings.Owners[Post] != _stagePeer &&
+        !result.Valid && trial.Settings.Owners[Post] == _stagePeer &&
         (rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::PostPresentationUnavailable ||
-            rejection == TrialFailure::ImageModeUnavailable || rejection == TrialFailure::ReconstructionFailed))
+            rejection == TrialFailure::ImageModeUnavailable))
         _unavailableModes.emplace(_stagePeer, trial.Settings.Provider, trial.Settings.Preset);
 
     if (_profile == Quality && result.Valid && !result.Reused && !result.MixedOwners && result.ShadowTexels)
