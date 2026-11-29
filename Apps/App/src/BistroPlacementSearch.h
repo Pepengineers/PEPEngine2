@@ -3,12 +3,12 @@
 #include "BistroPlacementMetrics.h"
 #include "Engine.Core/ConsoleModule.h"
 #include "Engine.RendererDX12/GDX12ReflectionSchedule.h"
+#include "Engine.RendererDX12/GDX12Reconstruction.h"
 #include <cstdint>
 #include <array>
 #include <deque>
 #include <map>
 #include <optional>
-#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -108,7 +108,16 @@ inline constexpr double Threshold[]{60, 28};
 inline constexpr double TargetFps[]{60, 30};
 inline constexpr const char* ProfileName[]{"Performance", "Quality"};
 
-enum class SearchPhase : unsigned { LocalNative, LocalUpscaled, RemoteNative, RemoteUpscaled, Count };
+enum class SearchPhase : unsigned { LocalNative, LocalUpscaled, RemoteNative, RemoteUpscaled };
+enum class ImageMode { NoAA, NativeAA, Upscaled };
+inline constexpr ImageMode ReconstructionMode(int provider, int preset)
+{
+    if (provider == int(GDX12UpscalerProvider::Native)) return ImageMode::NoAA;
+    return preset == int(GDX12UpscalerQuality::NativeAA) ||
+        (provider == int(GDX12UpscalerProvider::TAA) && preset == int(GDX12UpscalerQuality::Default))
+        ? ImageMode::NativeAA : ImageMode::Upscaled;
+}
+const char* ImageModeName(ImageMode mode);
 inline constexpr bool IsRemote(SearchPhase phase)
 {
     return phase == SearchPhase::RemoteNative || phase == SearchPhase::RemoteUpscaled;
@@ -131,12 +140,14 @@ const char* ReasonText(TrialFailure reason);
 enum class TrialPurpose { Calibration, Probe, FullRoute, SdkAvailability, Reference, ChallengerProbe, ChallengerFullRoute };
 const char* PurposeName(TrialPurpose purpose);
 
-enum class CandidateClass { Default, InitialAdapter, Scheduled, Priority, MeasuredRefinement, Mixed, CompareLight, CompareHeavy };
+enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed };
 const char* CandidateClassName(CandidateClass candidate);
 
 struct Config
 {
     int Provider = 0, Preset = 0;
+    ImageMode Mode() const { return ReconstructionMode(Provider, Preset); }
+    bool Upscaled() const { return Mode() == ImageMode::Upscaled; }
     std::array<Level, std::size(Techniques)> Levels{};
     std::vector<int> Owners;
     std::vector<int> Sync;
@@ -172,9 +183,8 @@ struct Result
     bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
     PlacementCosts Costs;
-    std::map<size_t, ProducerTimings> ProducerWindows;
-    int AOImplementation = -1, AOResolution = -1;
     std::int64_t PassId = 0;
+    std::string PostDevice;
 };
 
 struct ReferenceSeed
@@ -236,9 +246,8 @@ public:
     const Result* Winner() const;
     static size_t ReferencePresetCount();
     void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal);
-    void BeginImageSearch(int owner);
-    bool NeedsImageNative() const;
-    void BeginLockedPlacements();
+    bool BeginImageSearch(int owner);
+    void BeginLockedPlacements(BistroBenchmarkData::RunJournal& journal);
     std::optional<Trial> NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canConfirm, bool canMeasureNative);
     bool Comparing() const { return _comparison.has_value(); }
@@ -256,12 +265,12 @@ public:
     bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
     Trial Calibration();
-    bool NeedsPhase(SearchPhase phase) const;
-    bool HasReference(bool upscaled) const { return BestReference(upscaled) != nullptr; }
-    bool BeginPhase(SearchPhase phase);
+    bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
+    void EndPhase(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
+    void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
 
     std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal);
-    void RetryChangedEstimates();
     std::optional<Trial> PerformanceConfirmation(BistroBenchmarkData::RunJournal& journal);
     std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe);
     const Result* Finalist() const;
@@ -309,7 +318,12 @@ private:
 
     using ImageSteps = std::vector<int>;
     std::optional<Trial> InspectNextImage(bool canInspect);
-    void SeedRemotePhase();
+    void ClearProbeState();
+    void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal);
+    bool UsesStagePeer(const Config& config) const;
+    bool PreservesStageAssignments(const Config& config) const;
+    bool EligiblePlacement(const Result& result) const;
+    void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal) const;
     const ImageSteps& Steps(int owner) const;
     bool ApplyLockedImage(Config& config) const;
     bool SupportsImage(const Config& config) const;
@@ -322,14 +336,13 @@ private:
     size_t Step(const Config& settings) const;
     std::vector<Config> AtStep(const Config& base, size_t step) const;
     const Result* SavedPreset(bool upscaled) const;
-    const Result* SavedCompetitor(const Result& saved) const;
 
     static double ShortFps(const Result& result) { return result.ThresholdFps; }
 
     const Result* QualityFull(const Config& settings) const;
     const Result* QualityShort(const Config& settings) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
-    void QueueQualityAlternative(Config settings, const std::string& source);
+    void QueueQualityAlternative(Config settings, const std::string& source, bool compareNative = false);
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
@@ -341,7 +354,6 @@ private:
 
     Config EffectiveSettings(Config config) const;
     Config Canonical(Config config) const;
-    Config FullComposition(Config config) const;
     static Config WithMediumShadows(Config config);
     bool KeepsComposition(const Config& config) const;
     void ObserveComposition(const Result& result);
@@ -349,20 +361,15 @@ private:
     static bool SameImage(const Result& a, const Result& b);
 
     const Result* BestReference(bool upscaled) const;
-    const Result* ClosestReference(bool upscaled) const;
-    const Result* DetailedReference(bool upscaled) const;
     Trial Make(const Config& config, std::string source, bool full);
 
-    void Schedule(Config config, const std::string& source, bool priority = false, std::int64_t sourcePass = 0);
+    void Schedule(Config config, const std::string& source, bool priority = false, std::int64_t sourcePass = 0,
+        size_t sourceTrial = 0);
     void ScheduleReflectionVariants(const Config& config, const std::string& source, bool priority = false);
-    void Seed(const Config& config, bool postOnly = false, bool priority = false);
-    void SeedAdapters(const Result& reference);
-    void ScheduleMeasured(Config config, std::string source, double cost, CandidateClass kind);
-    void CombinePlacements(const Result& result, double cost);
-    double PlacementRank(const Result& result) const;
+    void ScheduleMeasured(Config config, std::string source, const Result& parent, CandidateClass kind);
+    void CombinePlacements(const Result& result);
+    static double MeanFrameMs(const Result& result) { return 1000. / result.Fps; }
 
-    void ObserveCosts(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
-    bool SkipEstimated(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     void ExpandPolicies(const Trial& trial, const Result& result);
     void Expand(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
 
@@ -390,6 +397,8 @@ private:
     Size _output{};
     std::map<int, int> _preferredProviders;
     std::map<int, Result> _nativePlacements;
+    std::map<int, std::set<int>> _nativeProviders;
+    size_t _nativeInspection = 0;
     std::map<int, Config> _lockedImages;
     std::set<std::tuple<int, int, int>> _unavailableModes;
     std::vector<int> _discoveryProviders;
@@ -411,12 +420,15 @@ private:
     std::optional<ImageComparison> _comparison;
     size_t _nextComparison = 0;
     std::string _windAlgorithm;
-    std::mt19937 _random{20261122};
     Config _high, _minimum;
     PerformanceProgress _performance;
     QualityProgress _quality;
     std::optional<Result> _calibration;
     std::vector<int> _adapters;
+    int _stagePeer = -1;
+    std::optional<Result> _stageAnchor, _imageNativeMeasurement;
+    std::optional<Config> _nativeStageAssignments;
+    std::array<std::optional<Result>, 2> _stageLeaders;
     std::vector<Placement> _placements;
     size_t _firstLocalShadow = 0;
     std::array<std::array<int, Epic + 1>, std::size(Techniques)> _values{};
@@ -424,7 +436,6 @@ private:
     std::array<bool, std::size(Techniques)> _available{};
     std::array<std::array<bool, std::size(Techniques)>, 2> _qualityAvailable{};
     std::deque<Trial> _pending, _priority;
-    std::deque<std::pair<int, Config>> _initialPlacements;
     struct PeerCoverage
     {
         size_t Attempt = 0, Completed = 0, Consumed = 0;
@@ -432,14 +443,15 @@ private:
     std::array<std::map<int, PeerCoverage>, 2> _peerCoverage;
     struct MeasuredProposal
     {
-        double Cost;
+        double ParentFrameMs;
         CandidateClass Kind;
         std::string Source;
+        size_t SourceTrial;
+        std::int64_t SourcePass;
     };
     std::map<Config, MeasuredProposal> _proposals;
     std::set<Config> _dispatched;
     std::set<Config> _scheduled;
-    std::set<Config> _estimated;
     std::map<Config, Result> _short;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
@@ -448,6 +460,7 @@ private:
     bool _referencesChanged = false;
     std::optional<Result> _savedSelection;
     bool _triedClosest = false;
+    std::string _nativeFailure;
     std::array<std::optional<Result>, 2> _nearest, _detail, _nearMiss;
     std::array<unsigned, 2> _rejected{};
 };

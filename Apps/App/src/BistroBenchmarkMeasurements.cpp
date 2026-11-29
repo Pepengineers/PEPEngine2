@@ -155,7 +155,8 @@ BistroBenchmarkData::CachedWindow BistroBenchmark::PackPlacementWindow() const
     for (const auto& [source, c] : w.Costs)
         row << " C " << std::quoted(source.first) << ' ' << source.second << ' ' << c.ComputeVersions << ' ' << c.TimedVersions << ' ' << c.SlowVersions << ' '
             << c.ImportedVersions << ' ' << c.ReadyIntervals << ' ' << c.SharedBufferBytes << ' ' << c.PrimaryTransferBytes
-            << ' ' << c.ComputeMs << ' ' << c.TransferMs << ' ' << c.PrimaryTransferMs << ' ' << c.PrimaryWaitMs << ' ' << c.ReadySpanMs;
+            << ' ' << c.ComputeMs << ' ' << c.TransferMs << ' ' << c.PrimaryTransferMs << ' ' << c.PrimaryWaitMs << ' ' << c.ReadySpanMs
+            << ' ' << c.TransferPackets << ' ' << c.PrimaryTransferPackets << ' ' << c.PrimaryWaitSamples;
     row << " E";
     return {0, PackWindowObservation(*_windowObservation), row.str()};
 }
@@ -212,7 +213,8 @@ std::optional<BistroBenchmark::TrialMeasurements> BistroBenchmark::UnpackPlaceme
         {
             auto& c = w.Costs[{role, owner}];
             row >> c.ComputeVersions >> c.TimedVersions >> c.SlowVersions >> c.ImportedVersions >> c.ReadyIntervals >> c.SharedBufferBytes >>
-                c.PrimaryTransferBytes >> c.ComputeMs >> c.TransferMs >> c.PrimaryTransferMs >> c.PrimaryWaitMs >> c.ReadySpanMs;
+                c.PrimaryTransferBytes >> c.ComputeMs >> c.TransferMs >> c.PrimaryTransferMs >> c.PrimaryWaitMs >> c.ReadySpanMs >>
+                c.TransferPackets >> c.PrimaryTransferPackets >> c.PrimaryWaitSamples;
             break;
         }
         default: return {};
@@ -303,6 +305,9 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
         cost.SlowVersions += c.SlowVersions;
         cost.ImportedVersions += c.ImportedVersions;
         cost.ReadyIntervals += c.ReadyIntervals;
+        cost.TransferPackets += c.TransferPackets;
+        cost.PrimaryTransferPackets += c.PrimaryTransferPackets;
+        cost.PrimaryWaitSamples += c.PrimaryWaitSamples;
         cost.SharedBufferBytes += c.SharedBufferBytes;
         cost.PrimaryTransferBytes += c.PrimaryTransferBytes;
         cost.ComputeMs += c.ComputeMs;

@@ -135,8 +135,8 @@ std::string BistroBenchmark::HudPhase() const
     if (_stage != Stage::Placement) return StageName();
     if (_manualPlacement) return Measuring() ? "Manual route" : "Route warmup";
     std::string stage = _placementSearch.RemotePhase() ? "Multi-GPU / " : "Single GPU / ";
-    if (_calibrating) return stage + "Native and route checkpoints";
-    if (_trial.InspectImage) stage += "Check reference SDK";
+    if (_calibrating) return stage + "Native AA and route checkpoints";
+    if (_trial.InspectImage) stage += _trial.Settings.Upscaled() ? "Check reference SDK" : "Check Native AA";
     else if (_trial.Reference) stage += "Confirm reference";
     else if (_trial.Comparison) stage += _trial.Full ? "Confirm challenger" : "Probe challenger";
     else if (_trial.Full) stage += "Confirm layout";
@@ -147,8 +147,10 @@ std::string BistroBenchmark::HudPhase() const
         stage += " / " + std::string(console.FindConsoleVariable(L"Render.Upscaler.Provider").GetEnumValueName(_trial.Settings.Provider));
         stage += " / " + std::string(console.FindConsoleVariable(L"Render.Upscaler.Quality").GetEnumValueName(_trial.Settings.Preset));
     }
-    else stage += " / Native";
-    if (!_trialPostLabel.empty()) stage += " / " + _trialPostLabel;
+    else stage += " / No AA";
+    if (!_trialPostLabel.empty()) stage += " / Post: " + _trialPostLabel;
+    if (_placementSearch.RemotePhase())
+        stage += " / Stage " + std::to_string(_placementStage + 1) + " of " + std::to_string(_placementStages.size());
     return stage;
 }
 
@@ -668,6 +670,8 @@ BistroBenchmark::Config BistroBenchmark::EffectiveConfig(RenderModule& render)
     const auto& image = render.GetReconstructionStatus();
     return {{"Render.Display.OutputResolution", dimensions(common.WindowWidth, common.WindowHeight)},
         {"Render.Display.InternalResolution", dimensions(common.DownscaledWidth, common.DownscaledHeight)},
+        {"Render.Display.ImageMode", BistroPlacement::ImageModeName(
+            BistroPlacement::ReconstructionMode(int(image.Effective), int(image.Requested.Quality)))},
         {"Render.Upscaler.EffectiveProvider", std::to_string(int(image.Effective))},
         {"Render.Upscaler.EffectiveQuality", image.Effective == GDX12UpscalerProvider::Native ?
             "n/a" : std::to_string(int(image.Requested.Quality))},
@@ -1048,7 +1052,7 @@ BistroBenchmark::Stats BistroBenchmark::WriteLeg(const char* status, const Bistr
         if (!_manualPlacement)
             pass.Fields.push_back({"ReplayScene", _trial.Full ? "placement full" : "placement window " + std::to_string(_window.Id)});
         if (!_trialConfig.empty())
-            pass.Fields.push_back({"EffectivePostDevice", pipeline.BenchmarkSubmissions().AdapterLabel(_trialPostDevice)});
+            pass.Fields.push_back({"EffectivePostDevice", _trialResult.PostDevice});
         for (const auto& [name, value] : _trialRequested)
             pass.Fields.push_back({std::filesystem::path(name).u8string(), value});
         for (const auto& [name, value] : _trialConfig) pass.Fields.push_back({name, value});
@@ -1695,7 +1699,17 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     {
         if (_stage == Stage::Placement)
         {
-            if (!_manualPlacement) SettlePlacementComparison(true);
+            if (!_manualPlacement)
+            {
+                SettlePlacementComparison(true);
+                if (_phaseStarted != Clock::time_point{})
+                {
+                    ClosePlacementPhase();
+                    const auto prefix = "PlacementStage." + std::to_string(_placementStage) + ".";
+                    _journal.Config(prefix + "UnusedSeconds",
+                        RunJournal::Number(std::max(0., _stageBaseSeconds + _stageCarry - _stageSpent)));
+                }
+            }
             WritePlacementWaits(pipeline);
             if (_legOpen)
             {

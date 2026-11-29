@@ -234,12 +234,37 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
         html << "<h2>Search result</h2>";
         if (run.SelectedImage.empty()) html << "<p>No confirmed preset was selected.</p>";
         else TextField(html, "Confirmed choice", run.SelectedImage);
+        if (!run.PlacementStages.empty())
+        {
+            html << "<details><summary>Placement budget by GPU</summary>";
+            for (const auto& [index, fields] : run.PlacementStages)
+            {
+                html << "<h3>Stage " << index + 1 << " / " << Escape(Value(fields, "AddedAdapter")) << "</h3>";
+                TextField(html, "Base allocation (s)", Value(fields, "BaseSeconds"));
+                TextField(html, "Carry-in (s)", Value(fields, "CarryInSeconds"));
+                TextField(html, "Native (s)", Value(fields, "NativeSpentSeconds"));
+                TextField(html, "Upscaled (s)", Value(fields, "UpscaledSpentSeconds"));
+                TextField(html, "SDK comparison (s)", Value(fields, "UpscaledComparisonSeconds"));
+                TextField(html, "Carry-out (s)", Value(fields, "CarryOutSeconds"));
+            }
+            html << "</details>";
+        }
         for (size_t i = 0; i < run.Winners.size(); ++i)
         {
             const auto& winner = run.Winners[i];
-            if (!winner.Confirmed()) continue;
+            if (!winner.Confirmed())
+            {
+                if (i == 0)
+                {
+                    TextField(html, "Native AA unavailable", Value(winner.Fields, "Reason"));
+                    TextField(html, "Closest measured FPS", Value(winner.Fields, "ClosestMeasuredFPS"));
+                }
+                continue;
+            }
             html << "<details" << (run.SelectedImage == (i == 0 ? "Native" : "Upscaled") ? " open" : "") << "><summary>"
                  << (i == 0 ? "Native" : "Upscaled") << " preset</summary>";
+            TextField(html, "Reconstruction", ImageSummary(winner.Settings));
+            TextField(html, "Post GPU", Value(winner.Fields, "PostDevice"));
             TextField(html, "Placement", Value(winner.Fields, "Winner"));
             TextField(html, "Confirmed pass ID", Value(winner.Fields, "PassId"));
             TextField(html, "Preset save error", Value(winner.Fields, "PresetError"));

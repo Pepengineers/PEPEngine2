@@ -265,7 +265,7 @@ constexpr auto CatalogFields = R"sql(
 constexpr auto PassFields = R"sql(
     SELECT name,value FROM pass_field WHERE pass_id=? AND name IN (
         'Render.Display.OutputResolution','Render.Display.InternalResolution','Render.Upscaler.EffectiveProvider',
-        'Render.Upscaler.EffectiveQuality','EffectivePostDevice','PrimaryAdapter','Source') ORDER BY rowid
+        'Render.Upscaler.EffectiveQuality','Render.Display.ImageMode','EffectivePostDevice','PrimaryAdapter','Source') ORDER BY rowid
 )sql";
 
 void WriteSaveTime(const Database& db, std::string_view run, double seconds)
@@ -540,7 +540,7 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
     Statement trials(db, R"sql(
         SELECT trial_id,name,value FROM trial_field WHERE run_id=? AND name IN (
             'Scope','Source','ReconstructionFallback','ReconstructionComparison','RequestedPostDevice','EffectivePostDevice',
-            'ComparisonRole','ComparisonEligibility',
+            'ComparisonRole','ComparisonEligibility','RequestedImageMode','Render.Display.ImageMode',
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',
             'ReconstructionApplied','ReconstructionFrameVerified','Status','FPS','P95ms','InternalScale','SdkCheckSeconds',

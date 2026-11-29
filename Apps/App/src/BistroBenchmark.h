@@ -144,8 +144,6 @@ public:
         L"Profile search budget in seconds per eligible physical GPU, including the scene GPU.",
         EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
 
-    static double PlacementBudget(size_t peers) { return double(PlacementBudgetSeconds.GetValue()) * (1 + peers); }
-
     inline static AutoConsoleVariable<float> WarmupSeconds{L"App.Benchmark.WarmupSeconds", 3.f,
         L"Base warmup in seconds for each benchmark pass; captured when a run starts.",
         EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
@@ -275,6 +273,9 @@ private:
 
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
     void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
+    void ClosePlacementPhase();
+    void AdvancePlacementPhase();
+    void BeginPlacementStage();
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
 
@@ -391,9 +392,11 @@ private:
     BistroRender::CompletionToken _placementPreparationFence;
     SearchPhase _placementPhase = SearchPhase::LocalNative;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;
-    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _singleDeadline,
-        _basePlacementDeadline, _phaseDeadline, _comparisonDeadline;
-    double _basePlacementBudget = 0;
+    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _phaseDeadline, _comparisonDeadline,
+        _phaseStarted;
+    std::vector<int> _placementStages;
+    size_t _placementStage = 0;
+    double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     static constexpr double ComparisonBudgetPerGpu = 300;
     struct ComparisonBudget
     {
@@ -402,7 +405,6 @@ private:
         bool Released = false;
     };
     std::map<int, ComparisonBudget> _comparisonBudgets;
-    std::deque<int> _imageOwners;
     bool _imageOwnerActive = false;
     bool _lockedPlacementSearch = false;
     double _lockedPlacementReserve = 0;

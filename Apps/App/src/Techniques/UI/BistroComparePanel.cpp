@@ -68,7 +68,9 @@ std::string DisplayValue(const std::string& key, const std::string& value)
     if (value == "local") return "Local";
     if (value == "true") return "On";
     if (value == "false") return "Off";
+    if (key == "Render.Upscaler.EffectiveProvider" && value == "0") return "No AA";
     auto name = key == "Render.Upscaler.EffectiveProvider" ? "Render.Upscaler.Provider" :
+        key == "Render.Upscaler.EffectiveQuality" ? "Render.Upscaler.Quality" :
         key == "Render.FrameGeneration.EffectiveProvider" ? "Render.FrameGeneration.Provider" : key;
     IConsoleVariable* variable{};
     int id{};
@@ -511,6 +513,7 @@ int BistroComparePanel::Run::DisplayPass() const
 void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunSummary& data)
 {
     const auto previousFps = run.SummaryFps;
+    run.PlacementStages.clear();
     run.ReconstructionOwners.clear();
     run.ReconstructionTrials.clear();
     run.ReconstructionTimes.clear();
@@ -553,6 +556,16 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             if (dot != key.npos) run.ReconstructionOwners[key.substr(start, dot - start)][key.substr(dot + 1)] = value;
         }
         else if (key == "BudgetSeconds") run.Budget = Number(value);
+        else if (key.rfind("PlacementStage.", 0) == 0)
+        {
+            constexpr auto start = std::string_view("PlacementStage.").size();
+            const auto dot = key.find('.', start);
+            if (dot == key.npos) continue;
+            unsigned index{};
+            const auto parsed = std::from_chars(key.data() + start, key.data() + dot, index);
+            if (parsed.ec == std::errc{} && parsed.ptr == key.data() + dot)
+                run.PlacementStages[index][key.substr(dot + 1)] = value;
+        }
         else if (key.size() > 14 && key.rfind("SearchPhase.", 0) == 0 && key[12] >= '0' && key[12] <= '3' && key[13] == '.')
         {
             auto& budget = run.Phases[key[12] - '0'];
@@ -688,6 +701,9 @@ void BistroComparePanel::LinkWinners(Run& run) const
             winner.Settings["Render.Display.OutputResolution"] = Value(winner.Fields, "Output");
             winner.Settings["Render.Display.InternalResolution"] = Value(winner.Fields, "Render");
             winner.Settings["Render.Upscaler.EffectiveProvider"] = Value(winner.Fields, "Provider");
+            winner.Settings["Render.Upscaler.EffectiveQuality"] = Value(winner.Fields, "Preset");
+            winner.Settings["Render.Display.ImageMode"] = Value(winner.Fields, "ImageMode");
+            winner.Settings["EffectivePostDevice"] = Value(winner.Fields, "PostDevice");
         }
         for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
         {
@@ -781,7 +797,9 @@ void BistroComparePanel::Refresh()
             if (!source.Section.empty() && source.Section != purpose) pass.Label += " / " + source.Section;
             const auto& provider = Value(pass.Settings, "Render.Upscaler.EffectiveProvider");
             if (!provider.empty())
-                pass.Label += provider == "0" ? " / Native" : " / " + DisplayValue("Render.Upscaler.EffectiveProvider", provider);
+                pass.Label += " / " + DisplayValue("Render.Upscaler.EffectiveProvider", provider);
+            const auto& imageMode = Value(pass.Settings, "Render.Display.ImageMode");
+            if (imageMode == "Native AA") pass.Label += " / Native AA";
             const auto& post = Value(pass.Settings, "EffectivePostDevice");
             const auto& primary = Value(pass.Settings, "PrimaryAdapter");
             const auto& adapter = !post.empty() ? post : !primary.empty() ? primary : Value(run.Settings, "PrimaryAdapter");
@@ -1845,8 +1863,12 @@ std::string BistroReport::ImageSummary(const Settings& settings)
         append("Requested " + mode);
     }
     if (!provider.empty()) append(DisplayValue("Render.Upscaler.EffectiveProvider", provider));
-    if (!quality.empty() && !provider.empty() && provider != "0")
-        append(DisplayValue("Render.Upscaler.Quality", quality));
+    const auto& effectiveQuality = Value(settings, "Render.Upscaler.EffectiveQuality");
+    if (!provider.empty() && provider != "0")
+    {
+        const auto& activeQuality = effectiveQuality.empty() && (requested.empty() || requested == provider) ? quality : effectiveQuality;
+        if (!activeQuality.empty()) append(DisplayValue("Render.Upscaler.Quality", activeQuality));
+    }
     if (!output.empty()) append(output + " output");
     if (!render.empty())
     {
@@ -1960,8 +1982,16 @@ void BistroComparePanel::DrawPlacementComparison(const Winner& winner)
         for (const auto& [label, key] : std::initializer_list<std::pair<const char*, const char*>>{
             {"Status", "Status"}, {"Output", "Output"}, {"Internal render", "Render"}})
             ComparisonRow(label, Value(single.Fields, key), Value(multi.Fields, key));
-        ComparisonRow("Upscaler", DisplayValue("Render.Upscaler.EffectiveProvider", Value(single.Fields, "Provider")),
-            DisplayValue("Render.Upscaler.EffectiveProvider", Value(multi.Fields, "Provider")));
+        const auto reconstruction = [](const PlacementResult& result) {
+            const auto& provider = Value(result.Fields, "Provider");
+            auto value = DisplayValue("Render.Upscaler.EffectiveProvider", provider);
+            const auto& preset = Value(result.Fields, "Preset");
+            if (!provider.empty() && provider != "0" && !preset.empty())
+                value += " / " + DisplayValue("Render.Upscaler.Quality", preset);
+            return value;
+        };
+        ComparisonRow("Reconstruction", reconstruction(single), reconstruction(multi));
+        ComparisonRow("Post GPU", Value(single.Fields, "PostDevice"), Value(multi.Fields, "PostDevice"));
         ImGui::EndTable();
     }
 
@@ -2248,10 +2278,12 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
             {
                 const auto& provider = Value(fields, "ReferenceProvider");
                 const auto& status = Value(fields, "Status");
-                ImGui::TextWrapped("%s  /  %s s allocated  /  %s s spent  /  %s s passed on",
+                const auto& unused = Value(fields, "UnusedSeconds");
+                const auto& released = Value(fields, "ReleasedSeconds");
+                ImGui::TextWrapped("%s  /  %s s allocated  /  %s s spent  /  %s s %s",
                     Value(fields, "Device").c_str(), Value(fields, "AllocatedSeconds").c_str(),
-                    Value(fields, "SpentSeconds").c_str(), Value(fields, "ReleasedSeconds").empty() ?
-                        "0" : Value(fields, "ReleasedSeconds").c_str());
+                    Value(fields, "SpentSeconds").c_str(), unused.empty() ? (released.empty() ? "0" : released.c_str()) : unused.c_str(),
+                    unused.empty() ? "passed on" : "unused");
                 if (!provider.empty())
                     ImGui::TextWrapped("Reference SDK %s", DisplayValue("Render.Upscaler.Provider", provider).c_str());
                 if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
@@ -2260,6 +2292,15 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         else if (run.AddedRoutes && run.Budget)
             ImGui::TextWrapped("Search budget %.1f s  /  base %.1f s  +  full reconstruction routes %.1f s",
                 *run.Budget, *run.BaseBudget, *run.AddedRoutes);
+        for (const auto& [index, fields] : run.PlacementStages)
+        {
+            ImGui::TextWrapped("Stage %u / %s", index + 1, Value(fields, "AddedAdapter").c_str());
+            const auto seconds = [&](const char* key) { return Number(Value(fields, key)).value_or(0.); };
+            ImGui::TextWrapped("Base %.1f s, carry-in %.1f s, carry-out %.1f s",
+                seconds("BaseSeconds"), seconds("CarryInSeconds"), seconds("CarryOutSeconds"));
+            ImGui::TextWrapped("Native %.1f s, Upscaled %.1f s, SDK comparison %.1f s",
+                seconds("NativeSpentSeconds"), seconds("UpscaledSpentSeconds"), seconds("UpscaledComparisonSeconds"));
+        }
         for (size_t i = 0; i < run.Phases.size(); ++i)
         {
             const auto& phase = run.Phases[i];
@@ -2317,6 +2358,15 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         ImGui::Spacing();
         ImGui::SeparatorText(winner == &run.Winners[0] ? "Selected preset / Native" : "Selected preset / Upscaled");
         if (const auto image = ImageSummary(winner->Settings); !image.empty()) ImGui::TextWrapped("%s", image.c_str());
+        if (const auto& gpu = Value(winner->Fields, "PostDevice"); !gpu.empty()) ImGui::TextWrapped("Post GPU %s", gpu.c_str());
+    }
+    else if (!_upscaled)
+    {
+        const auto& native = run.Winners[0].Fields;
+        if (const auto& reason = Value(native, "Reason"); !reason.empty())
+            ImGui::TextWrapped("Native AA: %s", reason.c_str());
+        if (const auto& fps = Value(native, "ClosestMeasuredFPS"); !fps.empty())
+            ImGui::TextWrapped("Closest measured variant: %s FPS (trial %s)", fps.c_str(), Value(native, "ClosestMeasuredTrial").c_str());
     }
     if (placement && !placement->Techniques.empty() && placement->Placements[1].Techniques.empty())
         DrawTechniques({}, *placement, "Measured techniques and owners", nullptr, "Measured value");

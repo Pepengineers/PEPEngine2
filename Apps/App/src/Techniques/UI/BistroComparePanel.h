@@ -73,6 +73,7 @@ class BistroComparePanel
         std::optional<double> PresetSaveSeconds;
         std::optional<double> SummaryFps, MinimumFps, TargetFps;
         std::optional<double> BaseBudget, AddedRoutes, ReconstructionBudget, Budget, Elapsed;
+        std::map<unsigned, Values> PlacementStages;
         std::map<std::string, Values> ReconstructionOwners;
         struct PhaseBudget
         {
