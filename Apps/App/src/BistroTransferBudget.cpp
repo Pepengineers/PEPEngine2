@@ -126,6 +126,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         journal.Config("TransferCalibration.GPU" + std::to_string(i), submissions.AdapterLabel(id) +
             " LUID " + std::to_string(luid.HighPart) + ":" + std::to_string(luid.LowPart));
     }
+    constexpr size_t mediumShapeIndex = 1;
     const std::array shapes{
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, MaskSide, MaskSide, 1, 1),
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, MediumSide, MediumSide, 1, 1),
@@ -206,6 +207,29 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     const auto streamName = [&](const NativeStream& stream) { return PathName(stream.Path, _adapters) + " " + stream.Name; };
     const auto peer1 = nativeStreams(gpu[1]);
     const auto peer2 = gpu.size() == 3 ? nativeStreams(gpu[2]) : std::vector<NativeStream>{};
+    const auto directional = [&](TransferPath path, const D3D12_RESOURCE_DESC& shape) {
+        const auto [from, to] = path;
+        const auto label = PathName(path, _adapters) + " / " +
+            std::to_string(shape.Width) + "x" + std::to_string(shape.Height) +
+            (shape.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? " bundle" : "");
+        const Stream stream{device(from), device(to), Queue::Copy, Queue::Copy, {shape}};
+        if (const auto sample = measure(label, stream, nullptr))
+            _transferPaths[path].push_back({sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
+    };
+    const auto nativeDirectional = [&](const std::vector<NativeStream>& streams) {
+        for (const auto& stream : streams)
+            if (const auto sample = measure(streamName(stream) + " / native", stream.Request, nullptr))
+                _nativeTransferPaths.emplace(std::pair{stream.Path, stream.Kind},
+                    TransferSample{sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
+    };
+    for (size_t i = 1; i < gpu.size(); ++i)
+    {
+        directional({-1, gpu[i]}, shapes[mediumShapeIndex]);
+        directional({gpu[i], -1}, shapes[mediumShapeIndex]);
+    }
+    nativeDirectional(peer1);
+    nativeDirectional(peer2);
+
     if (!peer2.empty() && !_calibratedAsyncQueues)
         journal.Config("TransferCalibration.JointStatus", "uncovered: single DIRECT main graph");
     if (_calibratedAsyncQueues)
@@ -223,22 +247,12 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
                         JointSample{sample->Bytes, sample->TotalMBps});
             }
 
-    for (const auto* peer : {&peer1, &peer2})
-        for (const auto& stream : *peer)
-            if (const auto sample = measure(streamName(stream) + " / native", stream.Request, nullptr))
-                _nativeTransferPaths.emplace(std::pair{stream.Path, stream.Kind},
-                    TransferSample{sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
-    for (const auto& shape : shapes)
+    for (size_t i = 0; i < shapes.size(); ++i)
         for (int from : gpu)
             for (int to : gpu)
             {
-                if (from == to) continue;
-                const auto label = PathName({from, to}, _adapters) + " / " +
-                    std::to_string(shape.Width) + "x" + std::to_string(shape.Height) +
-                    (shape.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? " bundle" : "");
-                const Stream stream{device(from), device(to), Queue::Copy, Queue::Copy, {shape}};
-                if (const auto sample = measure(label, stream, nullptr))
-                    _transferPaths[{from, to}].push_back({sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
+                if (from != to && (i != mediumShapeIndex || (from >= 0 && to >= 0)))
+                    directional({from, to}, shapes[i]);
             }
     for (auto& [path, samples] : _transferPaths)
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
@@ -256,11 +270,14 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
 void Search::ObserveTransferLayout(const Config& config, Size render, int presentOwner)
 {
     if (!_transferSubmissions || render.first == 0 || render.second == 0) return;
-    const int post = config.Owners[Post];
-    _presentLayouts.insert_or_assign(config, presentOwner);
-    const auto [observed, first] = _presentOwners.try_emplace(post, presentOwner);
-    if (!first && observed->second != presentOwner) observed->second.reset();
-    _transferRenderSizes[{post, config.Provider, config.Preset}] = render;
+    const PostMode mode{config.Owners[Post], config.Provider, config.Preset};
+    const auto observe = [](auto& observations, const auto& key, const auto& value) {
+        const auto [it, inserted] = observations.try_emplace(key, value);
+        if (!inserted && it->second != value) it->second.reset();
+    };
+    observe(_presentLayouts, std::pair{config, render}, presentOwner);
+    observe(_presentModes, std::pair{mode, render}, presentOwner);
+    observe(_transferRenderSizes, mode, render);
 }
 
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
@@ -795,14 +812,15 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
     if (config.Upscaled())
     {
         const auto found = _transferRenderSizes.find({config.Owners[Post], config.Provider, config.Preset});
-        render = found == _transferRenderSizes.end() ? trial.ExpectedRender : found->second;
+        render = trial.ExpectedRender;
+        if (!render.first && found != _transferRenderSizes.end()) render = found->second.value_or(Size{});
     }
     const auto display = [&](const Config& layout) -> std::optional<int> {
         const int post = layout.Owners[Post];
         if (post < 0) return -1;
-        if (const auto found = _presentLayouts.find(layout); found != _presentLayouts.end()) return found->second;
-        const auto found = _presentOwners.find(post);
-        return found == _presentOwners.end() ? std::nullopt : found->second;
+        if (const auto found = _presentLayouts.find({layout, render}); found != _presentLayouts.end()) return found->second;
+        const auto found = _presentModes.find({PostMode{post, layout.Provider, layout.Preset}, render});
+        return found == _presentModes.end() ? std::nullopt : found->second;
     };
     auto baseline = _transferAnchor->Settings;
     baseline.Provider = config.Provider;
@@ -815,12 +833,16 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         baseline.ProbeDelivery = config.ProbeDelivery;
         baseline = Canonical(std::move(baseline));
     }
-    const auto base = DescribeTraffic(baseline, render, _transferAnchor->PresentOwner);
-    auto candidate = DescribeTraffic(config, render, display(config));
+    const auto anchorPresent = baseline.Owners[Post] == _transferAnchor->Settings.Owners[Post] &&
+        baseline.Provider == _transferAnchor->Settings.Provider && baseline.Preset == _transferAnchor->Settings.Preset &&
+        render == _transferAnchor->Render ? std::optional{_transferAnchor->PresentOwner} : display(baseline);
+    const auto base = DescribeTraffic(baseline, render, anchorPresent);
+    const auto present = trial.ExpectedPresentOwner ? trial.ExpectedPresentOwner : display(config);
+    auto candidate = DescribeTraffic(config, render, present);
     report("EstimatedInternalSize", render.first ? std::to_string(render.first) + "x" + std::to_string(render.second) : "unknown");
     report("OutputSize", std::to_string(_output.first) + "x" + std::to_string(_output.second));
     report("KnownSetupMB", RunJournal::Number(candidate.SetupBytes / BytesPerMB));
-    if (const auto present = display(config))
+    if (present)
         report("PresentationOwner", GpuName(*present, _adapters));
     const double reflectionMinimumMsAtTarget = candidate.ProbeScheduleMinimumFrames * 1000. / fps;
     const bool reflectionLateAtTarget = reflectionMinimumMsAtTarget > ProbeFreshness::ToleranceMs[_profile] + 1e-9;
@@ -902,7 +924,6 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
     };
     for (const auto& [path, demand] : base.Flows)
         candidate.Flows.try_emplace(path);
-    bool hasKnownFlow = false;
     for (const auto& [path, demand] : candidate.Flows)
     {
         const auto name = PathName(path, _adapters);
@@ -915,7 +936,6 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         {
             const auto sample = nativeSample(path, packet, stream.PacketBytes);
             if (!sample) continue;
-            hasKnownFlow = true;
             const auto& anchored = flow(base, path);
             const double nativeOccupied = nativeRate(anchored, packet);
             const auto nativePath = name + " / " + std::to_string(sample->Bytes) + " byte native packet";
@@ -1003,7 +1023,7 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         amounts("EstimatedAddition", reportedLimit->Addition);
         amounts("EstimatedExcess", reportedLimit->Excess());
     }
-    else if (hasKnownFlow || candidate.Unknown.empty())
+    else if (candidate.Unknown.empty())
         report("EstimatedAdditionMBps", "0");
 
     struct Delivery { double Estimate, MeasuredFloor; };
@@ -1053,7 +1073,8 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
             : "matching native packet where measured; generic COPY/COPY delivery is advisory");
         report(prefix + "PayloadMB", RunJournal::Number(bytes / BytesPerMB));
         if (ms > 0) report(prefix + (complete ? "EstimatedDeliveryMs" : "EstimatedKnownDeliveryMs"), RunJournal::Number(ms));
-        report(prefix + "AvailableMs", chain.DeadlineMs ? RunJournal::Number(*chain.DeadlineMs) : "source-to-consumer window unknown");
+        report(prefix + "AvailableMs", chain.DeadlineMs ? RunJournal::Number(*chain.DeadlineMs) :
+            "unavailable: no measured source-to-first-consumer window for this transport");
         if (chain.DeadlineMs && floor > *chain.DeadlineMs)
         {
             report(prefix + "EstimatedDeadlineOverrunMs", RunJournal::Number(floor - *chain.DeadlineMs));

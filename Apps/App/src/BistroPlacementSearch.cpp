@@ -334,8 +334,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
         }
         _stageAnchor = *reference;
         _transferAnchor = *reference;
-        if (_stageHandoffControl && _stageHandoffControl->Settings == reference->Settings &&
-            _stageHandoffControl->Render == reference->Render && _stageHandoffControl->PresentOwner == reference->PresentOwner)
+        if (_stageHandoffControl && SameMeasuredRoute(*_stageHandoffControl, *reference))
         {
             _short.emplace(reference->Settings, std::move(*_stageHandoffControl));
             _scheduled.insert(reference->Settings);
@@ -377,57 +376,77 @@ bool Search::EligiblePlacement(const Result& result) const
     return !result.MixedOwners && UsesStagePeer(result.Settings) && PreservesStageAssignments(result.Settings);
 }
 
-const Result* Search::BestStageTransfer() const
+Search::StageSelection Search::SelectStage() const
 {
-    if (!_stageAnchor) return nullptr;
-    const Result* best = nullptr;
+    if (!_stageAnchor) return {};
+    const auto* anchor = &*_stageAnchor;
+    std::vector<const Result*> candidates{anchor};
     for (const auto& result : _confirmed)
-        if (result.Settings.Upscaled() == Upscaled() && EligiblePlacement(result) && (!best || Better(result, *best)))
-            best = &result;
-    return best;
+        if (result.Settings.Upscaled() == Upscaled() && EligiblePlacement(result))
+            candidates.push_back(&result);
+    StageSelection selection{SelectBest(candidates)};
+    if (selection.Leader != anchor)
+        selection.Transfer = selection.Leader;
+    else
+    {
+        std::vector<const Result*> transfers(candidates.begin() + 1, candidates.end());
+        selection.Transfer = SelectBest(transfers);
+    }
+    if (selection.Transfer)
+    {
+        if (_profile == Quality && ShadowGroupKey(*selection.Transfer, false) == ShadowGroupKey(*anchor, false))
+        {
+            const auto maxima = EligibleShadowMaxima(candidates, false);
+            Better(*selection.Transfer, *anchor, false, false, &selection.Criterion, &maxima);
+        }
+        else Better(*selection.Transfer, *anchor, false, false, &selection.Criterion);
+    }
+    return selection;
 }
 
 bool Search::StageWon() const
 {
-    const auto* transfer = BestStageTransfer();
-    return transfer && Better(*transfer, *_stageAnchor);
+    const auto selection = SelectStage();
+    return selection.Transfer && selection.Leader == selection.Transfer;
 }
 
 const Result* Search::MatchingControl(const Result& full) const
 {
-    const auto* sample = QualityShort(full.Settings);
-    return sample && !sample->Reused && sample->CommonPlacementsConsumed &&
-        sample->Render == full.Render && sample->Output == full.Output && sample->PresentOwner == full.PresentOwner
-        ? sample : nullptr;
+    const auto [first, last] = _short.equal_range(full.Settings);
+    const auto found = std::find_if(first, last, [&](const auto& entry) {
+        return !entry.second.Reused && entry.second.CommonPlacementsConsumed && SameMeasuredRoute(entry.second, full);
+    });
+    return found == last ? nullptr : &found->second;
 }
 
 bool Search::CanReuseWinningControl() const
 {
-    const auto* transfer = BestStageTransfer();
-    return transfer && MatchingControl(*transfer);
+    const auto selection = SelectStage();
+    return selection.Transfer && selection.Leader == selection.Transfer && MatchingControl(*selection.Transfer);
 }
 
 const Result* Search::StageChallenger() const
 {
     if (!_stageAnchor) return nullptr;
-    const auto* control = QualityShort(_stageAnchor->Settings);
-    if (!control || control->Reused || !control->CommonPlacementsConsumed) return nullptr;
-    const Result* best = nullptr;
+    const auto* control = MatchingControl(*_stageAnchor);
+    if (!control) return nullptr;
+    std::vector<const Result*> candidates{control};
     for (const auto& [settings, result] : _short)
         if (EligiblePlacement(result) && SupportsImage(settings) && !result.Reused && result.CommonPlacementsConsumed &&
-            !FullRouteCovered(result) && Better(result, *control, false, true) &&
-            (!best || Better(result, *best, false, true)))
-            best = &result;
-    return best;
+            !FullRouteCovered(result))
+            candidates.push_back(&result);
+    const auto* best = SelectBest(candidates, true);
+    return best == control ? nullptr : best;
 }
 
 void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix)
 {
     if (!_stageAnchor) return;
-    const auto* transfer = BestStageTransfer();
-    const char* criterion = nullptr;
-    const bool won = transfer && Better(*transfer, *_stageAnchor, false, false, &criterion);
-    const auto* best = won ? transfer : &*_stageAnchor;
+    const auto [best, transfer, criterion] = SelectStage();
+    const bool won = transfer && best == transfer;
+    for (const auto* queue : {&_singleTransfers, &_priority, &_pending})
+        for (const auto& trial : *queue) ReportPlacementDeferral(trial, journal);
+    for (const auto& [settings, proposal] : _proposals) ReportPlacementDeferral(proposal.Probe, journal);
     journal.Config(prefix + ".AnchorTrial", std::to_string(_stageAnchor->Id));
     journal.Config(prefix + ".Selection", won ? "New full-route leader" : "Previous layout retained");
     if (criterion) journal.Config(prefix + ".RankingCriterion", criterion);
@@ -458,6 +477,7 @@ void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::strin
         ImageModeName(_stageAnchor->Settings.Mode()) + ": next-stage anchor trial " + std::to_string(best->Id) +
         (won ? " (new full-route leader)" : " (previous layout retained)"));
     _stageLeaders[Upscaled()] = *best;
+    _stageComparisons[Upscaled()] = {_stageAnchor->Id, transfer ? transfer->Id : 0, criterion};
     _stageHandoffControl.reset();
     if (won)
         if (const auto* control = MatchingControl(*best))
@@ -491,6 +511,8 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal)
         auto control = Make(reference.Settings, "remeasure stage anchor on common windows", false);
         control.SourceTrial = reference.Id;
         control.SourcePass = reference.PassId;
+        control.ExpectedRender = reference.Render;
+        control.ExpectedPresentOwner = reference.PresentOwner;
         control.RequireLive = true;
         _scheduled.insert(control.Settings);
         _singleTransfers.push_back(std::move(control));
@@ -599,14 +621,7 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
         if (!needsLiveTiming && (previous != _short.end() || (RemotePhase() && !_dispatched.insert(trial.Settings).second))) continue;
         if (SupportsImage(trial.Settings))
         {
-            const auto* loss = _stageAnchor ? LosingSingleTransfer(trial.Settings) : nullptr;
-            if (loss)
-            {
-                journal.TrialField(trial.Id, "PlacementPriority", "deferred after single transfer trial " +
-                    std::to_string(loss->Trial) + " lost vs common-window control trial " +
-                    std::to_string(loss->ControlTrial) + " / stage anchor trial " +
-                    std::to_string(_stageAnchor->Id));
-            }
+            const bool loss = ReportPlacementDeferral(trial, journal);
             if (!trial.TransferDeferred && !loss) return trial;
             _deferredTransfers.push_back(std::move(trial));
             continue;
@@ -671,32 +686,38 @@ const Result* Search::Finalist() const
 {
     const auto* incumbent = _stageAnchor && _stageAnchor->Settings.Upscaled() == Upscaled() ?
         &*_stageAnchor : BestReference(Upscaled());
-    const Result* best = nullptr;
-    const Result* detail = nullptr;
+    std::vector<const Result*> eligible, candidates, detailed;
     for (const auto& entry : _short)
     {
         const auto& result = entry.second;
         if (FullRouteCovered(result) || !SupportsImage(result.ConfirmationSettings) ||
             (RemotePhase() && !EligiblePlacement(result))) continue;
-        if (GateFps(result) < Threshold[_profile] && (!detail || Better(result, *detail, true, true))) detail = &result;
-        const bool dominated = GateFps(result) >= Threshold[_profile] &&
-            std::any_of(_short.begin(), _short.end(), [&](const auto& other)
-            { return (!RemotePhase() || EligiblePlacement(other.second)) &&
-                SupportsImage(other.second.ConfirmationSettings) && !FullRouteCovered(other.second) && !_retryFull.count(other.second.ConfirmationSettings) &&
-                GateFps(other.second) >= Threshold[_profile] &&
-                Dominates(other.second, result); });
-        if (dominated) continue;
-        if (!best || Better(result, *best, false, true)) best = &result;
+        eligible.push_back(&result);
     }
+    for (const auto* result : eligible)
+    {
+        if (GateFps(*result) < Threshold[_profile])
+        {
+            detailed.push_back(result);
+            candidates.push_back(result);
+            continue;
+        }
+        const bool dominated = std::any_of(eligible.begin(), eligible.end(), [&](const Result* other) {
+            return GateFps(*other) >= Threshold[_profile] && Dominates(*other, *result) &&
+                !_retryFullRoutes.count({other->ConfirmationSettings, other->Render, other->PresentOwner});
+        });
+        if (!dominated) candidates.push_back(result);
+    }
+    const auto* best = SelectBest(candidates, true);
     if ((!incumbent || incumbent->Fps < Threshold[_profile]) && _triedClosest &&
         (!best || GateFps(*best) < Threshold[_profile]))
     {
-        if (detail) return detail;
+        if (const auto* detail = SelectBest(detailed, true, true)) return detail;
     }
     if (!best && !RemotePhase() && !Upscaled() && !incumbent && _calibration && SupportsImage(_calibration->Settings) && !_fullSettings.count(_calibration->Settings))
         return &*_calibration;
     if (!best || RemotePhase() || !incumbent || GateFps(*best) >= Threshold[_profile] * .96) return best;
-    const auto* incumbentProbe = QualityShort(incumbent->Settings);
+    const auto* incumbentProbe = QualityShort(incumbent->Settings, incumbent);
     const bool worthConfirming = incumbentProbe ?
         std::pair{best->Fps, -best->P95} > std::pair{incumbentProbe->Fps, -incumbentProbe->P95} :
         incumbent->Fps < Threshold[_profile];
@@ -705,19 +726,22 @@ const Result* Search::Finalist() const
 
 bool Search::FullRouteCovered(const Result& sample) const
 {
-    if (!_fullSettings.count(sample.ConfirmationSettings)) return false;
-    if (_retryFull.count(sample.ConfirmationSettings)) return true;
-    const auto* full = QualityFull(sample.ConfirmationSettings);
-    return !full || std::any_of(_confirmed.begin(), _confirmed.end(), [&](const Result& result) {
-        return result.Settings == sample.ConfirmationSettings && result.Output == sample.Output &&
-            result.Render == sample.Render && result.PresentOwner == sample.PresentOwner;
-    });
+    if (_failedFullRoutes.count({sample.ConfirmationSettings, sample.Render, sample.PresentOwner})) return true;
+    bool hasConfig = false;
+    for (const auto& result : _confirmed)
+        if (result.Settings == sample.ConfirmationSettings)
+        {
+            if (SameMeasuredRoute(result, sample)) return true;
+            hasConfig = true;
+        }
+    return !RemotePhase() && !hasConfig && _fullSettings.count(sample.ConfirmationSettings);
 }
 
 Trial Search::Confirm(const Result& result)
 {
     if (GateFps(result) < Threshold[_profile]) _triedClosest = true;
-    const auto source = _retryFull.count(result.ConfirmationSettings) ? "retry finalist of trial " : "finalist of trial ";
+    const auto source = _retryFullRoutes.count({result.ConfirmationSettings, result.Render, result.PresentOwner}) ?
+        "retry finalist of trial " : "finalist of trial ";
     auto trial = Make(result.ConfirmationSettings, source + std::to_string(result.Id), true);
     trial.SourceTrial = result.Id;
     trial.SourcePass = result.PassId;
@@ -731,8 +755,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     if (_profile == Quality && result.Valid && !result.Reused && !result.MixedOwners && result.ShadowTexels)
     {
         const auto value = *result.ShadowTexels;
-        auto& group = _shadowCoverage[ShadowGroupKey(result, trial.Full)];
-        group.Best = std::max(group.Best, value);
+        auto& group = _shadowCoverage[ShadowGroupKey(result, !trial.Full, false)];
         auto [it, inserted] = group.Repeats.try_emplace({result.Settings, result.PresentOwner}, value, value);
         if (!inserted)
         {
@@ -786,6 +809,16 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     }
     if (trial.Full)
     {
+        const bool terminalFailure = rejection == TrialFailure::OutputUnavailable ||
+            rejection == TrialFailure::ImageModeUnavailable || rejection == TrialFailure::ReconstructionFailed ||
+            rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::FrameGenerationActive;
+        if (trial.ExpectedPresentOwner && trial.ExpectedRender.first)
+        {
+            const FullAttempt route{trial.Settings, trial.ExpectedRender, *trial.ExpectedPresentOwner};
+            if ((result.Valid && !(trial.Settings == result.Settings)) || terminalFailure ||
+                (!result.Valid && !_retryFullRoutes.insert(route).second))
+                _failedFullRoutes.insert(route);
+        }
         if (_tuningImage && (result.MixedOwners || !(trial.Settings == result.Settings))) return;
         if (LowFirst() && _performance.ConfirmingHigh && trial.Settings == _performance.Quality)
         {
@@ -810,18 +843,13 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             _fullSettings.insert(trial.Settings);
             if (result.MixedOwners || (RemotePhase() && !EligiblePlacement(result))) return;
             _fullSettings.insert(result.Settings);
-            if (std::any_of(_confirmed.begin(), _confirmed.end(), [&](const Result& full) {
-                return full.Settings == result.Settings && full.Output == result.Output &&
-                    full.Render == result.Render && full.PresentOwner == result.PresentOwner;
-            })) return;
+            if (QualityFull(result.Settings, &result)) return;
             if (trial.Settings.Owners != result.Settings.Owners)
                 journal.TrialField(trial.Id, "PlacementComparison", "full route credited to measured owners");
             _confirmed.push_back(result);
             _referencesChanged = true;
         }
-        else if (rejection == TrialFailure::OutputUnavailable || rejection == TrialFailure::ImageModeUnavailable ||
-            rejection == TrialFailure::ReconstructionFailed || rejection == TrialFailure::PostAdapterUnavailable ||
-            rejection == TrialFailure::FrameGenerationActive || !_retryFull.insert(trial.Settings).second)
+        else if (terminalFailure || !_retryFull.insert(trial.Settings).second)
             _fullSettings.insert(trial.Settings);
         return;
     }
@@ -843,13 +871,13 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         }
         return;
     }
-    const auto [stored, inserted] = _short.try_emplace(result.Settings, result);
-    auto& effective = stored->second;
-    if (!inserted)
-    {
-        if (!trial.RequireLive || !effective.Reused || result.Reused) return;
-        effective = result;
-    }
+    const auto [first, last] = _short.equal_range(result.Settings);
+    const auto existing = std::find_if(first, last, [&](const auto& entry) {
+        return SameMeasuredRoute(entry.second, result);
+    });
+    if (existing != last && (!trial.RequireLive || !existing->second.Reused || result.Reused)) return;
+    auto& effective = existing == last ? _short.emplace_hint(last, result.Settings, result)->second : existing->second;
+    if (existing != last) effective = result;
     effective.ConfirmationSettings = effective.Settings;
     if (RemotePhase() && !imageTuning) ComparePlacement(trial, effective, journal);
     auto& probe = _nearest[Upscaled()];
@@ -906,13 +934,13 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
     {
         if (upscaled && !_allowUpscalers) continue;
         const auto prefix = std::string(upscaled ? "Upscaled." : "Native.") + ProfileName[_profile] + ".";
-        const auto* remote = _remote ? Best(upscaled, true) : nullptr;
         const auto* reference = BestReference(upscaled);
-        const char* criterion = nullptr;
         const auto* best = ModeLeader(upscaled);
-        if (best && remote && reference) Better(*remote, *reference, false, false, &criterion);
+        const auto* remote = !_remote ? nullptr : (best && best->Remote ? best : Best(upscaled, true));
+        const auto [anchorTrial, transferTrial, criterion] = _stageComparisons[upscaled];
         ReportResult(journal, prefix, best);
-        if (criterion) journal.Config(prefix + "RankingCriterion", criterion);
+        if (criterion && reference && remote && anchorTrial == reference->Id && transferTrial == remote->Id)
+            journal.Config(prefix + "RankingCriterion", criterion);
         if (!upscaled)
         {
             native = best;
@@ -1240,7 +1268,7 @@ std::optional<Trial> Search::NextImageQualityProbe()
         {
             const auto* current = QualityShort(base);
             const Result* fastest = current;
-            const Result* passing = nullptr;
+            std::vector<const Result*> passing;
             for (size_t i = 0; i < base.Levels.size(); ++i)
             {
                 if (base.Levels[i] != from || !PerformanceScale(i) || QualityValue(i, from) == QualityValue(i, to)) continue;
@@ -1250,10 +1278,10 @@ std::optional<Trial> Search::NextImageQualityProbe()
                 if (auto trial = tryProbe(candidate, source)) return trial;
                 const auto* measured = QualityShort(candidate);
                 if (!measured || !QualityComplete(*measured)) continue;
-                if (passed(measured) && (!passing || Better(*measured, *passing, false, true))) passing = measured;
+                if (passed(measured)) passing.push_back(measured);
                 if (!fastest || measured->Fps > fastest->Fps) fastest = measured;
             }
-            if (passing) { base = passing->Settings; break; }
+            if (const auto* best = SelectBest(passing, true)) { base = best->Settings; break; }
             if (!fastest || fastest == current) break;
             base = fastest->Settings;
         }
@@ -1362,14 +1390,26 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& jou
         journal.Config(ownerPrefix + "Status", exhausted ? "no working reference SDK" : "reference discovery stopped by budget");
         return {};
     }
-    const Result* best = nullptr;
+    std::vector<const Result*> candidates;
     for (const auto& [settings, result] : _short)
         if (settings.Owners[Post] == _imageOwner && SupportsImage(settings) && (!_stageAnchor || EligiblePlacement(result)) &&
-            !result.Reused && (!best || Better(result, *best, false, true)))
-            best = &result;
-    const auto* control = _stageAnchor ? QualityShort(_stageAnchor->Settings) : nullptr;
-    const bool promising = best && best->CommonPlacementsConsumed && control && control->CommonPlacementsConsumed &&
-        Better(*best, *control, false, true);
+            !result.Reused && !FullRouteCovered(result))
+            candidates.push_back(&result);
+    const auto* best = SelectBest(candidates, true);
+    const auto* control = _stageAnchor ? MatchingControl(*_stageAnchor) : nullptr;
+    bool promising = false;
+    if (control)
+    {
+        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const Result* result) {
+            return !result->CommonPlacementsConsumed;
+        }), candidates.end());
+        candidates.insert(candidates.begin(), control);
+        if (const auto* challenger = SelectBest(candidates, true); challenger != control)
+        {
+            best = challenger;
+            promising = true;
+        }
+    }
     if (canProbe && !promising)
     {
         if (_stageAnchor)
@@ -1492,7 +1532,14 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal
     if (candidate && (reference.Fps < target || (GateFps(*candidate) >= target &&
         (state.Upgraded || std::pair{candidate->Fps, -candidate->P95} > std::pair{state.ReferenceProbe.Fps, -state.ReferenceProbe.P95}))))
     {
-        if (canConfirm)
+        if (const auto* full = QualityFull(candidate->Settings, candidate))
+        {
+            journal.Config(prefix + "ReusedFullTrial", std::to_string(full->Id));
+            SelectComparisonRoute(*full, full->Activity == reference.Activity && full->PresentOwner == reference.PresentOwner,
+                true, journal);
+            return {};
+        }
+        if (canConfirm && !FullRouteCovered(*candidate))
         {
             auto trial = make(candidate->Settings, "confirm the best challenger", true);
             trial.ExpectedRender = candidate->Render;
@@ -1501,7 +1548,7 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal
             trial.SourcePass = candidate->PassId;
             return trial;
         }
-        journal.Config(prefix + "SkippedBudget", std::to_string(candidate->Settings.Provider) + " full route");
+        if (!canConfirm) journal.Config(prefix + "SkippedBudget", std::to_string(candidate->Settings.Provider) + " full route");
     }
     FinishComparison(journal, "reference retained");
     return {};
@@ -1531,7 +1578,8 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
     if (trial.Reference)
     {
         _fullSettings.insert(trial.Settings);
-        if (!requested)
+        const auto* control = QualityShort(trial.Settings, &result, trial.SourceTrial);
+        if (!requested || !control)
         {
             journal.Config(prefix + "Status", "reference route rejected");
             return;
@@ -1540,21 +1588,24 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
         _confirmed.push_back(result);
         _referencesChanged = true;
         _lockedImages.insert_or_assign(_imageOwner, result.Settings);
-        _comparison = ImageComparison{result, _short.at(trial.Settings)};
+        _comparison = ImageComparison{result, *control};
         journal.Config(prefix + "Status", "probing challengers");
         return;
     }
 
     auto& state = *_comparison;
     auto& reference = state.Reference;
-    const bool sameActivity = result.Activity == (trial.Full ? reference.Activity : state.ReferenceProbe.Activity);
-    if (result.Valid && (!requested || !sameActivity))
+    const auto& control = trial.Full ? reference : state.ReferenceProbe;
+    const bool sameActivity = result.Activity == control.Activity;
+    const bool samePresent = result.PresentOwner == control.PresentOwner;
+    if (result.Valid && (!requested || !sameActivity || !samePresent))
         journal.TrialField(trial.Id, "ComparisonEligibility",
-            requested ? "measured technique activity differs" : "effective placement differs from requested layout");
+            !requested ? "effective placement differs from requested layout" :
+            !samePresent ? "effective Present differs from the provider control" : "measured technique activity differs");
     const auto target = Threshold[_profile];
     if (!trial.Full)
     {
-        if (!requested || !sameActivity) return;
+        if (!requested || !sameActivity || !samePresent) return;
         if (state.CheckedHigher)
         {
             if (GateFps(result) >= target) state.Upgraded = result;
@@ -1567,69 +1618,86 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
     }
 
     _fullSettings.insert(trial.Settings);
+    SelectComparisonRoute(result, requested && sameActivity && samePresent, false, journal);
+}
+
+void Search::SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal)
+{
+    auto& reference = _comparison->Reference;
+    const auto target = Threshold[_profile];
     const auto rank = [target](const Result& r)
     {
         const bool passed = r.Fps >= target;
         return std::tuple{passed, passed ? ImageRank(r.Settings.Preset) : 0, r.Fps, -r.P95};
     };
-    const bool wins = requested && sameActivity && rank(result) > rank(reference);
+    const bool wins = comparable && rank(result) > rank(reference);
     if (wins)
     {
+        auto winner = result;
         _supersededImages.push_back(reference);
         const auto incumbent = std::find_if(_confirmed.begin(), _confirmed.end(), [&](const Result& r) { return r.Id == reference.Id; });
-        *incumbent = result;
-        reference = result;
+        if (reused) _confirmed.erase(incumbent);
+        else *incumbent = winner;
+        reference = std::move(winner);
         _referencesChanged = true;
     }
-    else if (requested && sameActivity) _supersededImages.push_back(result);
+    else if (comparable && !reused) _supersededImages.push_back(result);
     FinishComparison(journal, wins ? "challenger selected" : "reference retained");
 }
 
 const Result* Search::SavedPreset(bool upscaled) const
 {
     if (_savedSelection && _savedSelection->Settings.Upscaled() == upscaled) return &*_savedSelection;
-    const Result* best = nullptr;
+    std::vector<const Result*> candidates;
     for (const auto& result : _references)
-        if (result.Settings.Upscaled() == upscaled && (!best || Better(result, *best))) best = &result;
-    return best;
+        if (result.Settings.Upscaled() == upscaled) candidates.push_back(&result);
+    return SelectBest(candidates);
 }
 
-const Result* Search::QualityFull(const Config& settings) const
+bool Search::SameMeasuredRoute(const Result& a, const Result& b)
 {
+    return a.Settings == b.Settings && a.Output == b.Output && a.Render == b.Render && a.PresentOwner == b.PresentOwner;
+}
+
+const Result* Search::QualityFull(const Config& settings, const Result* route) const
+{
+    std::vector<const Result*> candidates;
     for (const auto& result : _confirmed)
-        if (result.Settings == settings) return &result;
-    return nullptr;
+        if (result.Settings == settings && (!route || SameMeasuredRoute(result, *route))) candidates.push_back(&result);
+    return SelectBest(candidates);
 }
 
-const Result* Search::QualityShort(const Config& settings) const
+const Result* Search::QualityShort(const Config& settings, const Result* route, size_t trialId) const
 {
-    const auto found = _short.find(settings);
-    return found == _short.end() ? nullptr : &found->second;
+    std::vector<const Result*> candidates;
+    const auto [first, last] = _short.equal_range(settings);
+    for (auto it = first; it != last; ++it)
+    {
+        const auto& result = it->second;
+        if ((!route || SameMeasuredRoute(result, *route)) && (!trialId || result.Id == trialId))
+            candidates.push_back(&result);
+    }
+    return SelectBest(candidates, true);
 }
 
 const Result* Search::QualityFinalist(const std::vector<Config>* alternatives, const Result* reductionBase) const
 {
-    const Result* best = nullptr;
-    bool bestCovers = false;
-    const auto* fullBase = reductionBase ? QualityFull(reductionBase->Settings) : nullptr;
+    std::vector<const Result*> candidates, covering;
+    const auto* fullBase = reductionBase ? QualityFull(reductionBase->Settings, reductionBase) : nullptr;
     const double deficit = reductionBase ? (std::max)(0., 1000. / (fullBase ? fullBase->Fps : reductionBase->Fps) -
         1000. / Threshold[Quality]) : 0.;
     for (const auto& [settings, result] : _short)
     {
         if ((alternatives && std::find(alternatives->begin(), alternatives->end(), settings) == alternatives->end()) ||
-            GateFps(result) < Threshold[Quality] * .96 || _fullSettings.count(settings) || QualityFull(settings)) continue;
+            GateFps(result) < Threshold[Quality] * .96 || FullRouteCovered(result)) continue;
         if (std::any_of(_confirmed.begin(), _confirmed.end(), [&](const Result& full) {
                 return full.Fps >= Threshold[Quality] && QualityOutranks(full, result);
             })) continue;
         const bool covers = reductionBase && GateFps(result) >= Threshold[Quality] &&
             1000. / reductionBase->Fps - 1000. / result.Fps >= deficit;
-        if (!best || (covers != bestCovers ? covers : Better(result, *best, false, true)))
-        {
-            best = &result;
-            bestCovers = covers;
-        }
+        (covers ? covering : candidates).push_back(&result);
     }
-    return best;
+    return SelectBest(covering.empty() ? candidates : covering, true);
 }
 
 void Search::QueueQualityAlternative(Config settings, const std::string& source)
@@ -1652,10 +1720,10 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
     const auto passes = [&](const Result* result) { return result && result->Fps >= threshold; };
     const auto bestFull = [&]()
     {
-        const Result* best = nullptr;
+        std::vector<const Result*> candidates;
         for (const auto& config : progress.Alternatives)
-            if (const auto* result = QualityFull(config); passes(result) && (!best || Better(*result, *best))) best = result;
-        return best;
+            if (const auto* result = QualityFull(config); passes(result)) candidates.push_back(result);
+        return SelectBest(candidates);
     };
     while (StepCount(-1) && progress.Stage != QualityStage::Done && !HasQueuedProbes())
     {
@@ -1670,10 +1738,7 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
             std::optional<size_t> lower;
             for (;;)
             {
-                const Result* passingProbe = nullptr;
-                const Result* passingFull = nullptr;
-                const Result* reserveProbe = nullptr;
-                const Result* reserveFull = nullptr;
+                std::vector<const Result*> passingProbes, passingRoutes, reserveProbes, reserveRoutes;
                 for (auto candidate : AtStep(base, step))
                 {
                     for (;;)
@@ -1688,20 +1753,20 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                             if (canProbe) Schedule(candidate, "find largest internal size for the full composition");
                             break;
                         }
-                        if (sample && (!reserveProbe || Better(*sample, *reserveProbe, false, true))) reserveProbe = sample;
-                        if (full && (!reserveFull || Better(*full, *reserveFull))) reserveFull = full;
+                        if (sample) reserveProbes.push_back(sample);
+                        if (full) reserveRoutes.push_back(full);
                         const auto* anchor = raising ? QualityFull(progress.Anchor) : nullptr;
                         const bool retainsEffects = !full ? false : anchor ?
                             std::equal(anchor->Activity.begin(), anchor->Activity.end(), full->Activity.begin(),
                                 [](bool required, bool active) { return !required || active; }) : QualityComplete(*full);
                         if (full && passes(full) && retainsEffects)
                         {
-                            if (!passingFull || Better(*full, *passingFull)) passingFull = full;
+                            passingRoutes.push_back(full);
                             break;
                         }
                         if (!full && sample && !_fullSettings.count(candidate) && GateFps(*sample) >= threshold * .96)
                         {
-                            if (!passingProbe || Better(*sample, *passingProbe, false, true)) passingProbe = sample;
+                            passingProbes.push_back(sample);
                             break;
                         }
                         if (raising || candidate.ProbeFrequency == Frequency::Off) break;
@@ -1709,16 +1774,16 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                     }
                 }
                 if (HasQueuedProbes()) return {};
+                const auto* passingFull = SelectBest(passingRoutes);
+                const auto* control = passingFull ? QualityShort(passingFull->Settings, passingFull) : nullptr;
+                if (control) passingProbes.insert(passingProbes.begin(), control);
+                const auto* passingProbe = SelectBest(passingProbes, true);
                 if (passingProbe || passingFull)
                 {
                     lower = step;
                     if (upper == step + 1)
                     {
-                        if (passingProbe)
-                        {
-                            const auto* control = passingFull ? QualityShort(passingFull->Settings) : nullptr;
-                            if (!control || Better(*passingProbe, *control, false, true)) return Confirm(*passingProbe);
-                        }
+                        if (passingProbe && passingProbe != control) return Confirm(*passingProbe);
                         progress.Anchor = passingFull->Settings;
                         progress.Stage = raising ? QualityStage::Reflections : QualityStage::Epic;
                         break;
@@ -1729,7 +1794,8 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                 else if (step) step /= 2;
                 else
                 {
-                    const auto* reserve = reserveFull ? reserveFull : reserveProbe;
+                    const auto* reserve = SelectBest(reserveRoutes);
+                    if (!reserve) reserve = SelectBest(reserveProbes, true);
                     if (!reserve) { progress.Stage = QualityStage::Done; break; }
                     progress.Anchor = reserve->Settings;
                     progress.Stage = QualityStage::Fallback;
@@ -1748,28 +1814,25 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                     epic.Levels[i] = Epic;
             if (epic.Levels != progress.Anchor.Levels)
             {
-                const Result* bestFull = nullptr;
-                const Result* bestProbe = nullptr;
-                const Result* fastest = nullptr;
+                std::vector<const Result*> routes, passingProbes, probes;
                 for (const auto& candidate : AtStep(epic, Step(epic)))
                 {
                     if (const auto* full = QualityFull(candidate); passes(full) && QualityComplete(*full))
                     {
-                        if (!bestFull || Better(*full, *bestFull)) bestFull = full;
+                        routes.push_back(full);
                     }
                     else if (const auto* sample = QualityShort(candidate))
                     {
-                        if (!fastest || Better(*sample, *fastest, false, true)) fastest = sample;
-                        if (!_fullSettings.count(candidate) && GateFps(*sample) >= threshold * .96 &&
-                            (!bestProbe || Better(*sample, *bestProbe, false, true))) bestProbe = sample;
+                        probes.push_back(sample);
+                        if (!FullRouteCovered(*sample) && GateFps(*sample) >= threshold * .96) passingProbes.push_back(sample);
                     }
                     else if (canProbe && !_fullSettings.count(candidate) && !_failedProbes.count(candidate))
                         Schedule(candidate, "all Epic at the confirmed High internal size");
                 }
                 if (HasQueuedProbes()) return {};
-                if (bestProbe) return Confirm(*bestProbe);
-                if (bestFull) progress.Anchor = bestFull->Settings;
-                else if (fastest) epic = fastest->Settings;
+                if (const auto* bestProbe = SelectBest(passingProbes, true)) return Confirm(*bestProbe);
+                if (const auto* bestRoute = SelectBest(routes)) progress.Anchor = bestRoute->Settings;
+                else if (const auto* bestProbe = SelectBest(probes, true)) epic = bestProbe->Settings;
                 if (epic.Levels != progress.Anchor.Levels)
                 {
                     progress.Candidate = epic;
@@ -1797,17 +1860,22 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
             if (const auto* finalist = QualityFinalist(&progress.Alternatives, base)) return Confirm(*finalist);
             if (const auto* full = bestFull())
             {
-                if (Better(*full, *QualityFull(progress.Anchor))) progress.Anchor = full->Settings;
+                const auto* anchor = QualityFull(progress.Anchor);
+                if (!anchor || SelectBest({anchor, full}) == full) progress.Anchor = full->Settings;
                 progress.Alternatives.clear();
                 progress.Stage = QualityStage::Reflections;
                 break;
             }
-            const Result* saving = nullptr;
+            std::vector<const Result*> savings;
             for (const auto& config : progress.Alternatives)
                 if (const auto* sample = QualityShort(config); sample && (!base || sample->Fps > base->Fps) &&
-                    (!saving || sample->Fps > saving->Fps || (sample->Fps == saving->Fps && Better(*sample, *saving, true, true))))
-                    saving = sample;
+                    (savings.empty() || sample->Fps >= savings.front()->Fps))
+                {
+                    if (!savings.empty() && sample->Fps > savings.front()->Fps) savings.clear();
+                    savings.push_back(sample);
+                }
             progress.Alternatives.clear();
+            const auto* saving = SelectBest(savings, true, true);
             if (saving && !(saving->Settings == progress.Anchor))
                 progress.Candidate = saving->Settings;
             else progress.Stage = QualityStage::Reflections;
@@ -1859,13 +1927,15 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                 progress.Stage = QualityStage::RaiseDetail;
                 break;
             }
-            const Result* reserve = nullptr;
+            std::vector<const Result*> reserveRoutes, reserveProbes;
             for (const auto& candidate : AtStep(minimum, Step(minimum)))
             {
-                const auto* measure = QualityFull(candidate);
-                if (!measure && !_fullSettings.count(candidate)) measure = QualityShort(candidate);
-                if (measure && (!reserve || Better(*measure, *reserve, false, true))) reserve = measure;
+                if (const auto* full = QualityFull(candidate)) reserveRoutes.push_back(full);
+                else if (const auto* probe = QualityShort(candidate); probe && !FullRouteCovered(*probe))
+                    reserveProbes.push_back(probe);
             }
+            const auto* reserve = SelectBest(reserveRoutes);
+            if (!reserve) reserve = SelectBest(reserveProbes, true);
             if (reserve)
             {
                 progress.Anchor = reserve->Settings;
@@ -1903,18 +1973,16 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
                 progress.Stage = QualityStage::RaiseDetail;
                 break;
             }
-            const Result* bestFullBelowTarget = nullptr;
-            const Result* bestProbeBelowTarget = nullptr;
+            std::vector<const Result*> belowTargetRoutes, belowTargetProbes;
             for (const auto& config : progress.Alternatives)
             {
                 const auto* full = QualityFull(config);
                 const auto* probe = _fullSettings.count(config) ? nullptr : QualityShort(config);
-                if (full && full->Fps < threshold && (!bestFullBelowTarget || Better(*full, *bestFullBelowTarget)))
-                    bestFullBelowTarget = full;
-                if (probe && GateFps(*probe) < threshold && (!bestProbeBelowTarget || Better(*probe, *bestProbeBelowTarget, false, true)))
-                    bestProbeBelowTarget = probe;
+                if (full && full->Fps < threshold) belowTargetRoutes.push_back(full);
+                if (probe && GateFps(*probe) < threshold) belowTargetProbes.push_back(probe);
             }
-            const auto* best = bestFullBelowTarget ? bestFullBelowTarget : bestProbeBelowTarget;
+            const auto* best = SelectBest(belowTargetRoutes);
+            if (!best) best = SelectBest(belowTargetProbes, true);
             progress.Alternatives.clear();
             if (best) progress.Anchor = best->Settings;
             else progress.Stage = QualityStage::Done;
@@ -1927,9 +1995,7 @@ std::optional<Trial> Search::AdvanceQuality(BistroBenchmarkData::RunJournal& jou
 
 const Result* Search::PerformanceMeasure(const Config& settings, bool reuseCalibration) const
 {
-    if (const auto it = _short.find(settings); it != _short.end() &&
-        !it->second.MixedOwners && settings == it->second.Settings)
-        return &it->second;
+    if (const auto* sample = QualityShort(settings)) return sample;
     if (reuseCalibration)
     {
         if (const auto* full = QualityFull(settings); full && !full->MixedOwners) return full;
@@ -2449,6 +2515,17 @@ const Search::TransferObservation* Search::LosingSingleTransfer(const Config& ca
     return nullptr;
 }
 
+bool Search::ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::RunJournal& journal) const
+{
+    if (!_stageAnchor) return false;
+    const auto* loss = LosingSingleTransfer(trial.Settings);
+    if (!loss) return false;
+    journal.TrialField(trial.Id, "PlacementPriority", "deferred after single transfer trial " +
+        std::to_string(loss->Trial) + " lost vs common-window control trial " +
+        std::to_string(loss->ControlTrial) + " / stage anchor trial " + std::to_string(_stageAnchor->Id));
+    return true;
+}
+
 void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     if (trial.Settings.Owners != result.Settings.Owners)
@@ -2479,7 +2556,7 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
                 result.Id, sample.Id, controlMs, movedMs});
         return true;
     };
-    if (const auto* control = QualityShort(_stageAnchor->Settings); control && compare(*control)) return;
+    if (const auto* control = MatchingControl(*_stageAnchor); control && compare(*control)) return;
     for (const auto& [settings, sample] : _short)
         if (compare(sample)) return;
     journal.TrialField(trial.Id, "PlacementComparison", "separate measured preset; no matched transfer control");
@@ -2712,25 +2789,69 @@ bool Search::QualityOutranks(const Result& full, const Result& sample) const
     return QualityImageRank(full) > QualityImageRank(sample);
 }
 
-Search::ShadowGroup Search::ShadowGroupKey(const Result& result, bool full) const
+Search::ShadowGroup Search::ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold) const
 {
     const auto& settings = result.Settings;
     const auto first = std::min(_firstLocalShadow, settings.Owners.size());
-    return {full, result.Render, settings.Levels, result.Activity, settings.ProbeFrequency,
-        settings.ProbeCapture, {settings.Owners.begin() + first, settings.Owners.end()}};
+    const auto firstSync = std::min(_firstLocalShadow, settings.Sync.size());
+    const bool meetsThreshold = groupByThreshold && (shortWindow ? GateFps(result) : result.Fps) >= Threshold[_profile];
+    return {shortWindow, meetsThreshold, settings.Mode(), result.Output, result.Render, settings.Levels, result.Activity,
+        settings.ProbeFrequency, settings.ProbeCapture, settings.ProbeDelivery,
+        {settings.Owners.begin() + first, settings.Owners.end()}, {settings.Sync.begin() + firstSync, settings.Sync.end()}};
 }
 
-std::optional<double> Search::ShadowRank(const Result& result, bool shortWindow) const
+Search::ShadowMaxima Search::EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const
 {
-    const auto it = _shadowCoverage.find(ShadowGroupKey(result, !shortWindow));
-    if (it == _shadowCoverage.end()) return result.ShadowTexels;
-    const auto& group = it->second;
-    if (!result.ShadowTexels || !group.Spread || group.Best - *result.ShadowTexels <= *group.Spread)
-        return group.Best;
+    ShadowMaxima maxima;
+    if (_profile != Quality) return maxima;
+    for (const auto* result : candidates)
+        if (result->ShadowTexels)
+        {
+            const auto [it, inserted] = maxima.try_emplace(ShadowGroupKey(*result, shortWindow), *result->ShadowTexels);
+            if (!inserted) it->second = std::max(it->second, *result->ShadowTexels);
+        }
+    return maxima;
+}
+
+std::optional<double> Search::ShadowRank(const Result& result, bool shortWindow, const ShadowMaxima* maxima) const
+{
+    if (!maxima) return result.ShadowTexels;
+    const auto highest = maxima->find(ShadowGroupKey(result, shortWindow));
+    if (highest == maxima->end()) return result.ShadowTexels;
+    const auto observed = _shadowCoverage.find(ShadowGroupKey(result, shortWindow, false));
+    if (!result.ShadowTexels || observed == _shadowCoverage.end() || !observed->second.Spread ||
+        highest->second - *result.ShadowTexels <= *observed->second.Spread)
+        return highest->second;
     return result.ShadowTexels;
 }
 
-bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow, const char** criterion) const
+const Result* Search::SelectBest(const std::vector<const Result*>& candidates, bool shortWindow, bool preferDetail) const
+{
+    const Result* best = nullptr;
+    if (_profile != Quality || candidates.size() < 2)
+    {
+        for (const auto* result : candidates)
+            if (!best || Better(*result, *best, preferDetail, shortWindow)) best = result;
+        return best;
+    }
+
+    const auto maxima = EligibleShadowMaxima(candidates, shortWindow);
+    std::map<ShadowGroup, const Result*> representatives;
+    for (const auto* result : candidates)
+    {
+        const auto [it, inserted] = representatives.try_emplace(ShadowGroupKey(*result, shortWindow), result);
+        if (!inserted && Better(*result, *it->second, preferDetail, shortWindow, nullptr, &maxima))
+            it->second = result;
+    }
+    for (const auto* result : candidates)
+        if (representatives.at(ShadowGroupKey(*result, shortWindow)) == result &&
+            (!best || Better(*result, *best, preferDetail, shortWindow)))
+            best = result;
+    return best;
+}
+
+bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow, const char** criterion,
+    const ShadowMaxima* maxima) const
 {
     const auto decides = [criterion](bool preferred, const char* name)
     {
@@ -2763,7 +2884,7 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
     if (_profile == Quality)
     {
         const auto rank = [&](const Result& result) {
-            return std::tuple{QualityImageRank(result), ShadowRank(result, shortWindow), result.Fps, -result.P95};
+            return std::tuple{QualityImageRank(result), ShadowRank(result, shortWindow, maxima), result.Fps, -result.P95};
         };
         const auto left = rank(a), right = rank(b);
         if (criterion)
@@ -2856,12 +2977,11 @@ bool Search::Dominates(const Result& a, const Result& b)
 
 const Result* Search::Best(bool upscaled, bool remote) const
 {
-    const Result* best = nullptr;
+    std::vector<const Result*> candidates;
     for (const auto& result : _confirmed)
-        if (result.Settings.Mode() == (upscaled ? ImageMode::Upscaled : ImageMode::NativeAA) && result.Remote == remote &&
-            (!best || Better(result, *best)))
-            best = &result;
-    return best;
+        if (result.Settings.Mode() == (upscaled ? ImageMode::Upscaled : ImageMode::NativeAA) && result.Remote == remote)
+            candidates.push_back(&result);
+    return SelectBest(candidates);
 }
 
 const Result* Search::Winner() const

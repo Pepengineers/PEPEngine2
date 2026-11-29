@@ -2004,6 +2004,8 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
     };
     add("Stage status", value("Status"));
     add("Selection", value("Selection"));
+    add("Anchor trial", value("AnchorTrial"));
+    add("Ranking criterion", value("RankingCriterion"));
     const auto summary = [&](const std::string& prefix) {
         const auto& trial = value(prefix + ".Trial");
         if (trial.empty()) return value(prefix + ".Status");
@@ -2023,6 +2025,22 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
             std::snprintf(timing, sizeof(timing), " / %.1f%% of frames over %.2f ms", *slower, 1000. / Target());
             text += timing;
         }
+        const auto& provider = value(prefix + ".Provider");
+        if (!provider.empty())
+        {
+            text += " / " + DisplayValue("Render.Upscaler.EffectiveProvider", provider);
+            const auto& preset = value(prefix + ".Preset");
+            if (provider != "0" && !preset.empty())
+                text += " " + DisplayValue("Render.Upscaler.EffectiveQuality", preset);
+        }
+        if (const auto& size = value(prefix + ".Render"); !size.empty())
+            text += " / " + size + " internal";
+        if (const auto& size = value(prefix + ".Output"); !size.empty())
+            text += " / " + size + " output";
+        if (const auto& post = value(prefix + ".PostDevice"); !post.empty())
+            text += " / Post " + post;
+        if (const auto& present = value(prefix + ".PresentDevice"); !present.empty())
+            text += " / Present " + present;
         return text;
     };
     add("Stage leader", summary("Leader"));

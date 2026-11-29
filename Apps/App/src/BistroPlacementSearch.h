@@ -358,7 +358,14 @@ private:
         double ControlFrameMs, MovedFrameMs;
     };
     const TransferObservation* LosingSingleTransfer(const Config& candidate) const;
-    const Result* BestStageTransfer() const;
+    bool ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::RunJournal& journal) const;
+    struct StageSelection
+    {
+        const Result* Leader = nullptr;
+        const Result* Transfer = nullptr;
+        const char* Criterion = nullptr;
+    };
+    StageSelection SelectStage() const;
     const Result* MatchingControl(const Result& full) const;
     const Result* ModeLeader(bool upscaled) const;
     const ImageSteps& Steps(int owner) const;
@@ -367,6 +374,7 @@ private:
     bool FullRouteCovered(const Result& result) const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    void SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal);
     void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
     std::optional<Trial> NextImageQualityProbe();
     Config OnImageLayout(Config config) const;
@@ -376,8 +384,9 @@ private:
 
     static double GateFps(const Result& result) { return result.ThresholdFps; }
 
-    const Result* QualityFull(const Config& settings) const;
-    const Result* QualityShort(const Config& settings) const;
+    static bool SameMeasuredRoute(const Result& a, const Result& b);
+    const Result* QualityFull(const Config& settings, const Result* route = nullptr) const;
+    const Result* QualityShort(const Config& settings, const Result* route = nullptr, size_t trialId = 0) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
     void QueueQualityAlternative(Config settings, const std::string& source);
     bool HasQueuedProbes() const { return SingleTransfersPending() || !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
@@ -419,13 +428,17 @@ private:
     bool QualityComplete(const Result& result) const;
     auto QualityImageRank(const Result& result) const;
     bool QualityOutranks(const Result& full, const Result& sample) const;
-    using ShadowGroup = std::tuple<bool, Size, decltype(Config::Levels), decltype(Result::Activity),
-        Frequency, int, std::vector<int>>;
-    ShadowGroup ShadowGroupKey(const Result& result, bool full) const;
-    std::optional<double> ShadowRank(const Result& result, bool shortWindow) const;
+    using ShadowGroup = std::tuple<bool, bool, ImageMode, Size, Size, decltype(Config::Levels),
+        decltype(Result::Activity), Frequency, int, int, std::vector<int>, std::vector<int>>;
+    using ShadowMaxima = std::map<ShadowGroup, double>;
+    ShadowGroup ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold = true) const;
+    ShadowMaxima EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const;
+    std::optional<double> ShadowRank(const Result& result, bool shortWindow, const ShadowMaxima* maxima) const;
+    const Result* SelectBest(const std::vector<const Result*>& candidates, bool shortWindow = false,
+        bool preferDetail = false) const;
 
     bool Better(const Result& a, const Result& b, bool preferDetail = false, bool shortWindow = false,
-        const char** criterion = nullptr) const;
+        const char** criterion = nullptr, const ShadowMaxima* maxima = nullptr) const;
     static bool Dominates(const Result& a, const Result& b);
     const Result* Best(bool upscaled, bool remote) const;
 
@@ -473,6 +486,7 @@ private:
     std::optional<Result> _stageAnchor, _stageHandoffControl;
     std::optional<Result> _transferAnchor;
     std::array<std::optional<Result>, 2> _stageLeaders;
+    std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
     size_t _firstLocalShadow = 0;
     std::array<std::array<int, Epic + 1>, std::size(Techniques)> _values{};
@@ -497,9 +511,10 @@ private:
     std::map<TransferPath, std::vector<TransferSample>> _transferPaths;
     std::map<std::pair<TransferPath, JointPacket>, TransferSample> _nativeTransferPaths;
     std::map<std::tuple<TransferPath, TransferPath, JointPacket, JointPacket>, JointSample> _jointTransfers;
-    std::map<std::tuple<int, int, int>, Size> _transferRenderSizes;
-    std::map<Config, int> _presentLayouts;
-    std::map<int, std::optional<int>> _presentOwners;
+    using PostMode = std::tuple<int, int, int>;
+    std::map<PostMode, std::optional<Size>> _transferRenderSizes;
+    std::map<std::pair<Config, Size>, std::optional<int>> _presentLayouts;
+    std::map<std::pair<PostMode, Size>, std::optional<int>> _presentModes;
     BistroRender::QueueSubmission* _transferSubmissions = nullptr;
     BistroBenchmarkData::RunJournal* _transferJournal = nullptr;
     const IConsoleVariable* _transferAsyncQueues = nullptr;
@@ -538,17 +553,18 @@ private:
     std::map<Config, MeasuredProposal> _proposals;
     std::set<Config> _dispatched;
     std::set<Config> _scheduled;
-    std::map<Config, Result> _short;
+    std::multimap<Config, Result> _short;
     std::vector<TransferObservation> _transfers;
     struct ShadowCoverage
     {
-        double Best = 0;
         std::optional<double> Spread;
         std::map<std::pair<Config, int>, std::pair<double, double>> Repeats;
     };
     std::map<ShadowGroup, ShadowCoverage> _shadowCoverage;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
+    using FullAttempt = std::tuple<Config, Size, int>;
+    std::set<FullAttempt> _failedFullRoutes, _retryFullRoutes;
     std::vector<Result> _confirmed, _supersededImages;
     std::vector<Result> _references;
     bool _referencesChanged = false;
