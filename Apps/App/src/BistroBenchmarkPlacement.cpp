@@ -146,7 +146,8 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         _placementDeadline = _started + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(total - FinishReserve));
         _phaseStarted = _started;
         _phaseDeadline = std::min(_placementDeadline, _started + std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(_stageBaseSeconds / (_launch.AllowUpscalers ? 2 : 1))));
+            std::chrono::duration<double>(_stageBaseSeconds))) -
+            std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(PlacementFullReserve()));
         WritePlacementBudget();
         for (size_t i = 0; i < _placementStages.size(); ++i)
         {
@@ -161,7 +162,9 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         _journal.Config("SceneOwnerRestriction", "The scene adapter is fixed at application startup");
         if (Seconds(Clock::now(), _phaseDeadline) < PlacementFullCost())
         {
-            Finish(world, console, pipeline, "Native calibration full route does not fit in stage budget", {}, 0, Outcome::Failed);
+            const auto* reason = "stage budget cannot fit Native calibration and full-route confirmation";
+            _journal.Config("PlacementStage.0.NativeStatus", reason);
+            Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
             return;
         }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
@@ -963,7 +966,9 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         _trial.Full ? TrialFailure::MeasurementBudget : TrialFailure::FullRouteReserve;
     if (_calibrating)
     {
-        Finish(world, console, pipeline, "single-GPU budget exhausted during checkpoint capture");
+        const auto* reason = "Native calibration exhausted its budget before the reserved full-route confirmation";
+        _journal.Config("PlacementStage.0.NativeStatus", reason);
+        Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
         return true;
     }
     CompletePlacementLeg(world, console, pipeline);
@@ -1026,8 +1031,10 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
         if (_phaseStarted == Clock::time_point{}) _phaseStarted = now;
         const auto available = _stageBaseSeconds + _stageCarry;
-        const auto budget = std::max(0., upscaled ? available - _stageSpent :
+        auto budget = std::max(0., upscaled ? available - _stageSpent :
             available / (_launch.AllowUpscalers ? 2. : 1.));
+        if (_placementPhase == SearchPhase::LocalNative)
+            budget = std::min(available, std::max(budget, Seconds(_phaseStarted, now) + PlacementFullReserve()));
         _phaseDeadline = std::min(_placementDeadline, _phaseStarted +
             std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(budget)));
         const auto prefix = "PlacementStage." + std::to_string(_placementStage) + (upscaled ? ".Upscaled" : ".Native");

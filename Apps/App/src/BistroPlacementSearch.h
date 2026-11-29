@@ -140,7 +140,7 @@ const char* ReasonText(TrialFailure reason);
 enum class TrialPurpose { Calibration, Probe, FullRoute, SdkAvailability, Reference, ChallengerProbe, ChallengerFullRoute };
 const char* PurposeName(TrialPurpose purpose);
 
-enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed };
+enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed, NativeAA };
 const char* CandidateClassName(CandidateClass candidate);
 
 struct Config
@@ -320,10 +320,21 @@ private:
     std::optional<Trial> InspectNextImage(bool canInspect);
     void ClearProbeState();
     void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal);
+    std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool EligiblePlacement(const Result& result) const;
-    void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal) const;
+    void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    struct TransferObservation
+    {
+        std::vector<size_t> Roles;
+        Config Control, Moved;
+        Size Output, Render;
+        int Peer;
+        size_t Trial, ControlTrial;
+        double ControlFrameMs, MovedFrameMs;
+    };
+    const TransferObservation* PriorTransfer(const Config& candidate) const;
     const ImageSteps& Steps(int owner) const;
     bool ApplyLockedImage(Config& config) const;
     bool SupportsImage(const Config& config) const;
@@ -337,12 +348,13 @@ private:
     std::vector<Config> AtStep(const Config& base, size_t step) const;
     const Result* SavedPreset(bool upscaled) const;
 
-    static double ShortFps(const Result& result) { return result.ThresholdFps; }
+    static double GateFps(const Result& result) { return result.ThresholdFps; }
 
     const Result* QualityFull(const Config& settings) const;
     const Result* QualityShort(const Config& settings) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
-    void QueueQualityAlternative(Config settings, const std::string& source, bool compareNative = false);
+    void QueueQualityAlternative(Config settings, const std::string& source);
+    bool HasQueuedProbes() const { return !_pending.empty() || !_priority.empty(); }
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
@@ -453,6 +465,7 @@ private:
     std::set<Config> _dispatched;
     std::set<Config> _scheduled;
     std::map<Config, Result> _short;
+    std::vector<TransferObservation> _transfers;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
     std::vector<Result> _confirmed, _supersededImages;
