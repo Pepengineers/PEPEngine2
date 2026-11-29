@@ -17,6 +17,7 @@ struct ComparedField
 ComparedField CompareField(const std::string& key, const std::string& before, const std::string& after,
     FieldKind kind, bool bothRecorded);
 const char* ChangeLabel(Change change);
+bool IsPlacementDevice(std::string_view key);
 using Settings = std::map<std::string, std::string>;
 std::optional<double> Number(const std::string& text);
 const std::string& Value(const Settings& values, const std::string& key);

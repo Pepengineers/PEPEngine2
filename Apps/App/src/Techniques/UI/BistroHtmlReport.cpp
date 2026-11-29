@@ -151,6 +151,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
             heading(title);
             const auto write = [&](const std::string& key, const std::string& a, const std::string& b) {
                 const auto field = CompareField(key, a, b, kind, !single.empty() && !multi.empty());
+                if (kind == FieldKind::Placement && IsPlacementDevice(key) && field.Delta == Change::None) return;
                 row(field.Label, field.Before, field.After);
             };
             for (const auto& [key, value] : single) write(key, value, Value(multi, key));

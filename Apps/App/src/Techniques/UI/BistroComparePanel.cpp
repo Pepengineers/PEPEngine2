@@ -225,10 +225,17 @@ const char* ChangeLabel(Change change)
     return names[size_t(change)];
 }
 
+bool IsPlacementDevice(std::string_view key)
+{
+    return key == "Render.Post.Adapter" || key == "PresentDevice";
+}
+
 ComparedField CompareField(const std::string& key, const std::string& before, const std::string& after,
     FieldKind kind, bool bothRecorded)
 {
     ComparedField row{key, kind == FieldKind::Technique ? key : SettingLabel(key), {}, {}, Change::None};
+    if (kind == FieldKind::Placement && IsPlacementDevice(key))
+        row.Label = key == "PresentDevice" ? "Present GPU" : "Post GPU";
     if (kind == FieldKind::Technique)
         for (const auto& entry : BistroPlacement::Techniques)
             if (key == entry.Pass && entry.Quality) { row.Key = fs::path(entry.Quality).u8string(); break; }
@@ -241,7 +248,7 @@ ComparedField CompareField(const std::string& key, const std::string& before, co
     if (kind != FieldKind::Metric)
         row.Delta = SettingChange(row.Key, before, after, row.Before, row.After);
     if (kind == FieldKind::Placement && row.Delta != Change::None &&
-        (key.substr(key.rfind('.') + 1) == "Adapter" || (before.front() == '[' && after.front() == '[')))
+        (IsPlacementDevice(key) || key.substr(key.rfind('.') + 1) == "Adapter" || (before.front() == '[' && after.front() == '[')))
         row.Delta = Change::Moved;
     if (kind == FieldKind::Technique && bothRecorded && (before.empty() || after.empty()))
         row.Delta = before.empty() ? Change::Enabled : Change::Disabled;
@@ -645,6 +652,16 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             else if (key.find('.') == key.npos) placement.Fields[key] = value;
         }
         else ReadSetting(run.Settings, key, value);
+    }
+    for (auto& winner : run.Winners)
+    {
+        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
+        {
+            if (const auto& post = Value(result->Fields, "PostDevice"); !post.empty())
+                result->GpuSettings["Render.Post.Adapter"] = post;
+            if (const auto& present = Value(result->Fields, "PresentDevice"); !present.empty())
+                result->GpuSettings["PresentDevice"] = present;
+        }
     }
     for (const auto& trial : data.Trials)
     {
@@ -1980,8 +1997,7 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         {"p95 frame interval (ms)", timing(Single, "P95ms"), timing(Multi, "P95ms")},
         {"Output resolution", Value(Single.Fields, "Output"), Value(Multi.Fields, "Output")},
         {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
-        {"Reconstruction", reconstruction(Single), reconstruction(Multi)},
-        {"Post GPU", Value(Single.Fields, "PostDevice"), Value(Multi.Fields, "PostDevice")}
+        {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
     };
     if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
     {
@@ -1989,8 +2005,6 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         std::snprintf(label, sizeof(label), "Frames over %.2f ms (%%)", 1000. / targetFps);
         rows.insert(rows.begin() + 3, {label, timing(Single, "OverTargetPct"), timing(Multi, "OverTargetPct")});
     }
-    if (!Value(Single.Fields, "PresentDevice").empty() || !Value(Multi.Fields, "PresentDevice").empty())
-        rows.push_back({"Present GPU", Value(Single.Fields, "PresentDevice"), Value(Multi.Fields, "PresentDevice")});
     return rows;
 }
 
@@ -2037,10 +2051,6 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
             text += " / " + size + " internal";
         if (const auto& size = value(prefix + ".Output"); !size.empty())
             text += " / " + size + " output";
-        if (const auto& post = value(prefix + ".PostDevice"); !post.empty())
-            text += " / Post " + post;
-        if (const auto& present = value(prefix + ".PresentDevice"); !present.empty())
-            text += " / Present " + present;
         return text;
     };
     add("Stage leader", summary("Leader"));
@@ -2127,7 +2137,7 @@ void BistroComparePanel::DrawTechniques(const PlacementResult& single, const Pla
             const auto item = [&](const std::string& key, const std::string& before, const std::string& after) {
                 const auto row = CompareField(key, before, after, technique ? FieldKind::Technique : FieldKind::Placement,
                     technique ? bothHaveTechniques : bothHaveOwners);
-                if (!all && row.Delta == Change::None) return;
+                if (row.Delta == Change::None && (!all || (!technique && IsPlacementDevice(key)))) return;
                 ++rows;
                 ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
             };
