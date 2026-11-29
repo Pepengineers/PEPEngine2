@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <numeric>
 #include <optional>
+#include <shellapi.h>
 #include <tuple>
 
 namespace fs = std::filesystem;
@@ -794,6 +795,7 @@ void BistroComparePanel::Refresh()
             pass.CpuP95Ms = source.Cpu.Count ? source.Cpu.P95 : -1;
             pass.Mask = source.Mask;
             pass.AfterRender = source.Mode == BistroBenchmarkData::RunMode::Async;
+            pass.Partial = source.Partial;
             run.Passes.push_back(std::move(pass));
         }
         if (run.Mode == "Manual" && !run.Passes.empty())
@@ -2080,8 +2082,9 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     ImGui::TextWrapped("%s", run.MapName.c_str());
     ImGui::PopFont();
     const float compareWidth = ImGui::CalcTextSize("Compare passes").x + 2.f * ImGui::GetStyle().FramePadding.x;
+    const float exportWidth = ImGui::CalcTextSize("Export HTML").x + 2.f * ImGui::GetStyle().FramePadding.x;
     const float applyWidth = ImGui::CalcTextSize("Apply preset").x + 2.f * ImGui::GetStyle().FramePadding.x;
-    const float actionWidth = compareWidth +
+    const float actionWidth = compareWidth + exportWidth + ImGui::GetStyle().ItemSpacing.x +
         (preset.empty() ? 0.f : applyWidth + ImGui::GetStyle().ItemSpacing.x);
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (ImGui::GetItemRectMax().x + em < right - actionWidth)
@@ -2095,6 +2098,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         BistroPlot::ContinueRowIfFits(compareWidth);
     }
     const bool compare = ImGui::Button("Compare passes");
+    BistroPlot::ContinueRowIfFits(exportWidth);
+    const bool exportHtml = ImGui::Button("Export HTML");
     int measuredRun = index;
     int pass = showingSource ? source->second.second : run.DisplayPass();
     const Winner* winner = nullptr;
@@ -2147,6 +2152,32 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     const double target = showingSource ? 0. : run.Target();
     const bool hasTrace = selection.FrameCount > 0;
     if (pass >= 0) LoadPassDetails(selection);
+    const auto& measuredOutput = winner ? Value(winner->Fields, "Output") : Value(selection.Settings, "Render.Display.OutputResolution");
+    const auto& output = measuredOutput.empty() ? run.Output : measuredOutput;
+    if (exportHtml)
+    {
+        _exportRun = run.Id;
+        _exportPath.clear();
+        _exportError.clear();
+        try
+        {
+            // Results and the next launch run on the same thread, so export finishes before warmup.
+            _exportPath = ExportHtml(ResultsRoot() / "Exports", run, winner, selection, output, target);
+        }
+        catch (const std::exception& e) { _exportError = e.what(); }
+    }
+    if (_exportRun == run.Id)
+    {
+        if (!_exportPath.empty())
+        {
+            ImGui::TextWrapped("Exported to %s", _exportPath.u8string().c_str());
+            if (ImGui::Button("Open export folder"))
+                if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", _exportPath.parent_path().c_str(),
+                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                    _exportError = "Could not open the export folder.";
+        }
+        if (!_exportError.empty()) ImGui::TextWrapped("Export HTML: %s", _exportError.c_str());
+    }
     if (compare)
     {
         Select(_selected[0], measuredRun >= 0 ? measuredRun : index, pass);
@@ -2155,8 +2186,6 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         _showComparison = true;
     }
     const auto& outcome = run.FinalStatus.empty() ? run.StopReason : run.FinalStatus;
-    const auto& measuredOutput = winner ? Value(winner->Fields, "Output") : Value(selection.Settings, "Render.Display.OutputResolution");
-    const auto& output = measuredOutput.empty() ? run.Output : measuredOutput;
     bool first = true;
     const auto metadata = [&](const std::string& text, ImGuiCol color = ImGuiCol_TextDisabled) {
         if (text.empty()) return;

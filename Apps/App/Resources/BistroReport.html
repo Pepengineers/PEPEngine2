@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<link rel="icon" type="image/png">
 <title>Benchmark results · PEPEngine2</title>
 <style>
 :root {
@@ -16,7 +15,6 @@
 body { max-width:1120px; margin:0 auto; padding:0 24px 48px }
 .brand { display:flex; align-items:center; gap:16px; padding:22px 2px; color:var(--muted) }
 .brand b { font-size:1.18rem; color:var(--paper); border-right:1px solid var(--border); padding-right:16px }
-.brand img { width:40px; height:40px; margin-right:-8px }
 main { background:var(--panel); border:1px solid var(--border); border-radius:7px; padding:clamp(18px,4vw,44px) }
 header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap }
 h1 { margin:0; font-size:clamp(2rem,4vw,3.25rem); font-weight:600; line-height:1.12; letter-spacing:-.035em }
@@ -26,16 +24,12 @@ h2::after { content:""; height:1px; flex:1; background:var(--border) }
 h3 { font-size:1rem; font-weight:600 }
 p { margin:.55em 0; overflow-wrap:anywhere }
 .muted, figcaption, small { color:var(--muted) }
-nav { margin-top:22px }
-nav > span { display:block; margin-bottom:6px }
-button, .action { font:inherit; color:var(--paper); border:none; border-radius:4px; padding:7px 13px; background:var(--button); cursor:pointer; text-decoration:none }
-button:hover, .action:hover, summary:hover { background:#385648 }
-button:focus-visible, a:focus-visible, summary:focus-visible { outline:2px solid var(--lime); outline-offset:3px }
+button { font:inherit; color:var(--paper); border:none; border-radius:4px; padding:7px 13px; background:var(--button); cursor:pointer }
+button:hover, summary:hover { background:#385648 }
+button:focus-visible, summary:focus-visible { outline:2px solid var(--lime); outline-offset:3px }
 .switch { display:inline-flex; gap:1px; background:var(--ink); border-radius:4px; overflow:hidden }
 .switch button { border-radius:0; background:#121f1b }
 .switch button[aria-pressed="true"] { background:#416853; box-shadow:inset 0 -3px var(--lime) }
-.context { margin:1.2em 0 1em; font-size:1.1rem }
-.status { color:var(--muted); display:inline-block; margin-left:.6em }
 .metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:0 0 .8em }
 .metric { border:1px solid var(--border); border-radius:5px; padding:clamp(12px,2vw,24px) }
 .metric dd { font-size:clamp(2.3rem,5.5vw,4rem); font-weight:600; margin:.24em 0 0; color:var(--lime); line-height:1.12; letter-spacing:-.04em }
@@ -52,18 +46,12 @@ th, td { text-align:left; vertical-align:top; padding:.48em 1em; border-top:1px 
 th { font-weight:500 }
 thead { color:var(--muted); background:#16251f }
 .settings-table { min-width:31rem }
-.reconstruction :is(th,td):not(.number) { min-width:7em; overflow-wrap:break-word }
-.passes th:first-child { min-width:9em }
-.passes a, .files a { color:var(--mint) }
+.passes th:first-child { white-space:nowrap }
+.passes td:nth-child(2) { min-width:13em }
+.passes td:nth-child(3) { min-width:8em; overflow-wrap:normal }
+.passes tr.selected { background:#294238 }
+.passes tr.selected strong { color:var(--lime) }
 .number { min-width:4.5em; white-space:nowrap; text-align:right; font-variant-numeric:tabular-nums }
-.source-group { margin:.55em .8em }
-.source-group summary { overflow-wrap:anywhere }
-.filter { margin:.6em 1em }
-.changes-only tr.same, details:not(.changes-only) > .no-changes { display:none }
-.no-changes { margin:.5em 1em }
-.delta { margin-left:.4em; color:#a8cfeb; font-size:.9em; font-weight:600 }
-.delta.Raised { color:var(--mint) }
-.delta.Reduced { color:#f8c36e }
 figure { margin:1em 0; padding:16px; border:1px solid var(--border); border-radius:5px; background:var(--ink) }
 .plot-controls { --control-height:2.2rem; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px;
   align-items:start; position:relative; z-index:1; font-size:.88rem }
@@ -149,8 +137,6 @@ svg .target { stroke:var(--muted); stroke-dasharray:6 5 }
 svg polyline { fill:none; stroke:var(--mint); stroke-width:1.6; vector-effect:non-scaling-stroke }
 .route-axis { font-size:.85rem; color:var(--muted); text-align:center }
 figcaption { margin-top:.6em; font-size:.92rem }
-.files { list-style:none; padding:0 1em; line-height:1.8; overflow-wrap:anywhere }
-.files a { color:var(--mint) }
 @media (max-width:600px) {
   body { padding:0 10px 20px } main { padding:16px }
   .metrics { grid-template-columns:1fr }
@@ -162,33 +148,13 @@ figcaption { margin-top:.6em; font-size:.92rem }
 </style>
 </head>
 <body>
-<div class="brand"><img src="@@ENGINE_ICON@@" alt=""><b>Pepengine2</b> Benchmark results</div>
+<div class="brand"><b>Pepengine2</b> Bistro benchmark results</div>
 <main>
 <!--BENCHMARK-->
 </main>
 <script>
 "use strict";
-const views = document.querySelectorAll("button[data-view]");
-for (const tab of views) {
-  tab.onclick = () => {
-    for (const button of views) {
-      const active = button === tab;
-      button.setAttribute("aria-pressed", String(active));
-      document.getElementById(button.dataset.view).hidden = !active;
-    }
-  };
-}
-document.querySelector('a[href="#sources"]').onclick = () => { document.getElementById("sources").open = true; };
 document.title = document.querySelector("h1").textContent + " · Benchmark results · PEPEngine2";
-
-document.querySelector('link[rel="icon"]').href = document.querySelector(".brand img").src;
-for (const filter of document.querySelectorAll(".filter")) {
-  const buttons = [...filter.querySelectorAll("button")];
-  buttons.forEach((button, index) => button.onclick = () => {
-    filter.closest("details").classList.toggle("changes-only", index === 0);
-    buttons.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
-  });
-}
 
 for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-target]")].entries()) {
   const svg = chart.querySelector("svg");
@@ -259,6 +225,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   const routeField = field("Route");
   const lineFields = lines.map((line, i) => field(pair ? (i === 0 ? "A" : "B") : "Interval", line.role));
   const deltaField = pair ? field("B − A") : null;
+  const cpuField = !pair && lines[0].frames.some(frame => frame[2] >= 0) ? field("CPU scope") : null;
 
   function setPinned(state) {
     pinned = state;
@@ -372,7 +339,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     const unit = fps ? " FPS" : " ms";
     routeField.result.textContent = cursorTime.toFixed(3) + " s";
     inspected = lines.map((line, i) => {
-      const frame = cursorTime < line.frames[0][0] || cursorTime > line.frames.at(-1)[0] ?
+      const frame = pair && (cursorTime < line.frames[0][0] || cursorTime > line.frames.at(-1)[0]) ?
         null : line.frames[nearest(line.frames, cursorTime)];
       if (!pair) lineFields[i].term.textContent = fps ? "Rate" : "Interval";
       if (frame) {
@@ -386,6 +353,10 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     if (deltaField) {
       const delta = comparable && inspected.every(Boolean) ? value(inspected[1]) - value(inspected[0]) : null;
       deltaField.result.textContent = delta === null ? "—" : (delta >= 0 ? "+" : "") + delta.toFixed(3) + unit;
+    }
+    if (cpuField) {
+      const cpu = inspected[0]?.[2];
+      cpuField.result.textContent = cpu >= 0 ? cpu.toFixed(3) + " ms" : "—";
     }
     if (pinned) renderDetails();
   }

@@ -44,7 +44,7 @@ class BistroComparePanel
         unsigned Mask;
         double CpuMeanMs, CpuP95Ms;
         Values Settings;
-        bool AfterRender;
+        bool AfterRender, Partial;
     };
     struct PlacementResult
     {
@@ -178,6 +178,8 @@ class BistroComparePanel
     static void DrawTechniques(const PlacementResult& before, const PlacementResult& after,
         const char* title, const char* left, const char* right);
     void DrawRun(int index, std::filesystem::path& pendingPreset);
+    std::filesystem::path ExportHtml(const std::filesystem::path& directory, const Run& run,
+        const Winner* winner, const Selection& selected, const std::string& output, double target);
     void DrawReusedWindows(const Run& run);
     bool MatchesHistoryFilters(const Run& run) const;
     int DrawRunList(bool compact);
@@ -199,4 +201,6 @@ class BistroComparePanel
     size_t _traceRowsRead = 0;
     std::filesystem::path _latestCompleted;
     std::string _notice;
+    std::filesystem::path _exportPath;
+    std::string _exportRun, _exportError;
 };
