@@ -376,6 +376,7 @@ private:
     void QueueQualityAlternative(Config settings, const std::string& source);
     bool HasQueuedProbes() const { return !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
     void EstimateTransfers(Trial& trial);
+    void EstimateTransfers(Trial& trial, bool asyncQueues);
     bool CanRunDeferredProbe(const Trial& trial) const;
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
@@ -488,11 +489,14 @@ private:
     struct TransferTraffic;
     TransferTraffic DescribeTraffic(const Config& config, Size render, std::optional<int> present) const;
     std::map<TransferPath, std::vector<TransferSample>> _transferPaths;
+    std::map<std::pair<TransferPath, JointPacket>, TransferSample> _nativeTransferPaths;
     std::map<std::tuple<TransferPath, TransferPath, JointPacket, JointPacket>, JointSample> _jointTransfers;
     std::map<std::tuple<int, int, int>, Size> _transferRenderSizes;
     std::map<int, int> _presentOwners;
     BistroRender::QueueSubmission* _transferSubmissions = nullptr;
     BistroBenchmarkData::RunJournal* _transferJournal = nullptr;
+    const IConsoleVariable* _transferAsyncQueues = nullptr;
+    bool _calibratedAsyncQueues = false;
     Size _customCloudPicture{};
     std::optional<unsigned> _minTransferLights;
     std::optional<uint64_t> _minWaterPayload;

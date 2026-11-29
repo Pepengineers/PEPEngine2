@@ -182,6 +182,7 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
 {
     _adapters = std::move(adapters);
     _transferJournal = &journal;
+    _transferAsyncQueues = &console.FindConsoleVariable(L"Render.Queues.AsyncEnabled");
     _customCloudPicture = {console.FindConsoleVariable(L"Render.CloudPicture.Width").GetUInt(),
         console.FindConsoleVariable(L"Render.CloudPicture.Height").GetUInt()};
     _remote = remote;

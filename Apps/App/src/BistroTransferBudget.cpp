@@ -112,6 +112,9 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         return;
     }
     _transferSubmissions = &submissions;
+    _calibratedAsyncQueues = _transferAsyncQueues->GetBool();
+    const auto mainCopyQueue = _calibratedAsyncQueues ? Queue::Copy : Queue::Direct;
+    journal.Config("TransferCalibration.MainGraphQueueMode", _calibratedAsyncQueues ? "async" : "single DIRECT");
     const auto start = Clock::now();
     const auto device = [](int index) { return index < 0 ? Id(0) : Id(index + 1); };
     std::vector<int> gpu{-1};
@@ -173,53 +176,58 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         return {};
     };
 
-    // Give the implemented joint layout a chance before exhausting the larger directional classes.
-    if (gpu.size() == 3)
+    struct NativeStream
     {
-        auto ao = GetAmbientOcclusionSettings(QualityValue(AO, High));
-        ao.Enabled = true;
+        TransferPath Path;
+        JointPacket Kind;
+        const char* Name;
+        Stream Request;
+    };
+    auto ao = GetAmbientOcclusionSettings(QualityValue(AO, High));
+    ao.Enabled = true;
+    const auto aoPackets = AOTransferShapes(ao, _output, false);
+    const auto withEdges = AOTransferShapes(ao, _output, true).Result;
+    const auto depth = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, _output.first, _output.second, 1, 1);
+    const auto nativeStreams = [&](int owner) {
+        const auto remote = device(owner);
+        std::vector<NativeStream> streams{
+            {{-1, owner}, JointPacket::WboitDepth, "WBOIT depth", {0, remote, Queue::Direct, Queue::Copy, {depth}}},
+            {{owner, -1}, JointPacket::WboitLayer, "WBOIT layer", {remote, 0, Queue::Direct, Queue::Direct, {shapes[2]}}}};
         if (BistroRender::SceneAO::SupportsRemote(ao, _aoDepthNormals))
         {
-            const auto aoPackets = AOTransferShapes(ao, _output, false);
-            const auto withEdges = AOTransferShapes(ao, _output, true).Result;
-            const auto wboit = [&](int owner) {
-                return std::array{
-                    Stream{0, device(owner), Queue::Direct, Queue::Copy, {CD3DX12_RESOURCE_DESC::Tex2D(
-                        DXGI_FORMAT_R32_TYPELESS, _output.first, _output.second, 1, 1)}},
-                    Stream{device(owner), 0, Queue::Direct, Queue::Direct, {shapes[2]}}};
-            };
-            for (const bool aoFirst : {true, false})
-            {
-                const auto aoOwner = gpu[aoFirst ? 1 : 2], wboitOwner = gpu[aoFirst ? 2 : 1];
-                const auto wboitStreams = wboit(wboitOwner);
-                const std::array aoStreams{
-                    Stream{0, device(aoOwner), Queue::Copy, Queue::Compute, aoPackets.Input},
-                    Stream{device(aoOwner), 0, Queue::Compute, Queue::Copy, aoPackets.Result},
-                    Stream{device(aoOwner), 0, Queue::Compute, Queue::Copy, withEdges}};
-                constexpr std::array aoNames{"AO input", "AO result", "AO result with edges"};
-                constexpr std::array aoKinds{JointPacket::AOInput, JointPacket::AOResult, JointPacket::AOResultWithEdges};
-                constexpr std::array wboitNames{"WBOIT depth", "WBOIT layer"};
-                constexpr std::array wboitKinds{JointPacket::WboitDepth, JointPacket::WboitLayer};
-                for (size_t i = 0; i < (ao.Implementation == 2 ? 3u : 2u); ++i)
-                    for (size_t j = 0; j < wboitStreams.size(); ++j)
-                    {
-                        const TransferPath a = i == 0 ? TransferPath{-1, aoOwner} : TransferPath{aoOwner, -1};
-                        const TransferPath b = j == 0 ? TransferPath{-1, wboitOwner} : TransferPath{wboitOwner, -1};
-                        const auto aoLabel = PathName(a, _adapters) + " " + aoNames[i];
-                        const auto wboitLabel = PathName(b, _adapters) + " " + wboitNames[j];
-                        const auto label = aoFirst ? aoLabel + " + " + wboitLabel : wboitLabel + " + " + aoLabel;
-                        const auto& first = aoFirst ? aoStreams[i] : wboitStreams[j];
-                        const auto& second = aoFirst ? wboitStreams[j] : aoStreams[i];
-                        if (const auto sample = measure(label, first, &second))
-                        {
-                            const auto key = aoFirst ? std::tuple{a, b, aoKinds[i], wboitKinds[j]} :
-                                std::tuple{b, a, wboitKinds[j], aoKinds[i]};
-                            _jointTransfers.emplace(key, JointSample{sample->Bytes, sample->TotalMBps});
-                        }
-                    }
-            }
+            streams.push_back({{-1, owner}, JointPacket::AOInput, "AO input", {0, remote, mainCopyQueue, Queue::Compute, aoPackets.Input}});
+            streams.push_back({{owner, -1}, JointPacket::AOResult, "AO result", {remote, 0, Queue::Compute, mainCopyQueue, aoPackets.Result}});
+            if (ao.Implementation == 2)
+                streams.push_back({{owner, -1}, JointPacket::AOResultWithEdges, "AO result with edges",
+                    {remote, 0, Queue::Compute, mainCopyQueue, withEdges}});
         }
-    }
+        return streams;
+    };
+    const auto streamName = [&](const NativeStream& stream) { return PathName(stream.Path, _adapters) + " " + stream.Name; };
+    const auto peer1 = nativeStreams(gpu[1]);
+    const auto peer2 = gpu.size() == 3 ? nativeStreams(gpu[2]) : std::vector<NativeStream>{};
+    if (!peer2.empty() && !_calibratedAsyncQueues)
+        journal.Config("TransferCalibration.JointStatus", "uncovered: single DIRECT main graph");
+    if (_calibratedAsyncQueues)
+        for (const auto& first : peer1)
+            for (const auto& second : peer2)
+            {
+                // Two streams only, one AO and one WBOIT. These use separate GPU0 queues.
+                const auto aoStream = [](JointPacket kind) {
+                    return kind == JointPacket::AOInput || kind == JointPacket::AOResult || kind == JointPacket::AOResultWithEdges;
+                };
+                if (aoStream(first.Kind) == aoStream(second.Kind)) continue;
+                const auto label = streamName(first) + " + " + streamName(second);
+                if (const auto sample = measure(label, first.Request, &second.Request))
+                    _jointTransfers.emplace(std::tuple{first.Path, second.Path, first.Kind, second.Kind},
+                        JointSample{sample->Bytes, sample->TotalMBps});
+            }
+
+    for (const auto* peer : {&peer1, &peer2})
+        for (const auto& stream : *peer)
+            if (const auto sample = measure(streamName(stream) + " / native", stream.Request, nullptr))
+                _nativeTransferPaths.emplace(std::pair{stream.Path, stream.Kind},
+                    TransferSample{sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
     for (const auto& shape : shapes)
         for (int from : gpu)
             for (int to : gpu)
@@ -238,11 +246,11 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
     journal.Config("TransferCalibration.Bundle", "16 bytes/pixel packed representative of an AO or Post input bundle. Its throughput covers the size class; delivery time is for the calibration texture.");
     journal.Config("TransferCalibration.Queues",
-        "Directional size classes use COPY/COPY. Joint samples use the native AO and WBOIT packets and their export/import queues, one publication per flow per round.");
+        "Generic directional size classes use COPY/COPY and are advisory. Native directional samples use effective AO and WBOIT queues. Joint samples cover the async graph at one publication per flow per round.");
     if (!_jointTransfers.empty())
         journal.Config("TransferCalibration.JointReference",
             "The modeled reference keeps the GPU1 flow at target FPS and adds the GPU2 flow at the same publication cadence. Candidate estimates use the search stage's measured anchor layout.");
-    journal.Config("TransferCalibration.Status", _transferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
+    journal.Config("TransferCalibration.Status", _transferPaths.empty() && _nativeTransferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
 }
 
 void Search::ObserveTransferLayout(const Trial& trial, Size render, int presentOwner)
@@ -720,6 +728,11 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
 
 void Search::EstimateTransfers(Trial& trial)
 {
+    if (_transferAsyncQueues) EstimateTransfers(trial, _transferAsyncQueues->GetBool());
+}
+
+void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
+{
     if (!_transferAnchor || !_transferJournal) return;
     trial.HasTransferEstimate = true;
     auto& journal = *_transferJournal;
@@ -745,6 +758,7 @@ void Search::EstimateTransfers(Trial& trial)
         }
         return result.tellp() > 0 ? result.str() : std::string("GPU0");
     };
+    report("MainGraphQueueMode", asyncQueues ? "async" : "single DIRECT");
     report("AnchorLayout", layout(_transferAnchor->Settings));
     report("CandidateLayout", layout(trial.Settings));
     if (!_transferSubmissions)
@@ -794,17 +808,24 @@ void Search::EstimateTransfers(Trial& trial)
         report("ReflectionFreshnessMs", RunJournal::Number(ProbeFreshness::ToleranceMs[_profile]));
     }
     candidate.Unknown.insert(base.Unknown.begin(), base.Unknown.end());
-    std::optional<TransferLimit> limit;
-    const auto check = [&](std::string path, double capacity, double occupied, double demand) {
+    std::optional<TransferLimit> limit, advisoryLimit;
+    const auto check = [&](std::string path, double capacity, double occupied, double demand, bool confirmed = true) {
         const double addition = demand - occupied;
         if (addition <= 0) return;
         TransferLimit lane{std::move(path), capacity, occupied, addition};
-        if (!limit || std::pair{lane.Excess(), lane.Addition - lane.Remaining()} >
-                      std::pair{limit->Excess(), limit->Addition - limit->Remaining()}) limit = std::move(lane);
+        auto& result = confirmed ? limit : advisoryLimit;
+        if (!result || std::pair{lane.Excess(), lane.Addition - lane.Remaining()} >
+                       std::pair{result->Excess(), result->Addition - result->Remaining()}) result = std::move(lane);
     };
     const auto flow = [](const TransferTraffic& traffic, TransferPath path) {
         const auto it = traffic.Flows.find(path);
         return it == traffic.Flows.end() ? TransferTraffic::Flow{} : it->second;
+    };
+    const bool sameQueueMode = asyncQueues == _calibratedAsyncQueues;
+    const auto nativeSample = [&](TransferPath path, uint64_t bytes) -> const TransferSample* {
+        if (!sameQueueMode || render != _output) return nullptr;
+        const auto measured = _nativeTransferPaths.find({path, flow(candidate, path).Packet});
+        return measured != _nativeTransferPaths.end() && measured->second.Bytes == bytes ? &measured->second : nullptr;
     };
     for (const auto& [path, optional] : candidate.AdditionalPossibleMBps)
         report(PathName(path, _adapters) + ".EstimatedMaximumMBps", RunJournal::Number(flow(candidate, path).MBps + optional));
@@ -851,14 +872,23 @@ void Search::EstimateTransfers(Trial& trial)
         report(name + ".EstimatedMBps", RunJournal::Number(demand.MBps));
         report(name + ".EstimatedDeltaMBps", RunJournal::Number(demand.MBps - occupied));
         if (!demand.MBps) continue;
-        const auto measured = _transferPaths.find(path);
-        if (measured == _transferPaths.end()) { candidate.Unknown.insert("calibration " + name); continue; }
-        if (const auto capacity = measuredCapacity(measured->second, demand.PacketBytes, name))
+        if (const auto sample = nativeSample(path, demand.PacketBytes))
         {
             hasKnownFlow = true;
+            report(name + ".CapacitySampleBytes", std::to_string(sample->Bytes));
+            report(name + ".EstimatedAvailableMBps", RunJournal::Number((std::max)(0., sample->MBps - occupied)));
+            report(name + ".CapacityModel", "native directional AO/WBOIT packet with matching queues");
+            check(name, sample->MBps, occupied, demand.MBps);
+            continue;
+        }
+        candidate.Unknown.insert("native directional capacity for " + name);
+        const auto measured = _transferPaths.find(path);
+        if (measured == _transferPaths.end()) continue;
+        if (const auto capacity = measuredCapacity(measured->second, demand.PacketBytes, name))
+        {
             report(name + ".EstimatedAvailableMBps", RunJournal::Number((std::max)(0., *capacity - occupied)));
-            report(name + ".CapacityModel", "directional COPY/COPY calibration by payload class");
-            check(name, *capacity, occupied, demand.MBps);
+            report(name + ".CapacityModel", "advisory COPY/COPY size class, native packet or queues unconfirmed");
+            check(name, *capacity, occupied, demand.MBps, false);
         }
     }
     if (_adapters.size() > 1)
@@ -875,6 +905,12 @@ void Search::EstimateTransfers(Trial& trial)
                 const auto x = flow(candidate, a), y = flow(candidate, b);
                 if (!x.MBps || !y.MBps) continue;
                 const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
+                if (!asyncQueues || !sameQueueMode)
+                {
+                    report(name + ".CapacityModel", "uncovered joint capacity for the effective main graph queues");
+                    candidate.Unknown.insert("joint queue configuration for " + name);
+                    continue;
+                }
                 const auto measured = _jointTransfers.find({a, b, x.Packet, y.Packet});
                 const bool sameCadence = std::abs(x.MBps / x.PacketBytes - y.MBps / y.PacketBytes) <= 1e-9 * fps / BytesPerMB;
                 if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
@@ -898,24 +934,26 @@ void Search::EstimateTransfers(Trial& trial)
             }
     }
     const bool overBandwidth = limit && limit->Excess() > 0;
-    if (limit)
+    if (const auto& reportedLimit = limit ? limit : advisoryLimit)
     {
-        report("LimitingPath", limit->Path);
+        report("LimitingPath", reportedLimit->Path);
+        report("LimitingPathEvidence", limit ? "matched transport" : "advisory COPY/COPY size class");
         const auto amounts = [&](std::string name, double mbps) {
             report(name + "MBps", RunJournal::Number(mbps));
             report(name + "MBPerTargetFrame", RunJournal::Number(mbps / fps));
         };
-        amounts("EstimatedCapacity", limit->Capacity);
-        amounts("EstimatedAnchor", limit->Occupied);
-        amounts("EstimatedAvailable", limit->Remaining());
-        amounts("EstimatedAddition", limit->Addition);
-        amounts("EstimatedExcess", limit->Excess());
+        amounts("EstimatedCapacity", reportedLimit->Capacity);
+        amounts("EstimatedAnchor", reportedLimit->Occupied);
+        amounts("EstimatedAvailable", reportedLimit->Remaining());
+        amounts("EstimatedAddition", reportedLimit->Addition);
+        amounts("EstimatedExcess", reportedLimit->Excess());
     }
     else if (hasKnownFlow || candidate.Unknown.empty())
         report("EstimatedAdditionMBps", "0");
 
     struct Delivery { double Estimate, MeasuredFloor; };
     const auto delivery = [&](TransferPath path, uint64_t bytes) -> std::optional<Delivery> {
+        if (const auto sample = nativeSample(path, bytes)) return Delivery{sample->DeliveryMs, sample->DeliveryMs};
         const auto found = _transferPaths.find(path);
         if (found == _transferPaths.end()) return {};
         const auto& samples = found->second;
@@ -925,7 +963,7 @@ void Search::EstimateTransfers(Trial& trial)
         if (classSample == samples.end() || classSample->Bytes != *packetClass) return {};
         const auto sample = SampleFor(samples, bytes);
         if (sample == samples.end()) return {};
-        if (bytes == sample->Bytes) return Delivery{sample->DeliveryMs, sample->DeliveryMs};
+        if (bytes == sample->Bytes) return Delivery{sample->DeliveryMs, 0.};
         if (sample == samples.begin()) return Delivery{sample->DeliveryMs * bytes / sample->Bytes, 0.};
         const auto& lower = *std::prev(sample);
         const double weight = double(bytes - lower.Bytes) / (sample->Bytes - lower.Bytes);
@@ -955,8 +993,9 @@ void Search::EstimateTransfers(Trial& trial)
             }
         }
         const auto prefix = chain.Name + ".";
-        if (chain.Reflection)
-            report(prefix + "DeliveryModel", "advisory: COPY/COPY packed texture sample; reflection exports and imports mipped faces on DIRECT");
+        report(prefix + "DeliveryModel", chain.Reflection
+            ? "advisory: COPY/COPY packed texture sample; reflection exports and imports mipped faces on DIRECT"
+            : "matching native packet where measured; generic COPY/COPY delivery is advisory");
         report(prefix + "PayloadMB", RunJournal::Number(bytes / BytesPerMB));
         if (ms > 0) report(prefix + (complete ? "EstimatedDeliveryMs" : "EstimatedKnownDeliveryMs"), RunJournal::Number(ms));
         report(prefix + "AvailableMs", chain.DeadlineMs ? RunJournal::Number(*chain.DeadlineMs) : "source-to-consumer window unknown");
