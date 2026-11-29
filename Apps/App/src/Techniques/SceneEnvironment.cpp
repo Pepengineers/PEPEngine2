@@ -643,6 +643,37 @@ D3D12_RESOURCE_DESC SceneEnvironment::CloudTransferShape(UINT width, UINT height
 	    (height * budget.Numerator + budget.Denominator - 1) / budget.Denominator, 1, 1);
 }
 
+std::optional<SceneEnvironment::AtmospherePayloads> SceneEnvironment::BenchmarkAtmospherePayloads() const
+{
+	if (_resources.Sky.Source != SkySource::SkyAtmosphere || !_environment._luts[2]->IsInitialized()) return {};
+	const auto payload = [&](D3D12_RESOURCE_DESC shape) {
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+		UINT rows = 0;
+		UINT64 rowBytes = 0;
+		_resources.Device->GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &footprint, &rows, &rowBytes, nullptr);
+		return rowBytes * rows * footprint.Footprint.Depth;
+	};
+	AtmospherePayloads result{};
+	for (UINT tier = 1; tier <= result.size(); ++tier)
+	{
+		const auto settings = ResolveSkyAtmosphereSettings(_resources.Sky.Atmosphere, tier);
+		auto& sizes = result[tier - 1];
+		auto view = _environment._luts[2]->GetResource()->D3DResource->GetDesc();
+		view.Width = settings.SkyViewWidth;
+		view.Height = settings.SkyViewHeight;
+		sizes[0] = payload(view);
+		for (UINT lut : {3u, 4u})
+		{
+			auto shape = _environment._luts[lut]->GetResource()->D3DResource->GetDesc();
+			shape.Width = settings.AerialWidth;
+			shape.Height = settings.AerialHeight;
+			shape.DepthOrArraySize = UINT16(settings.AerialDepth);
+			sizes[1] += payload(shape);
+		}
+	}
+	return result;
+}
+
 SceneEnvironment::SceneEnvironment(GDX12DeviceResources& r, RenderPipelineCommonData& c)
     : _resources(r), _common(c), _cloud(std::make_unique<VolumetricClouds>(r)), _skyViewSampling(r.FrameConstants.size())
 {
@@ -950,6 +981,7 @@ void SceneEnvironment::Build(Executor& primary, uint64_t frameNumber, double clo
 		e._resolvedIBL = ibl;
 	}
 	const bool atmosphereActive = state.Source == SkySource::SkyAtmosphere;
+	_benchmarkAtmosphereUpdates = {atmosphereActive && viewChanged, atmosphereActive && aerialChanged};
 	const auto cloudQuality = atmosphereActive ? GDX12CloudComponent::GetActiveQuality() : 0u;
 	const bool remoteSkyView = PrepareAtmosphere(primary, frameNumber, atmosphereActive,
 	    state.Revision, viewChanged);

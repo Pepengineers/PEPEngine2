@@ -27,6 +27,11 @@ AutoConsoleVariable<bool> LindenResponseOnSecondary(L"Render.Wind.LindenResponse
 // ECS wind owners count upward from one. Reserve the last ID for the scene mesh.
 constexpr uint64_t LindenWindOwner = UINT64_MAX;
 
+constexpr uint64_t WindGridBytes(UINT resolution)
+{
+	return uint64_t(resolution) * resolution * sizeof(XMFLOAT4);
+}
+
 bool IsDeviceLoss(HRESULT code)
 {
 	return code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET ||
@@ -218,7 +223,7 @@ struct SceneGrass::RemoteWind
 			const auto& field = Solver->_wind.at(entry.first);
 			const auto mesh = response && entry.first == LindenWindOwner ? CrownMesh : nullptr;
 			const uint64_t size = mesh ? mesh->Fragments.size() * sizeof(FragmentPose) :
-			    uint64_t(field.Resolution) * field.Resolution * sizeof(XMFLOAT4);
+			    WindGridBytes(field.Resolution);
 			frame.Fields.push_back({primary._wind.at(entry.first), bytes, size, mesh});
 			const auto addCopy = [&](auto& buffer)
 			{
@@ -512,6 +517,36 @@ void SceneGrass::Prepare(RenderPipelineContext& c, float dt, Executor& primary,
 Id SceneGrass::WindExecutionDevice() const
 {
 	return _remoteWind && _remoteWind->Current && _remoteWind->Current->Ready ? _remoteWind->Device : 0;
+}
+
+std::array<uint64_t, 4> SceneGrass::BenchmarkWindPayload(bool grassEnabled) const
+{
+	std::set<uint64_t> bistroFields;
+	if (grassEnabled)
+		for (size_t i = 0; i < _scene._scenes->GetWorldCount(); ++i)
+			_scene._scenes->GetWorld(i)->GetECS().ForEach<WindFieldComponent>([&](Entity, const WindFieldComponent& field) {
+				if (field.UseBistroWindClock) bistroFields.insert(field._renderOwner);
+			});
+
+	std::array<uint64_t, 4> bytes{};
+	constexpr auto grids = std::tuple_size_v<GDX12GrassRenderer::VelocityBuffers>;
+	for (const auto& field : _scene._wind)
+	{
+		if (!_gpu->_wind.count(field.Id)) continue;
+		const bool linden = field.Id == LindenWindOwner;
+		// Moving the Bistro wind switches its generated fields to ProjectedGrid. Authored fields keep their algorithm.
+		if (linden ? LindenResponseOnSecondary.GetValue() :
+		    !grassEnabled || (field.Implementation != GDX12WindImplementation::ProjectedGrid && !bistroFields.count(field.Id)))
+			continue;
+		for (size_t quality = 0; quality < bytes.size(); ++quality)
+			bytes[quality] += grids * WindGridBytes(ResolveWindSettings(field, int(quality + 1)).GridResolution);
+	}
+	return bytes;
+}
+
+bool SceneGrass::BenchmarkWindCadenceUnknown() const
+{
+	return LindenResponseOnSecondary.GetValue() && _gpu->_wind.count(LindenWindOwner);
 }
 
 void SceneGrass::AppendWindImport(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work)

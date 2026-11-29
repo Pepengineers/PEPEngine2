@@ -534,8 +534,16 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
     ObservePlacement(pipeline);
     if (_calibrating && _multiGPU)
     {
-        const auto [lights, waterPayload] = pipeline.BenchmarkTransferScene();
-        _placementSearch.ObserveTransferScene(lights, waterPayload);
+        for (const bool ownerDraw : {false, true})
+        {
+            const auto [snapshots, interaction, depth] = pipeline.BenchmarkParticleTransfer(ownerDraw);
+            _placementSearch.ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth);
+        }
+        const auto [lights, waterPayload, transparency, wind, windCadenceUnknown, atmosphere, sun] = pipeline.BenchmarkTransferScene();
+        _placementSearch.ObserveTransferScene(lights, waterPayload, transparency, wind, windCadenceUnknown, atmosphere, sun);
+        if (!_placementSearch.HasTransferAtmosphere())
+            if (const auto payloads = pipeline.BenchmarkAtmospherePayloads())
+                _placementSearch.SetTransferAtmosphere(*payloads);
     }
     if (!_manualPlacement)
     {

@@ -19,6 +19,13 @@ public:
     void BeginSimulation(GDX12ParticleInteractionField, GDX12Texture* depth, Executor&, Id device, float worldRate, bool ownerDraw);
     Id ExecutionDevice() const;
     bool BenchmarkReady() const;
+    struct TransferPayload
+    {
+        std::array<uint64_t, 4> Snapshots{};
+        uint64_t Interaction = 0;
+        bool DepthCamera = false;
+    };
+    TransferPayload BenchmarkTransferPayload(bool ownerDraw) const;
     void PreserveConsumedBursts(const GDX12ParticleSimulation&);
     void PauseIndependentClock();
     void AddExchanges(const Schedule&, std::vector<PacketWait>&, std::vector<Executor::PacketExchange>&);

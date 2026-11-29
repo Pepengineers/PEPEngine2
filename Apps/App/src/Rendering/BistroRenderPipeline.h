@@ -121,8 +121,14 @@ class BistroRenderPipeline final : public IRenderPipeline
 	auto BenchmarkTransferBytes() const { return _post->BenchmarkTransferBytes(); }
 	auto BenchmarkTransferScene() const
 	{
-		return std::pair{_lighting->BenchmarkLightCount(), _lighting->Water().DisplayPayloadBytes()};
+		const auto& wind = _geometry->Grass();
+		return std::tuple{_lighting->BenchmarkLightCount(), _lighting->Water().DisplayPayloadBytes(),
+			_lighting->Transparency().BenchmarkRequestedTransfers(BenchmarkSlot()),
+			std::array{wind.BenchmarkWindPayload(false), wind.BenchmarkWindPayload(true)},
+			wind.BenchmarkWindCadenceUnknown(), _environment->BenchmarkAtmosphereUpdates(), _lighting->BenchmarkSunCascades()};
 	}
+	auto BenchmarkAtmospherePayloads() const { return _environment->BenchmarkAtmospherePayloads(); }
+	auto BenchmarkParticleTransfer(bool ownerDraw) const { return _lighting->Particles().BenchmarkTransferPayload(ownerDraw); }
 	auto BenchmarkPostEffects() const { return _post->BenchmarkPostEffects(); }
 	void PauseIndependentClocks();
 

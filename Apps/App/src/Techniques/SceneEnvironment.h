@@ -3,6 +3,7 @@
 #include "Graph/RenderGraphExecutor.h"
 #include "Engine.RendererDX12/RenderPasses/GDX12EnvironmentIBLPass.h"
 #include "Engine.RendererDX12/RenderPasses/GDX12CloudComponent.h"
+#include "Engine.RendererDX12/GDX12Quality.h"
 #include <functional>
 #include <optional>
 
@@ -20,6 +21,9 @@ class SceneEnvironment
     void ResetClouds();
     Id BenchmarkCloudsOwner() const;
     static D3D12_RESOURCE_DESC CloudTransferShape(UINT width, UINT height, unsigned quality);
+    using AtmospherePayloads = std::array<std::array<uint64_t, 2>, size_t(GDX12LegacyQuality::High)>;
+    std::optional<AtmospherePayloads> BenchmarkAtmospherePayloads() const;
+    const auto& BenchmarkAtmosphereUpdates() const { return _benchmarkAtmosphereUpdates; }
     D3D12_GPU_DESCRIPTOR_HANDLE AddCloudReads(Graph&, std::vector<ID3D12Resource*>&, std::vector<Access>&);
     void Resize()
     {
@@ -83,6 +87,7 @@ class SceneEnvironment
     GDX12SkyConstants _mediumConstants{}, _multipleConstants{}, _captureConstants{}, _viewConstants{}, _aerialConstants{};
     Matrix _aerialViewProjection = Matrix::Identity;
     bool _atmosphereReady = false;
+    std::array<bool, 2> _benchmarkAtmosphereUpdates{};
     std::unique_ptr<RemoteAtmosphere> _remoteSkyView, _remoteAerial;
     std::vector<std::unique_ptr<GDX12UploadBuffer<SkyViewConstants>>> _skyViewSampling;
     int _failedSkyViewAdapter = -1, _failedAerialAdapter = -1;

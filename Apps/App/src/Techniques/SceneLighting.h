@@ -22,6 +22,7 @@ class SceneLighting
 	void RetireShadowSkinInputs(UINT slot);
 	Id AOExecutionDevice() const { return _frames.at(_slot).AO->ExecutionDevice(); }
 	UINT BenchmarkLightCount() const { return _frames.at(_slot).LightCount; }
+	std::array<unsigned, 2> BenchmarkSunCascades() const;
 	std::optional<Executor::PacketExchange> AOExchange(const Schedule& schedule)
 	{
 		return _frames.at(_slot).AO->Exchange(schedule, _aoHistory);

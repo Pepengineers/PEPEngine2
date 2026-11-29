@@ -5,6 +5,7 @@
 #include "SceneParticles.h"
 #include "Techniques/Water/SceneWater.h"
 #include "Engine.RendererDX12/RenderPasses/GDX12WBOITCompositionPass.h"
+#include <array>
 
 namespace BistroRender
 {
@@ -16,6 +17,8 @@ class SceneTransparency
 	Id RequestedOwner(const std::shared_ptr<QueueSubmission>&, UINT slot);
 	Id Begin(const std::shared_ptr<QueueSubmission>&, UINT slot, uint64_t frame, Id owner);
 	Id BenchmarkExecutionDevice() const;
+	// Particle off/on, each with depth export and layer import.
+	std::array<std::array<bool, 2>, 2> BenchmarkRequestedTransfers(UINT slot) const;
 	void PrepareOpaqueDepth(Graph&, std::vector<ID3D12Resource*>&, UINT slot, GDX12Texture*);
 	void AddExchange(const Schedule&, std::vector<Executor::PacketExchange>&);
 	void Submitted(const std::vector<CompletionToken>&);

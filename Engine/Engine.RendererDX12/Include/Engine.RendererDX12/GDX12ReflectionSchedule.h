@@ -19,6 +19,16 @@ namespace GDX12ReflectionSchedule
         return frequency;
     }
 
+    inline int ActiveDeliveryMode(int requested, Frequency frequency, bool bootstrapping)
+    {
+        return bootstrapping || frequency <= Frequency::Low ? 0 : requested;
+    }
+
+    inline unsigned DeliveryMask(unsigned pending, int mode)
+    {
+        return mode == 2 ? pending & (0u - pending) : pending;
+    }
+
     class SceneBudget
     {
     public:

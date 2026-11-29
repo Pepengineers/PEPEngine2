@@ -3,6 +3,7 @@
 #include "BistroPlacementMetrics.h"
 #include "Engine.Core/ConsoleModule.h"
 #include "Engine.RendererDX12/GDX12ReflectionSchedule.h"
+#include "Engine.RendererDX12/GDX12Quality.h"
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
 #include <cstdint>
 #include <array>
@@ -244,7 +245,14 @@ public:
     void LinkBaseline(const std::vector<ReferenceSeed>& references);
     void CalibrateTransfers(BistroRender::QueueSubmission& submissions, std::chrono::steady_clock::time_point deadline);
     void ObserveTransferLayout(const Trial& trial, Size render, int presentOwner);
-    void ObserveTransferScene(unsigned lights, uint64_t waterPayload);
+    using AtmospherePayloads = std::array<std::array<uint64_t, 2>, size_t(GDX12LegacyQuality::High)>;
+    void ObserveTransferScene(unsigned lights, uint64_t waterPayload,
+        const std::array<std::array<bool, 2>, 2>& transparency,
+        const std::array<std::array<uint64_t, 4>, 2>& wind, bool windCadenceUnknown,
+        const std::array<bool, 2>& atmosphereUpdates, const std::array<unsigned, 2>& sunCascades);
+    void SetTransferAtmosphere(AtmospherePayloads payloads) { _atmospherePayloads = payloads; }
+    bool HasTransferAtmosphere() const { return _atmospherePayloads.has_value(); }
+    void ObserveParticleTransfer(bool ownerDraw, const std::array<uint64_t, 4>& snapshots, uint64_t interaction, bool depth);
     std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
         bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
@@ -478,6 +486,21 @@ private:
     Size _customCloudPicture{};
     std::optional<unsigned> _minTransferLights;
     std::optional<uint64_t> _minWaterPayload;
+    size_t _transferSceneFrames = 0;
+    std::array<std::array<size_t, 2>, 2> _wboitTransferFrames{};
+    std::array<std::array<uint64_t, 4>, 2> _minWindPayload{};
+    bool _windCadenceUnknown = false;
+    std::array<size_t, 2> _atmosphereUpdateFrames{};
+    std::optional<AtmospherePayloads> _atmospherePayloads;
+    std::optional<unsigned> _minDirtySunCascades;
+    unsigned _maxRemoteSunCascades = 0;
+    struct ParticleTransfer
+    {
+        std::array<uint64_t, 4> Snapshots{};
+        uint64_t Interaction = 0;
+        bool DepthCamera = false;
+    };
+    std::array<ParticleTransfer, 2> _minParticleTransfer{};
     struct PeerCoverage
     {
         size_t Attempt = 0, Completed = 0, Consumed = 0;

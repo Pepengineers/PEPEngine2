@@ -44,6 +44,16 @@ auto SnapshotResources(const GDX12ParticleRenderSource& source)
 	return std::array{source.Particles, source.Alive, source.Counters, source.Arguments};
 }
 
+std::optional<SceneParticles::Inputs> ParticleTransferLane(
+    const GDX12ParticleEmitter& emitter, bool ownerDraw, bool depthAvailable)
+{
+    if ((ownerDraw && emitter.Blend != ParticleBlend::Opaque) || !emitter.SimulateOnSecondary ||
+        emitter.InteractionEnabled != (emitter.Blend == ParticleBlend::Opaque) ||
+        (emitter.DepthCollision && (emitter.InteractionEnabled || !depthAvailable))) return {};
+    return emitter.DepthCollision ? SceneParticles::Inputs::Depth :
+        emitter.InteractionEnabled ? SceneParticles::Inputs::Interaction : SceneParticles::Inputs::Frame;
+}
+
 void BindSourceSRV(GDX12ParticleRenderSource& source, size_t field, ID3D12Resource* buffer,
                    GDX12Descriptor& descriptor, GDX12DescriptorHeap* heap)
 {
@@ -1093,10 +1103,8 @@ void SceneParticles::BeginSimulation(GDX12ParticleInteractionField interaction, 
 	if (requested)
 		for (const auto& emitter : _resources.ParticleEmitters)
 		{
-			if ((ownerDraw && emitter.Blend != ParticleBlend::Opaque) || !emitter.SimulateOnSecondary || emitter.InteractionEnabled != (emitter.Blend == ParticleBlend::Opaque) ||
-			    (emitter.DepthCollision && (emitter.InteractionEnabled || !depth))) continue;
-			const auto group = emitter.DepthCollision ? Inputs::Depth : emitter.InteractionEnabled ? Inputs::Interaction : Inputs::Frame;
-			remoteEmitters[size_t(group)].push_back(emitter);
+			if (const auto group = ParticleTransferLane(emitter, ownerDraw, depth != nullptr))
+				remoteEmitters[size_t(*group)].push_back(emitter);
 		}
 	const UINT64 fieldBytes = interaction.Resource ? interaction.Resource->D3DResource->GetDesc().Width : 0;
 	const auto depthDesc = depth ? depth->GetResource()->D3DResource->GetDesc() : D3D12_RESOURCE_DESC{};
@@ -1257,6 +1265,31 @@ bool SceneParticles::BenchmarkReady() const
 	for (const auto& lane : _remote)
 		if (lane.Solver && !lane.Layout.empty() && !lane.Solver->Selected) return false;
 	return true;
+}
+
+SceneParticles::TransferPayload SceneParticles::BenchmarkTransferPayload(bool ownerDraw) const
+{
+	TransferPayload result;
+	const bool draw = GetParticleSettings().DrawEnabled;
+	for (const auto& emitter : _resources.ParticleEmitters)
+	{
+		const auto lane = ParticleTransferLane(emitter, ownerDraw, true);
+		if (!lane) continue;
+		if (*lane == Inputs::Depth) result.DepthCamera = true;
+		else if (*lane == Inputs::Interaction && _interaction.Resource)
+			result.Interaction = _interaction.Resource->D3DResource->GetDesc().Width;
+		if (!draw) continue;
+		const auto source = std::find_if(_renderFrame.Sources.begin(), _renderFrame.Sources.end(),
+		    [&](const auto& item) { return item.Emitter.Id == emitter.Id; });
+		if (source == _renderFrame.Sources.end() || !source->Emitter.MaxParticles) continue;
+		const auto resources = SnapshotResources(*source);
+		const auto width = [&](size_t i) { return resources[i]->D3DResource->GetDesc().Width; };
+		const auto stride = (width(0) + width(1)) / source->Emitter.MaxParticles;
+		for (size_t tier = 0; tier < result.Snapshots.size(); ++tier)
+			result.Snapshots[tier] += stride * ResolveParticleEmitterSettings(emitter, int(tier + 1)).MaxParticles +
+			    width(2) + width(3);
+	}
+	return result;
 }
 
 void SceneParticles::Submitted(const std::vector<CompletionToken>& completions)

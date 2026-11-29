@@ -8,6 +8,7 @@
 #include "Techniques/ProbeTransfer.h"
 #include "Techniques/SceneAO.h"
 #include "Techniques/SceneEnvironment.h"
+#include "Techniques/ShadowDepthTransfer.h"
 #include "Techniques/UI/BistroUICanvases.h"
 #include "Engine.UI/OffscreenUI.h"
 #include "Engine.RendererDX12/GDX12LightGrid.h"
@@ -22,6 +23,16 @@ using BistroBenchmarkData::RunJournal;
 using BistroRender::Id;
 using Clock = std::chrono::steady_clock;
 constexpr double BytesPerMB = 1'000'000;
+constexpr unsigned MaskSide = 128, MediumSide = 1024;
+constexpr uint64_t MaskBytes = uint64_t(MaskSide) * MaskSide * 4;
+constexpr uint64_t MediumBytes = uint64_t(MediumSide) * MediumSide * 4;
+
+unsigned FaceCount(unsigned mask)
+{
+    unsigned count = 0;
+    for (; mask; mask &= mask - 1) ++count;
+    return count;
+}
 
 std::string GpuName(int index, const std::vector<int>& adapters)
 {
@@ -37,9 +48,8 @@ std::string PathName(std::pair<int, int> path, const std::vector<int>& adapters)
 template<class Samples>
 auto SampleFor(const Samples& sorted, uint64_t bytes)
 {
-    const auto sample = std::lower_bound(sorted.begin(), sorted.end(), bytes,
+    return std::lower_bound(sorted.begin(), sorted.end(), bytes,
         [](const auto& s, uint64_t size) { return s.Bytes < size; });
-    return sample == sorted.end() ? std::prev(sample) : sample;
 }
 }
 
@@ -65,8 +75,8 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
             " LUID " + std::to_string(luid.HighPart) + ":" + std::to_string(luid.LowPart));
     }
     const std::array shapes{
-        CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, 128, 128, 1, 1),
-        CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, 1024, 1024, 1, 1),
+        CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, MaskSide, MaskSide, 1, 1),
+        CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, MediumSide, MediumSide, 1, 1),
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, _output.first, _output.second, 1, 1)};
     const auto measure = [&](TransferPath first, std::optional<TransferPath> second)
     {
@@ -84,8 +94,8 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
                 continue;
             }
             const auto unavailable = [&](const std::string& reason) {
-                submissions.CheckHealth();
                 journal.Config(prefix + "Status", "unavailable: " + reason);
+                submissions.CheckHealth();
             };
             try
             {
@@ -121,6 +131,8 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
     journal.Config("TransferCalibration.Seconds", RunJournal::Number(std::chrono::duration<double>(Clock::now() - start).count()));
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
+    journal.Config("TransferCalibration.Queues",
+        "Directional COPY/COPY. Joint first path COPY/COPY, second DIRECT/DIRECT. Joint capacity models this queue pairing; render queue placement can change overlap.");
     journal.Config("TransferCalibration.Status", _transferPaths.empty() ? "unavailable" : "see paths and samples");
 }
 
@@ -132,15 +144,44 @@ void Search::ObserveTransferLayout(const Trial& trial, Size render, int presentO
     _transferRenderSizes[{post, trial.Settings.Provider, trial.Settings.Preset}] = render;
 }
 
-void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload)
+void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
+    const std::array<std::array<bool, 2>, 2>& transparency, const std::array<std::array<uint64_t, 4>, 2>& wind,
+    bool windCadenceUnknown, const std::array<bool, 2>& atmosphereUpdates, const std::array<unsigned, 2>& sunCascades)
 {
     _minTransferLights = (std::min)(_minTransferLights.value_or(lights), lights);
     _minWaterPayload = (std::min)(_minWaterPayload.value_or(waterPayload), waterPayload);
+    if (!_transferSceneFrames) _minWindPayload = wind;
+    for (size_t variant = 0; variant < transparency.size(); ++variant)
+    {
+        for (size_t leg = 0; leg < transparency[variant].size(); ++leg)
+            _wboitTransferFrames[variant][leg] += transparency[variant][leg];
+        for (size_t tier = 0; tier < wind[variant].size(); ++tier)
+            _minWindPayload[variant][tier] = (std::min)(_minWindPayload[variant][tier], wind[variant][tier]);
+    }
+    _windCadenceUnknown |= windCadenceUnknown;
+    for (size_t lut = 0; lut < atmosphereUpdates.size(); ++lut)
+        _atmosphereUpdateFrames[lut] += atmosphereUpdates[lut];
+    _minDirtySunCascades = (std::min)(_minDirtySunCascades.value_or(sunCascades[0]), sunCascades[0]);
+    _maxRemoteSunCascades = (std::max)(_maxRemoteSunCascades, sunCascades[1]);
+    ++_transferSceneFrames;
+}
+
+void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<uint64_t, 4>& snapshots, uint64_t interaction, bool depth)
+{
+    auto& observed = _minParticleTransfer[ownerDraw];
+    if (!_transferSceneFrames) observed = {snapshots, interaction, depth};
+    else
+    {
+        for (size_t i = 0; i < snapshots.size(); ++i)
+            observed.Snapshots[i] = (std::min)(observed.Snapshots[i], snapshots[i]);
+        observed.Interaction = (std::min)(observed.Interaction, interaction);
+        observed.DepthCamera &= depth;
+    }
 }
 
 struct Search::TransferTraffic
 {
-    struct Flow { double MBps = 0; uint64_t FrameBytes = 0; };
+    struct Flow { double MBps = 0; uint64_t PacketBytes = 0; };
     using Packet = std::pair<TransferPath, uint64_t>;
     struct Chain
     {
@@ -149,11 +190,13 @@ struct Search::TransferTraffic
         std::optional<double> DeadlineMs;
     };
     std::map<TransferPath, Flow> Flows;
+    std::map<TransferPath, double> AdditionalPossibleMBps;
+    std::map<std::string, double> ObservedPublicationHz;
     std::vector<Chain> Exact;
     std::set<std::string> Unknown;
     uint64_t SetupBytes = 0;
     unsigned ProbeFacesPerPublication = 0;
-    double ProbeFacesPerSecond = 0;
+    double ProbeFacesDuePerSecond = 0, ProbeFacesPublishedPerSecond = 0;
 };
 
 Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size render, std::optional<int> present) const
@@ -167,11 +210,11 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
     const auto mode = [&](size_t role) {
         return config.Sync[role] < 0 ? _placements[role].Modes.front() : config.Sync[role];
     };
-    const auto add = [&](int from, int to, uint64_t bytes, double hz, uint64_t frameBytes) {
+    const auto add = [&](int from, int to, uint64_t bytes, double hz, uint64_t packetBytes) {
         if (from == to || !bytes || hz <= 0) return;
         auto& flow = traffic.Flows[{from, to}];
         flow.MBps += bytes * hz / BytesPerMB;
-        flow.FrameBytes += frameBytes;
+        flow.PacketBytes = (std::max)(flow.PacketBytes, packetBytes);
     };
     auto& device = _transferSubmissions->Device(0);
     const auto payload = [&](const D3D12_RESOURCE_DESC& shape) {
@@ -195,6 +238,9 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         }
     };
     const auto unknown = [&](const char* name) { traffic.Unknown.insert(name); };
+    const auto optionalFlow = [&](int from, int to, uint64_t bytes) {
+        if (bytes) traffic.AdditionalPossibleMBps[{from, to}] += bytes * fps / BytesPerMB;
+    };
     const auto depth = tex(DXGI_FORMAT_R32_FLOAT, render);
     const auto hdr = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, render);
     constexpr size_t Grid = 1, Particles = 2, Picture = 5, SkyView = 6, Aerial = 7, Wboit = 8, Atrium = 9, Terrace = 10;
@@ -234,11 +280,51 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             else if (mode(role) == 2) unknown("independent water publication frequency");
             else exchange("Water Exact", owner, 0, *_minWaterPayload, true);
         }
+        else if (role == Wind && enabled(TechniqueId::Wind))
+        {
+            const int tier = quality(TechniqueId::Wind);
+            const auto& sizes = _minWindPayload[enabled(TechniqueId::Grass)];
+            const uint64_t bytes = tier >= 1 && size_t(tier) <= sizes.size() ? sizes[tier - 1] : 0;
+            exchange("ProjectedGrid wind", owner, 0, bytes, true);
+            if (!bytes) unknown("active ProjectedGrid wind fields at candidate quality");
+            if (_windCadenceUnknown) unknown("Linden fragment publication cadence");
+        }
+        else if ((role == SkyView || role == Aerial) && enabled(TechniqueId::Atmosphere))
+        {
+            const auto lut = role == Aerial ? 1 : 0;
+            const int tier = quality(TechniqueId::Atmosphere);
+            if (!_atmospherePayloads || tier < 1 || size_t(tier) > _atmospherePayloads->size())
+            {
+                unknown(role == Aerial ? "active AerialPerspective LUT shape" : "active SkyView LUT shape");
+                continue;
+            }
+            const uint64_t bytes = (*_atmospherePayloads)[tier - 1][lut];
+            traffic.SetupBytes += bytes;
+            if (_transferSceneFrames)
+                traffic.ObservedPublicationHz[_placements[role].Owner] = fps * _atmosphereUpdateFrames[lut] / _transferSceneFrames;
+            if (_transferSceneFrames && _atmosphereUpdateFrames[lut] == _transferSceneFrames && mode(role) != 3)
+                exchange(_placements[role].Owner, owner, 0, bytes, true);
+            else
+            {
+                optionalFlow(owner, -1, bytes);
+                unknown(role == Aerial ? "AerialPerspective camera update cadence" : "SkyView key change or latest publication cadence");
+            }
+        }
         else if (role == Wboit)
         {
             if (!depth) unknown("WBOIT internal size");
-            exchange("WBOIT Exact", owner, depth, hdr, true);
-            unknown("WBOIT scene inputs and setup");
+            const auto& counts = _wboitTransferFrames[enabled(TechniqueId::Particles)];
+            const bool depthRequired = _transferSceneFrames && counts[0] == _transferSceneFrames;
+            const bool layerRequired = _transferSceneFrames && counts[1] == _transferSceneFrames;
+            if (_transferSceneFrames)
+            {
+                traffic.ObservedPublicationHz["WBOIT depth"] = fps * counts[0] / _transferSceneFrames;
+                traffic.ObservedPublicationHz["WBOIT layer"] = fps * counts[1] / _transferSceneFrames;
+            }
+            exchange("WBOIT Exact", owner, depthRequired ? depth : 0, layerRequired ? hdr : 0, true);
+            if (!depthRequired && (!_transferSceneFrames || counts[0])) optionalFlow(-1, owner, depth);
+            if (!layerRequired && (!_transferSceneFrames || counts[1])) optionalFlow(owner, -1, hdr);
+            if (!_transferSceneFrames || counts[0] || counts[1]) unknown("WBOIT draw-dependent transfers and scene inputs");
         }
         else if (role == Post)
         {
@@ -286,40 +372,99 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             else exchange("volumetric clouds", owner, 0, payload(SceneEnvironment::CloudTransferShape(
                 render.first, render.second, level)), true);
         }
-        else if (role >= FirstProbe && role < _firstLocalShadow && role - FirstProbe < size_t(config.Levels[ProbeQuality]))
+        else if (role == Particles && enabled(TechniqueId::Particles))
         {
-            const auto count = size_t(config.Levels[ProbeQuality]);
-            const auto face = ProbeTransfer::FacePayloadBytes(BistroReflections::Side(unsigned(count)));
-            traffic.SetupBytes += 6 * face;
-            // The live scheduler's recurring masks exclude the initial full publication.
-            GDX12ReflectionSchedule::SceneBudget schedule;
-            std::vector<uint64_t> ids(count);
-            std::iota(ids.begin(), ids.end(), uint64_t(1));
-            unsigned faces = 0, peak = 0;
-            for (size_t frame = 0; frame < 6 * count; ++frame)
-            {
-                const auto mask = schedule.Select(ids, config.ProbeFrequency)[role - FirstProbe];
-                unsigned n = 0;
-                for (auto bits = mask; bits; bits &= bits - 1) ++n;
-                faces += n;
-                peak = (std::max)(peak, n);
-            }
-            const auto publishedFaces = config.ProbeDelivery == 2 && config.ProbeFrequency > Frequency::Low
-                ? (std::min)(1u, peak) : peak;
-            const auto requiredHz = fps * faces / (6 * count);
-            add(owner, -1, face, requiredHz, face * publishedFaces);
-            traffic.ProbeFacesPerSecond += requiredHz;
-            traffic.ProbeFacesPerPublication = (std::max)(traffic.ProbeFacesPerPublication, publishedFaces);
-            if (publishedFaces)
-                traffic.Exact.push_back({_placements[role].Owner + " freshness",
-                    {{{owner, -1}, face * publishedFaces}}, ProbeFreshness::ToleranceMs[_profile]});
-            unknown("reflection capture input updates");
+            const auto& observed = _minParticleTransfer[config.Owners[Wboit] >= 0];
+            const int tier = quality(TechniqueId::Particles);
+            const auto outgoing = tier >= 1 && size_t(tier) <= observed.Snapshots.size() ? observed.Snapshots[tier - 1] : 0;
+            const auto incoming = observed.Interaction +
+                (observed.DepthCamera && depth ? depth + sizeof(GDX12CameraConstants) : 0);
+            if (mode(role) != 2) exchange("particle inputs", owner, incoming, 0, mode(role) != 3);
+            if (mode(role) <= 1) exchange("particle snapshot", owner, 0, outgoing, true);
+            else if (mode(role) == 3) optionalFlow(owner, -1, outgoing);
+            if (mode(role) >= 2 || !(incoming || outgoing) || (observed.DepthCamera && !depth))
+                unknown("particle input availability or snapshot publication cadence");
         }
-        else if ((role == Particles && enabled(TechniqueId::Particles)) ||
-                 role == Wind ||
-                 ((role == SkyView || role == Aerial) && enabled(TechniqueId::Atmosphere)) ||
-                 role == SunShadow || role >= _firstLocalShadow)
-            traffic.Unknown.insert(_placements[role].Owner + " payload, cadence or setup");
+        else if (role == SunShadow && enabled(TechniqueId::SunShadows))
+        {
+            const auto resolution = quality(TechniqueId::SunShadows);
+            if (resolution > 0 && _maxRemoteSunCascades)
+            {
+                const auto slice = ShadowDepthTransfer::SlicePayloadBytes(resolution);
+                const auto observedResolution = _calibration ? QualityValue(SunShadowQuality,
+                    _calibration->Settings.Levels[SunShadowQuality]) : 0;
+                const auto required = mode(role) == 1 && observedResolution == resolution
+                    ? _minDirtySunCascades.value_or(0) : 0;
+                exchange("Sun shadow Exact", owner, 0, slice * required, true);
+                optionalFlow(owner, -1, slice * (_maxRemoteSunCascades - required));
+            }
+            if (!_minDirtySunCascades || _maxRemoteSunCascades)
+                unknown("sun shadow dirty cascade frequency and caster input updates");
+        }
+        else if (role >= _firstLocalShadow && enabled(TechniqueId::LocalShadows))
+            traffic.Unknown.insert(_placements[role].Owner + " dirty shadow regions and caster input updates");
+    }
+    const auto probeCount = size_t(config.Levels[ProbeQuality]);
+    if (probeCount && std::any_of(config.Owners.begin() + FirstProbe, config.Owners.begin() + FirstProbe + probeCount,
+        [](int owner) { return owner >= 0; }))
+    {
+        using namespace GDX12ReflectionSchedule;
+        const auto face = ProbeTransfer::FacePayloadBytes(BistroReflections::Side(unsigned(probeCount)));
+        const int policy = ActiveDeliveryMode(config.ProbeDelivery, config.ProbeFrequency, false);
+        SceneBudget schedule;
+        std::vector<uint64_t> ids(probeCount);
+        std::iota(ids.begin(), ids.end(), uint64_t(1));
+        std::vector<unsigned> due(probeCount), pending(probeCount);
+        std::map<int, unsigned> delivered, peak, publicationPeak;
+        size_t cursor = 0;
+        const auto period = 6 * probeCount * probeCount;
+        for (size_t frame = 0; frame < 2 * period; ++frame)
+        {
+            const auto masks = schedule.Select(ids, config.ProbeFrequency);
+            for (size_t i = 0; i < probeCount; ++i)
+            {
+                if (config.Owners[FirstProbe + i] < 0) continue;
+                if (frame >= period) traffic.ProbeFacesDuePerSecond += FaceCount(masks[i]) * fps / period;
+                due[i] |= masks[i];
+                // A new generation cannot replace a partially delivered cube.
+                if (!pending[i]) pending[i] = std::exchange(due[i], 0);
+            }
+            std::map<int, unsigned> packetFaces;
+            for (size_t offset = 0; offset < probeCount; ++offset)
+            {
+                const auto i = (cursor + offset) % probeCount;
+                if (!pending[i]) continue;
+                const auto mask = DeliveryMask(pending[i], policy);
+                const auto owner = config.Owners[FirstProbe + i];
+                const auto faces = FaceCount(mask);
+                packetFaces[owner] += faces;
+                if (frame >= period) publicationPeak[owner] = (std::max)(publicationPeak[owner], faces);
+                pending[i] &= ~mask;
+                if (policy)
+                {
+                    cursor = pending[i] ? i : (i + 1) % probeCount;
+                    break;
+                }
+            }
+            if (frame >= period)
+                for (const auto& [owner, n] : packetFaces)
+                {
+                    delivered[owner] += n;
+                    peak[owner] = (std::max)(peak[owner], n);
+                }
+        }
+        for (const auto& [owner, total] : delivered)
+        {
+            const auto hz = fps * total / period;
+            add(owner, -1, face, hz, face * publicationPeak[owner]);
+            traffic.ProbeFacesPublishedPerSecond += hz;
+            traffic.ProbeFacesPerPublication = (std::max)(traffic.ProbeFacesPerPublication, peak[owner]);
+            traffic.Exact.push_back({"reflection freshness " + GpuName(owner, _adapters),
+                {{{owner, -1}, face * publicationPeak[owner]}}, ProbeFreshness::ToleranceMs[_profile]});
+        }
+        traffic.SetupBytes += 6 * face * std::count_if(config.Owners.begin() + FirstProbe,
+            config.Owners.begin() + FirstProbe + probeCount, [](int owner) { return owner >= 0; });
+        unknown("reflection capture readiness and input updates");
     }
     const auto find = [&](std::string_view name) {
         return std::find_if(traffic.Exact.begin(), traffic.Exact.end(), [&](const auto& chain) { return chain.Name == name; });
@@ -391,10 +536,13 @@ void Search::EstimateTransfers(Trial& trial)
     report("KnownSetupMB", RunJournal::Number(candidate.SetupBytes / BytesPerMB));
     if (const auto present = display(config.Owners[Post]))
         report("PresentationOwner", GpuName(*present, _adapters));
-    if (candidate.ProbeFacesPerSecond > 0)
+    if (candidate.ProbeFacesDuePerSecond > 0)
     {
-        report("ReflectionRequiredFacesPerSecond", RunJournal::Number(candidate.ProbeFacesPerSecond));
-        report("ReflectionPeakFacesPerProbePublication", std::to_string(candidate.ProbeFacesPerPublication));
+        report("ReflectionCaptureDueFacesPerSecond", RunJournal::Number(candidate.ProbeFacesDuePerSecond));
+        report("ReflectionEstimatedDeliveryFacesPerSecond", RunJournal::Number(candidate.ProbeFacesPublishedPerSecond));
+        report("ReflectionEstimatedFreshnessShortfallFacesPerSecond",
+            RunJournal::Number((std::max)(0., candidate.ProbeFacesDuePerSecond - candidate.ProbeFacesPublishedPerSecond)));
+        report("ReflectionPeakFacesPerPathPublication", std::to_string(candidate.ProbeFacesPerPublication));
         report("ReflectionDeliveryMode", std::to_string(config.ProbeDelivery));
         report("ReflectionFreshnessMs", RunJournal::Number(ProbeFreshness::ToleranceMs[_profile]));
     }
@@ -418,6 +566,27 @@ void Search::EstimateTransfers(Trial& trial)
         const auto it = traffic.Flows.find(path);
         return it == traffic.Flows.end() ? TransferTraffic::Flow{} : it->second;
     };
+    for (const auto& [path, optional] : candidate.AdditionalPossibleMBps)
+        report(PathName(path, _adapters) + ".EstimatedMaximumMBps", RunJournal::Number(flow(candidate, path).MBps + optional));
+    for (const auto& [name, hz] : candidate.ObservedPublicationHz)
+        report(name + ".EstimatedRequestsPerSecond", RunJournal::Number(hz));
+    std::array<uint64_t, 3> classes{MaskBytes, MediumBytes, uint64_t(_output.first) * _output.second * 8};
+    std::sort(classes.begin(), classes.end());
+    const auto measuredCapacity = [&](const auto& samples, uint64_t bytes, const std::string& name) -> std::optional<double> {
+        const auto packetClass = std::lower_bound(classes.begin(), classes.end(), bytes);
+        if (packetClass != classes.end())
+        {
+            const auto sample = SampleFor(samples, *packetClass);
+            if (sample != samples.end() && sample->Bytes == *packetClass)
+            {
+                report(name + ".CapacitySampleBytes", std::to_string(sample->Bytes));
+                return sample->MBps;
+            }
+        }
+        candidate.Unknown.insert("appropriate calibration packet class for " + name + " (" +
+            std::to_string(bytes) + " bytes)");
+        return {};
+    };
     for (const auto& [path, demand] : base.Flows)
         candidate.Flows.try_emplace(path);
     bool hasKnownFlow = false;
@@ -430,9 +599,11 @@ void Search::EstimateTransfers(Trial& trial)
         if (!demand.MBps) continue;
         const auto measured = _transferPaths.find(path);
         if (measured == _transferPaths.end()) { candidate.Unknown.insert("calibration " + name); continue; }
-        hasKnownFlow = true;
-        const auto capacity = SampleFor(measured->second, demand.FrameBytes)->MBps;
-        check(name, capacity, occupied, demand.MBps);
+        if (const auto capacity = measuredCapacity(measured->second, demand.PacketBytes, name))
+        {
+            hasKnownFlow = true;
+            check(name, *capacity, occupied, demand.MBps);
+        }
     }
     if (_adapters.size() > 1)
         for (auto a : {TransferPath{-1, _adapters[0]}, TransferPath{_adapters[0], -1}})
@@ -443,9 +614,26 @@ void Search::EstimateTransfers(Trial& trial)
                 const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
                 const auto measured = _jointTransfers.find({a, b});
                 if (measured == _jointTransfers.end()) { candidate.Unknown.insert("joint calibration " + name); continue; }
-                // A joint sample is for two equally sized packets. Use the smaller packet class when traffic is asymmetric.
-                const auto capacity = SampleFor(measured->second, (std::min)(x.FrameBytes, y.FrameBytes))->MBps;
-                check(name, capacity, flow(base, a).MBps + flow(base, b).MBps, x.MBps + y.MBps);
+                const auto classA = std::lower_bound(classes.begin(), classes.end(), x.PacketBytes);
+                const auto classB = std::lower_bound(classes.begin(), classes.end(), y.PacketBytes);
+                if (classA == classes.end() || classB == classes.end())
+                {
+                    candidate.Unknown.insert("joint calibration packet class for " + name);
+                    continue;
+                }
+                if (*classA == *classB)
+                {
+                    if (const auto capacity = measuredCapacity(measured->second, *classA, name))
+                        check(name, *capacity, flow(base, a).MBps + flow(base, b).MBps, x.MBps + y.MBps);
+                }
+                else
+                {
+                    const auto smaller = measuredCapacity(measured->second, (std::min)(*classA, *classB), name + ".Smaller");
+                    const auto larger = measuredCapacity(measured->second, (std::max)(*classA, *classB), name + ".Larger");
+                    if (!smaller || !larger) continue;
+                    report(name + ".CapacityModel", "higher of the two equal-packet samples for asymmetric traffic");
+                    check(name, (std::max)(*smaller, *larger), flow(base, a).MBps + flow(base, b).MBps, x.MBps + y.MBps);
+                }
             }
     const bool overBandwidth = limit && limit->Excess() > 0;
     if (limit)
@@ -470,10 +658,8 @@ void Search::EstimateTransfers(Trial& trial)
         if (found == _transferPaths.end()) return {};
         const auto& samples = found->second;
         const auto sample = SampleFor(samples, bytes);
+        if (sample == samples.end()) return {};
         if (bytes == sample->Bytes) return Delivery{sample->DeliveryMs, sample->DeliveryMs};
-        if (bytes > sample->Bytes)
-            return Delivery{sample->DeliveryMs + (bytes - sample->Bytes) / BytesPerMB * 1000 / sample->MBps,
-                sample->DeliveryMs};
         if (sample == samples.begin()) return Delivery{sample->DeliveryMs * bytes / sample->Bytes, 0.};
         const auto& lower = *std::prev(sample);
         const double weight = double(bytes - lower.Bytes) / (sample->Bytes - lower.Bytes);

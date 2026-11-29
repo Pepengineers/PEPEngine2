@@ -392,6 +392,16 @@ void SceneLighting::DrainLightGrid()
 	if (_remoteGrid) _remoteGrid->GPU.Drain();
 }
 
+std::array<unsigned, 2> SceneLighting::BenchmarkSunCascades() const
+{
+	const auto count = _resources.ShadowSettings.CascadeCount;
+	const auto nearCount = (std::min)(count, SunShadowNearCount.GetValue());
+	const UINT mask = ((1u << count) - 1) & ~((1u << nearCount) - 1);
+	unsigned dirty = 0;
+	for (auto update = _sunShadows->_slots.at(_slot).Update & mask; update; update &= update - 1) ++dirty;
+	return {dirty, count - nearCount};
+}
+
 Id SceneLighting::LightGridDevice() const
 {
 	return _remoteGrid ? _remoteGrid->Owner : 0;

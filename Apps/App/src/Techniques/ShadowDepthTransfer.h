@@ -36,6 +36,7 @@ class ShadowDepthTransfer
 	}
 
 	UINT Capacity() const { return UINT(_footprints.size()); }
+	static uint64_t SlicePayloadBytes(UINT resolution) { return UINT64(resolution) * resolution * sizeof(float); }
 
 	Id Append(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work, ID3D12Resource* depth,
 	          std::vector<UINT> slices, bool exporting) const
@@ -51,7 +52,7 @@ class ShadowDepthTransfer
 		const auto depthId = NativeWork::ResourceFor(graph, bindings, depth, "shadow depth array");
 		const auto source = exporting ? depthId : sharedId;
 		const auto destination = exporting ? sharedId : depthId;
-		const UINT64 bytes = UINT64(_resolution) * _resolution * sizeof(float) * slices.size();
+		const UINT64 bytes = SlicePayloadBytes(_resolution) * slices.size();
 		const Id copy = work.Add(graph, exporting ? "export shadow depth slices" : "import shadow depth slices",
 		                {{source, Mode::Read, D3D12_RESOURCE_STATE_COPY_SOURCE},
 		                 {destination, Mode::Write, D3D12_RESOURCE_STATE_COPY_DEST}},

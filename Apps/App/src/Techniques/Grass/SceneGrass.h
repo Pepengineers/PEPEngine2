@@ -5,6 +5,7 @@
 #include "BistroGrassGeometry.h"
 #include "Graph/RenderGraphExecutor.h"
 #include "Techniques/NativeWork.h"
+#include <array>
 #include <functional>
 
 namespace BistroRender
@@ -35,6 +36,8 @@ class SceneGrass
 	~SceneGrass();
 	void Prepare(RenderPipelineContext&, float dt, Executor&, const std::shared_ptr<const LindenMesh>&, const LindenSimulation&);
 	Id WindExecutionDevice() const;
+	std::array<uint64_t, 4> BenchmarkWindPayload(bool grassEnabled = true) const;
+	bool BenchmarkWindCadenceUnknown() const;
 	void AddWindWaits(const Schedule&, std::vector<PacketWait>&);
 	void WindSubmitted(uint64_t frame, const std::vector<CompletionToken>&);
 	const LindenWindSample& LindenWind() const { return _lindenWind; }

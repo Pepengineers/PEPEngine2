@@ -70,6 +70,42 @@ std::pair<bool, bool> InspectTransparentMeshes(const GDX12DeviceResources& resou
 	return {visible, skinned};
 }
 
+enum WboitFallback : unsigned { SkinnedTransparent = 1, InteractionFieldEmitter = 2 };
+
+struct WboitInputs
+{
+	struct Work
+	{
+		bool Depth, Draw, Active;
+	};
+
+	bool VisibleMesh, ParticlePool = false, DepthCollision = false;
+	unsigned Fallback;
+
+	bool CanOffload() const { return !Fallback && (VisibleMesh || ParticlePool); }
+
+	Work RequiredWork(bool particlesEnabled, bool drawParticles) const
+	{
+		const bool particles = ParticlePool && particlesEnabled;
+		const bool draw = VisibleMesh || (particles && drawParticles);
+		return {draw || (particles && DepthCollision), draw, draw || particles};
+	}
+};
+
+WboitInputs InspectWboitInputs(const GDX12DeviceResources& resources, UINT slot, UINT camera)
+{
+	const auto [visibleMesh, skinned] = InspectTransparentMeshes(resources, slot, camera);
+	WboitInputs inputs{visibleMesh, false, false, skinned ? unsigned(SkinnedTransparent) : 0u};
+	for (const auto& emitter : resources.ParticleEmitters)
+	{
+		if (emitter.Blend == ParticleBlend::Opaque) continue;
+		inputs.ParticlePool = true;
+		inputs.DepthCollision |= emitter.DepthCollision;
+		if (emitter.InteractionEnabled) inputs.Fallback |= InteractionFieldEmitter;
+	}
+	return inputs;
+}
+
 AutoConsoleVariable<int> WboitAdapter(L"Render.WBOIT.Adapter", -1, L"DXGI adapter for exact Bistro WBOIT accumulation; -1 uses GPU0.",
                                       EConsoleVariableFlags::Default, [](int index) { return index >= -1; });
 } // namespace
@@ -161,34 +197,34 @@ Id SceneTransparency::RequestedOwner(const std::shared_ptr<QueueSubmission>& sub
 {
 	Id owner = submit->SelectAdapter(WboitAdapter.GetValue());
 	_remoteWork = _remoteDepth = _remoteDraw = false;
-	constexpr unsigned SkinnedTransparent = 1, InteractionFieldEmitter = 2;
 	unsigned fallback = 0;
 	if (owner)
 	{
-		const auto [visibleMesh, skinned] = InspectTransparentMeshes(_resources, slot, _common.ActiveCameraCBufferIndex);
-		if (skinned) fallback |= SkinnedTransparent;
-		bool particlePool = false, collision = false;
-		for (const auto& emitter : _resources.ParticleEmitters)
-		{
-			if (emitter.Blend == ParticleBlend::Opaque) continue;
-			particlePool = true;
-			collision |= emitter.DepthCollision;
-			if (emitter.InteractionEnabled) fallback |= InteractionFieldEmitter;
-		}
+		const auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex);
+		fallback = inputs.Fallback;
 		if (fallback && fallback != _fallbackReasons)
 			Log::Warning("RenderGraph", "WBOIT uses local rendering on ", submit->AdapterLabel(0),
 			    " because the remote path cannot preserve the requested inputs",
 			    " skinnedTransparent=", bool(fallback & SkinnedTransparent), " interactionFieldEmitter=", bool(fallback & InteractionFieldEmitter));
 		// Even a hidden particle pool can still simulate on the transparency owner.
-		if (fallback || (!visibleMesh && !particlePool)) owner = 0;
+		if (!inputs.CanOffload()) owner = 0;
 		const auto settings = GetParticleSettings();
-		const bool simulate = particlePool && settings.Enabled;
-		_remoteDraw = visibleMesh || (simulate && settings.DrawEnabled);
-		_remoteDepth = _remoteDraw || (simulate && collision);
-		_remoteWork = _remoteDraw || simulate;
+		const auto [depth, draw, active] = inputs.RequiredWork(settings.Enabled, settings.DrawEnabled);
+		_remoteDepth = depth;
+		_remoteDraw = draw;
+		_remoteWork = active;
 	}
 	_fallbackReasons = fallback;
 	return owner;
+}
+
+std::array<std::array<bool, 2>, 2> SceneTransparency::BenchmarkRequestedTransfers(UINT slot) const
+{
+	const auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex);
+	if (!inputs.CanOffload()) return {};
+	const auto off = inputs.RequiredWork(false, false);
+	const auto on = inputs.RequiredWork(true, GetParticleSettings().DrawEnabled);
+	return {{{off.Depth, off.Draw}, {on.Depth, on.Draw}}};
 }
 
 Id SceneTransparency::Begin(const std::shared_ptr<QueueSubmission>& submit, UINT slot, uint64_t frame,

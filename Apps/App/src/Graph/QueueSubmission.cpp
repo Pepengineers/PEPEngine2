@@ -281,26 +281,38 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
 {
     using Clock = std::chrono::steady_clock;
     constexpr unsigned deliveries = 8;
+    constexpr unsigned slotCount = 3;
     const size_t count = second ? 2 : 1;
+    const auto requireTime = [&] {
+        if (Clock::now() >= deadline) throw std::runtime_error("calibration time expired");
+    };
     struct Stream
     {
         TransferPath Path{};
         Queue Target{};
-        TransferBuffer Shared;
+        std::array<TransferBuffer, slotCount> Shared;
         std::array<GDX12ResourceHandle, 2> Local;
         std::array<ComPtr<ID3D12CommandAllocator>, 2> Allocators;
         std::array<std::array<ComPtr<ID3D12GraphicsCommandList>, deliveries>, 2> Commands;
         std::array<std::array<std::vector<ID3D12CommandList*>, deliveries>, 2> Packets;
-        std::array<CompletionToken, 2> Tokens;
         ComPtr<ID3D12Fence> Gate;
     };
-    std::array<Stream, 2> streams;
+    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
+    struct Calibration
+    {
+        std::array<Stream, 2> Streams;
+        std::array<Event, 2> Events{Event(nullptr, CloseHandle), Event(nullptr, CloseHandle)};
+    };
+    auto work = std::make_unique<Calibration>();
+    auto& streams = work->Streams;
     TransferSample result;
     for (size_t i = 0; i < count; ++i)
     {
+        requireTime();
         auto& stream = streams[i];
         stream.Path = i == 0 ? first : *second;
-        // Separate queue timelines allow two paths touching the same adapter to overlap.
+        // The joint sample represents a COPY/COPY and DIRECT/DIRECT pairing.
+        // Using separate timelines permits overlap at a shared endpoint.
         stream.Target = i == 0 ? Queue::Copy : Queue::Direct;
         const auto type = i == 0 ? D3D12_COMMAND_LIST_TYPE_COPY : D3D12_COMMAND_LIST_TYPE_DIRECT;
         const auto [from, to] = stream.Path;
@@ -314,19 +326,28 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
             peerLayout.Footprint.RowPitch != layout.Footprint.RowPitch)
             throw std::runtime_error("incompatible calibration texture footprints");
         result.Bytes = rows * rowBytes * layout.Footprint.Depth;
-        stream.Shared = CreateTransferBuffer(low, high, bytes);
+        for (auto& slot : stream.Shared)
+        {
+            requireTime();
+            slot = CreateTransferBuffer(low, high, bytes);
+        }
         ThrowIfFailed(Device(from).GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stream.Gate)));
+        work->Events[i].reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!work->Events[i]) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
         for (size_t side = 0; side < 2; ++side)
         {
+            requireTime();
             const auto id = side == 0 ? from : to;
             auto& device = Device(id);
             stream.Local[side] = device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape,
                 side == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
             ThrowIfFailed(device.GetDevice()->CreateCommandAllocator(type, IID_PPV_ARGS(&stream.Allocators[side])));
             const CD3DX12_TEXTURE_COPY_LOCATION local(stream.Local[side].Get(), 0);
-            const CD3DX12_TEXTURE_COPY_LOCATION shared(stream.Shared.Resources[id == low ? 0 : 1].Get(), layout);
             for (unsigned round = 0; round < deliveries; ++round)
             {
+                requireTime();
+                const auto& slot = stream.Shared[round % slotCount];
+                const CD3DX12_TEXTURE_COPY_LOCATION shared(slot.Resources[id == low ? 0 : 1].Get(), layout);
                 auto& list = stream.Commands[side][round];
                 ThrowIfFailed(device.GetDevice()->CreateCommandList(0, type, stream.Allocators[side].Get(), nullptr,
                     IID_PPV_ARGS(&list)));
@@ -336,70 +357,116 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
             }
         }
     }
-    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
-    std::array<Event, 2> events{Event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle),
-        Event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle)};
-    if (!events[0] || !events[1]) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
 
     const auto run = [&](unsigned rounds, uint64_t gateValue)
     {
-        if (Clock::now() >= deadline) throw std::runtime_error("calibration time expired");
+        struct Progress
+        {
+            std::array<CompletionToken, slotCount> Imported{};
+            CompletionToken LastExport, LastImport;
+            bool Gated = false, Released = false;
+            bool EventRegistered = false, EventObserved = false;
+        };
+        std::array<Progress, 2> progress{};
         std::array<HANDLE, 2> pending{};
+        const auto wait = [&](DWORD active)
+        {
+            for (;;)
+            {
+                const auto now = Clock::now();
+                if (now >= deadline) throw std::runtime_error("calibration time expired while waiting for GPU copies");
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+                const auto done = WaitForMultipleObjects(active, pending.data(), FALSE, DWORD((std::min)(remaining, decltype(remaining){10})));
+                if (done == WAIT_TIMEOUT) { CheckHealth(); continue; }
+                if (done == WAIT_FAILED) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
+                return done - WAIT_OBJECT_0;
+            }
+        };
         try
         {
             for (size_t i = 0; i < count; ++i)
             {
+                requireTime();
                 auto& s = streams[i];
                 auto& queue = _devices[s.Path.From]->Queues[Index(s.Target)].Queue;
+                progress[i].Gated = true;
                 ThrowIfFailed(queue->GetCommandQueue()->Wait(s.Gate.Get(), gateValue));
             }
             for (unsigned round = 0; round < rounds; ++round)
                 for (size_t i = 0; i < count; ++i)
                 {
+                    requireTime();
                     auto& s = streams[i];
-                    s.Tokens[0] = Submit(s.Path.From, s.Target, &s.Packets[0][round], 1,
-                        s.Tokens[1] ? std::vector<CompletionToken>{s.Tokens[1]} : std::vector<CompletionToken>{});
-                    s.Tokens[1] = Submit(s.Path.To, s.Target, &s.Packets[1][round], 1, {s.Tokens[0]});
+                    auto& p = progress[i];
+                    auto& reuse = p.Imported[round % slotCount];
+                    // Only reusing a slot requires the earlier import to finish.
+                    p.LastExport = Submit(s.Path.From, s.Target, &s.Packets[0][round], 1,
+                        reuse ? std::vector<CompletionToken>{reuse} : std::vector<CompletionToken>{});
+                    requireTime();
+                    p.LastImport = Submit(s.Path.To, s.Target, &s.Packets[1][round], 1, {p.LastExport});
+                    reuse = p.LastImport;
                 }
             for (size_t i = 0; i < count; ++i)
             {
-                pending[i] = events[i].get();
-                NotifyOnCompletion(streams[i].Tokens[1], pending[i]);
+                requireTime();
+                pending[i] = work->Events[i].get();
+                progress[i].EventRegistered = true;
+                NotifyOnCompletion(progress[i].LastImport, pending[i]);
             }
+            requireTime();
+            const auto start = Clock::now();
+            for (size_t i = 0; i < count; ++i)
+            {
+                ThrowIfFailed(streams[i].Gate->Signal(gateValue));
+                progress[i].Released = true;
+            }
+            std::array<double, 2> seconds{};
+            const auto stream = wait(DWORD(count));
+            progress[stream].EventObserved = true;
+            seconds[stream] = std::chrono::duration<double>(Clock::now() - start).count();
+            if (second)
+            {
+                pending[0] = pending[1 - stream];
+                wait(1);
+                progress[1 - stream].EventObserved = true;
+                seconds[1 - stream] = std::chrono::duration<double>(Clock::now() - start).count();
+            }
+            CheckHealth();
+            requireTime();
+            return seconds;
         }
         catch (...)
         {
-            for (size_t i = 0; i < count; ++i) streams[i].Gate->Signal(gateValue);
-            CheckHealth();
+            // Release every armed gate before checking health. A failed Submit may
+            // already have executed a list even when it never returned a token.
             for (size_t i = 0; i < count; ++i)
-                for (auto token : streams[i].Tokens)
-                    if (token) Wait(token);
+            {
+                auto& p = progress[i];
+                if (p.Gated && !p.Released) p.Released = SUCCEEDED(streams[i].Gate->Signal(gateValue));
+            }
+            bool retired = !_quarantined.load();
+            try
+            {
+                for (size_t i = 0; retired && i < count; ++i)
+                {
+                    const auto& p = progress[i];
+                    if (!p.Gated) continue;
+                    retired = p.Released && p.LastExport && Complete(p.LastExport) &&
+                        (!p.LastImport || Complete(p.LastImport)) &&
+                        (!p.EventRegistered || p.EventObserved ||
+                            WaitForSingleObject(work->Events[i].get(), 0) == WAIT_OBJECT_0);
+                }
+            }
+            catch (...) { retired = false; }
+            if (!retired)
+            {
+                _quarantined.store(true);
+                // Keep the GPU objects and registered event handles alive, like
+                // the queues and command allocators in the domain's quarantine.
+                static_cast<void>(work.release());
+            }
             throw;
         }
-        const auto start = Clock::now();
-        for (size_t i = 0; i < count; ++i) ThrowIfFailed(streams[i].Gate->Signal(gateValue));
-        std::array<double, 2> seconds{};
-        const auto wait = [&](DWORD active)
-        {
-            DWORD done;
-            do
-            {
-                done = WaitForMultipleObjects(active, pending.data(), FALSE, 100);
-                if (done == WAIT_TIMEOUT) CheckHealth();
-            } while (done == WAIT_TIMEOUT);
-            if (done == WAIT_FAILED) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
-            return done - WAIT_OBJECT_0;
-        };
-        const auto stream = wait(DWORD(count));
-        seconds[stream] = std::chrono::duration<double>(Clock::now() - start).count();
-        if (second)
-        {
-            pending[0] = pending[1 - stream];
-            wait(1);
-            seconds[1 - stream] = std::chrono::duration<double>(Clock::now() - start).count();
-        }
-        CheckHealth();
-        return seconds;
     };
     if (!second) result.DeliveryMs = 1000 * run(1, 1)[0];
     const auto seconds = run(deliveries, 2);

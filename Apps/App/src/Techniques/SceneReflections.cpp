@@ -723,8 +723,9 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
         remote.WorkPlanned = true;
     }
 
-    const int mode = _useSceneBudget && (_bootstrapping || _settings.Frequency <= GDX12ReflectionSchedule::Frequency::Low)
-        ? 0 : TransferMode.GetValue();
+    const int mode = _useSceneBudget
+        ? GDX12ReflectionSchedule::ActiveDeliveryMode(TransferMode.GetValue(), _settings.Frequency, _bootstrapping)
+        : TransferMode.GetValue();
     const UINT count = UINT(_owners.size());
     for (UINT visited = 0; visited < count; ++visited)
     {
@@ -743,12 +744,12 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
                 {{scene.FrameIds[0], Mode::Read, D3D12_RESOURCE_STATE_GENERIC_READ}}, [](auto*) {});
         auto* published = _passes->_published.GetResource()->D3DResource.Get();
         const UINT pending = generation.PendingFaces;
+        const UINT delivery = GDX12ReflectionSchedule::DeliveryMask(pending, mode);
         for (UINT first = 0; first < 6; ++first)
         {
-            if (!(generation.PendingFaces & (1u << first))) continue;
+            if (!(delivery & (1u << first))) continue;
             UINT faces = 1;
-            if (mode != 2)
-                while (first + faces < 6 && (generation.PendingFaces & (1u << (first + faces)))) ++faces;
+            while (first + faces < 6 && (delivery & (1u << (first + faces)))) ++faces;
             generation.Transfer->AppendExport(remote.Plan, remote.Bindings, remote.Work,
                 generation.Filtered.Get(), first, faces, generation.SourceCube);
             const Id imported = generation.Transfer->AppendImport(primary, primaryBindings, _work, published, first, faces, index);
@@ -757,7 +758,6 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
             remote.PrimaryImports.push_back(imported);
             generation.ImportOperation = imported;
             generation.PendingFaces &= ~(((1u << faces) - 1) << first);
-            if (mode == 2) break;
             first += faces - 1;
         }
         const bool finished = generation.PendingFaces == 0;
