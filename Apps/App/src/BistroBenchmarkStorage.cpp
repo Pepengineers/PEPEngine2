@@ -548,7 +548,7 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',
             'ReconstructionApplied','ReconstructionFrameVerified','Status','FPS','P95ms','InternalScale','SdkCheckSeconds',
-            'WallSeconds','LastPassId','PublicationError') OR name GLOB 'TransferBudget.*')
+            'WallSeconds','BudgetSource','LastPassId','PublicationError') OR name GLOB 'TransferBudget.*')
         ORDER BY trial_id,rowid
     )sql");
     trials.Bind(run.Id);

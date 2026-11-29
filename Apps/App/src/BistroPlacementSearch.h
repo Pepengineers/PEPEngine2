@@ -136,7 +136,7 @@ enum class TrialFailure
     CloudTextureUnavailable, FrameGenerationActive, NoReconstructionFrame, ReconstructionFailed, DisplayChanged,
     FrameConfigurationChanged, PostAdapterChanged, RenderSettingsChanged, IncompleteCoverage, UnexpectedCrossGpuWork,
     NoRenderedSamples, ReflectionDeadlineMissed, RemotePublicationStalled, SdkBudget, MeasurementBudget, FullRouteReserve,
-    SubmissionMissing, EstimatedTooSlow, PresentationChanged
+    SubmissionMissing, EstimatedTooSlow, PresentationChanged, PostPresentationUnavailable
 };
 const char* ReasonText(TrialFailure reason);
 
@@ -287,6 +287,7 @@ public:
 
     Trial Calibration();
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
+    void BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal);
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
     bool CanReuseWinningControl() const;
@@ -343,7 +344,7 @@ private:
     using ImageSteps = std::vector<int>;
     std::optional<Trial> InspectNextImage(bool canInspect);
     void ClearProbeState();
-    void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal);
+    void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly = false);
     std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
     bool PreservesStageAssignments(const Config& config) const;
@@ -462,6 +463,8 @@ private:
     bool _discoveryInterruptedByBudget = false;
     std::map<int, ImageSteps> _images;
     std::map<int, int> _referenceProviders;
+    bool _extraPlacement = false;
+    std::optional<std::pair<int, int>> _extraPostMode;
     int _imageOwner = -1;
     bool _tuningImage = false, _imageReferenceIssued = false;
     bool _imageNative = false;

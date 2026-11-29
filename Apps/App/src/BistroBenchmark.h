@@ -258,6 +258,7 @@ private:
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
+    double AvailablePlacementExtra() const;
     BistroBenchmarkData::TrialWindow PlacementLegTiming(Clock::time_point now) const;
     void RecordTransferRetirement(Clock::time_point now, bool retired);
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
@@ -392,11 +393,12 @@ private:
     SearchPhase _placementPhase = SearchPhase::LocalNative;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;
     Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _phaseDeadline, _comparisonDeadline,
-        _phaseStarted;
+        _phaseStarted, _phaseExtraStart;
     std::vector<int> _placementStages;
     size_t _placementStage = 0;
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     double _remoteModeBudget = 0, _remoteBudget = 0;
+    double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
     static constexpr double ComparisonBudgetPerGpu = 300;
     struct ComparisonBudget
     {

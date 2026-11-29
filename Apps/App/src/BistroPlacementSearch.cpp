@@ -4,6 +4,7 @@
 #include "Techniques/SceneAO.h"
 #include "Engine.RendererDX12/GDX12LocalLights.h"
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
+#include <cassert>
 #include <cmath>
 #include <filesystem>
 #include <numeric>
@@ -76,6 +77,7 @@ const char* ReasonText(TrialFailure reason)
     case TrialFailure::FrameConfigurationChanged: return "effective display, reconstruction or frame generation changed";
     case TrialFailure::PostAdapterChanged: return "post adapter changed during measurement";
     case TrialFailure::PresentationChanged: return "effective presentation adapter differs from the measured layout";
+    case TrialFailure::PostPresentationUnavailable: return "presentation could not move to the post adapter";
     case TrialFailure::RenderSettingsChanged: return "render settings changed during measurement";
     case TrialFailure::IncompleteCoverage: return "incomplete route coverage";
     case TrialFailure::UnexpectedCrossGpuWork: return "unexpected cross-GPU work";
@@ -315,6 +317,8 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
 {
     _phase = phase;
     _stagePeer = peer;
+    _extraPlacement = false;
+    _extraPostMode.reset();
     _tuningImage = false;
     _comparison.reset();
     _triedClosest = false;
@@ -502,11 +506,23 @@ std::optional<Trial> Search::InspectNative(bool canInspect, BistroBenchmarkData:
     return trial;
 }
 
-void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal)
+void Search::BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal)
+{
+    assert(!_tuningImage && !_comparison);
+    _extraPlacement = true;
+    if (!sameVendor || !Upscaled() || !_stageAnchor || _stageAnchor->Settings.Owners[Post] >= 0) return;
+    if (const auto* primary = BestReference(true))
+    {
+        _extraPostMode.emplace(primary->Settings.Provider, primary->Settings.Preset);
+        SeedRemotePhase(journal, true);
+    }
+}
+
+void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly)
 {
     if (!_stageAnchor) return;
     const auto& reference = *_stageAnchor;
-    if (!QualityShort(reference.Settings))
+    if (!postOnly && !QualityShort(reference.Settings))
     {
         auto control = Make(reference.Settings, "remeasure stage anchor on common windows", false);
         control.SourceTrial = reference.Id;
@@ -522,6 +538,7 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal)
     {
         if (roles.empty()) return;
         auto next = reference.Settings;
+        if (postOnly) std::tie(next.Provider, next.Preset) = *_extraPostMode;
         std::string work;
         for (const auto role : roles)
         {
@@ -558,6 +575,12 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal)
                 schedule(alternate, source + " and change Native AA");
             }
     };
+    if (postOnly)
+    {
+        move({Post});
+        move({Post, HUD});
+        return;
+    }
     move({AO});
     move({SunShadow});
     move({Post});
@@ -811,7 +834,8 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     {
         const bool terminalFailure = rejection == TrialFailure::OutputUnavailable ||
             rejection == TrialFailure::ImageModeUnavailable || rejection == TrialFailure::ReconstructionFailed ||
-            rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::FrameGenerationActive;
+            rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::FrameGenerationActive ||
+            rejection == TrialFailure::PostPresentationUnavailable;
         if (trial.ExpectedPresentOwner && trial.ExpectedRender.first)
         {
             const FullAttempt route{trial.Settings, trial.ExpectedRender, *trial.ExpectedPresentOwner};
@@ -1180,6 +1204,8 @@ bool Search::SupportsImage(const Config& config) const
         _unavailableModes.count({owner, config.Provider, config.Preset})) return false;
     if (_stageAnchor && owner == _stageAnchor->Settings.Owners[Post])
         return config.Provider == _stageAnchor->Settings.Provider && config.Preset == _stageAnchor->Settings.Preset;
+    if (_extraPlacement && _stageAnchor)
+        return owner == _stagePeer && _extraPostMode == std::pair{config.Provider, config.Preset};
     if (!Upscaled())
     {
         if (RemotePhase()) return true;
@@ -1209,6 +1235,7 @@ bool Search::ApplyLockedImage(Config& config) const
         config.Preset = _stageAnchor->Settings.Preset;
         return true;
     }
+    if (_extraPlacement && _stageAnchor) return SupportsImage(config);
     if (!Upscaled() || _tuningImage) return true;
     if (SupportsImage(config)) return true;
     const auto locked = _lockedImages.find(config.Owners[Post]);

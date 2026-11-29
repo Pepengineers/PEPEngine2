@@ -2221,8 +2221,8 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 const auto& released = Value(fields, "ReleasedSeconds");
                 ImGui::TextWrapped("%s  /  %s s allocated  /  %s s spent  /  %s s %s",
                     Value(fields, "Device").c_str(), Value(fields, "AllocatedSeconds").c_str(),
-                    Value(fields, "SpentSeconds").c_str(), unused.empty() ? (released.empty() ? "0" : released.c_str()) : unused.c_str(),
-                    unused.empty() ? "passed on" : "unused");
+                    Value(fields, "SpentSeconds").c_str(), released.empty() ? (unused.empty() ? "0" : unused.c_str()) : released.c_str(),
+                    released.empty() ? "unused" : "released for placement");
                 if (!provider.empty())
                     ImGui::TextWrapped("Reference SDK %s", DisplayValue("Render.Upscaler.Provider", provider).c_str());
                 if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
@@ -2241,6 +2241,10 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 Number(Value(fields, "Native.SpentSeconds")).value_or(seconds("NativeSpentSeconds")),
                 Number(Value(fields, "Upscaled.SpentSeconds")).value_or(seconds("UpscaledSpentSeconds")),
                 Number(Value(fields, "Upscaled.ComparisonSeconds")).value_or(seconds("UpscaledComparisonSeconds")));
+            const auto nativeExtra = seconds("Native.ExtraPlacementSpentSeconds");
+            const auto upscaledExtra = seconds("Upscaled.ExtraPlacementSpentSeconds");
+            if (nativeExtra > 0. || upscaledExtra > 0.)
+                ImGui::TextWrapped("Released reserve used: Native %.1f s, Upscaled %.1f s", nativeExtra, upscaledExtra);
         }
         for (size_t i = 0; i < run.Phases.size(); ++i)
         {
@@ -2320,7 +2324,7 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 for (const auto& [key, value] : fields)
                     if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
                         ImGui::TextWrapped("%s  %s", key.c_str() + prefix.size(), value.c_str());
-                for (const auto* key : {"PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
+                for (const auto* key : {"BudgetSource", "PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
                     if (const auto& value = Value(fields, key); !value.empty())
                         ImGui::TextWrapped("%s", value.c_str());
                 const auto& fps = Value(fields, "FPS");
