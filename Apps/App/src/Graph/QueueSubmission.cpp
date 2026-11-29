@@ -275,6 +275,140 @@ QueueSubmission::TransferBuffer QueueSubmission::CreateTransferBuffer(Id first, 
     }
     return buffer;
 }
+
+QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RESOURCE_DESC& shape,
+    TransferPath first, std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline)
+{
+    using Clock = std::chrono::steady_clock;
+    constexpr unsigned deliveries = 8;
+    const size_t count = second ? 2 : 1;
+    struct Stream
+    {
+        TransferPath Path{};
+        Queue Target{};
+        TransferBuffer Shared;
+        std::array<GDX12ResourceHandle, 2> Local;
+        std::array<ComPtr<ID3D12CommandAllocator>, 2> Allocators;
+        std::array<std::array<ComPtr<ID3D12GraphicsCommandList>, deliveries>, 2> Commands;
+        std::array<std::array<std::vector<ID3D12CommandList*>, deliveries>, 2> Packets;
+        std::array<CompletionToken, 2> Tokens;
+        ComPtr<ID3D12Fence> Gate;
+    };
+    std::array<Stream, 2> streams;
+    TransferSample result;
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto& stream = streams[i];
+        stream.Path = i == 0 ? first : *second;
+        // Separate queue timelines allow two paths touching the same adapter to overlap.
+        stream.Target = i == 0 ? Queue::Copy : Queue::Direct;
+        const auto type = i == 0 ? D3D12_COMMAND_LIST_TYPE_COPY : D3D12_COMMAND_LIST_TYPE_DIRECT;
+        const auto [from, to] = stream.Path;
+        const auto [low, high] = std::minmax(from, to);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{}, peerLayout{};
+        UINT rows = 0;
+        UINT64 rowBytes = 0, bytes = 0, peerBytes = 0;
+        Device(from).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &layout, &rows, &rowBytes, &bytes);
+        Device(to).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &peerLayout, nullptr, nullptr, &peerBytes);
+        if (!bytes || bytes == UINT64_MAX || peerBytes != bytes ||
+            peerLayout.Footprint.RowPitch != layout.Footprint.RowPitch)
+            throw std::runtime_error("incompatible calibration texture footprints");
+        result.Bytes = rows * rowBytes * layout.Footprint.Depth;
+        stream.Shared = CreateTransferBuffer(low, high, bytes);
+        ThrowIfFailed(Device(from).GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stream.Gate)));
+        for (size_t side = 0; side < 2; ++side)
+        {
+            const auto id = side == 0 ? from : to;
+            auto& device = Device(id);
+            stream.Local[side] = device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape,
+                side == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
+            ThrowIfFailed(device.GetDevice()->CreateCommandAllocator(type, IID_PPV_ARGS(&stream.Allocators[side])));
+            const CD3DX12_TEXTURE_COPY_LOCATION local(stream.Local[side].Get(), 0);
+            const CD3DX12_TEXTURE_COPY_LOCATION shared(stream.Shared.Resources[id == low ? 0 : 1].Get(), layout);
+            for (unsigned round = 0; round < deliveries; ++round)
+            {
+                auto& list = stream.Commands[side][round];
+                ThrowIfFailed(device.GetDevice()->CreateCommandList(0, type, stream.Allocators[side].Get(), nullptr,
+                    IID_PPV_ARGS(&list)));
+                list->CopyTextureRegion(side == 0 ? &shared : &local, 0, 0, 0, side == 0 ? &local : &shared, nullptr);
+                ThrowIfFailed(list->Close());
+                stream.Packets[side][round].push_back(list.Get());
+            }
+        }
+    }
+    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
+    std::array<Event, 2> events{Event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle),
+        Event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle)};
+    if (!events[0] || !events[1]) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
+
+    const auto run = [&](unsigned rounds, uint64_t gateValue)
+    {
+        if (Clock::now() >= deadline) throw std::runtime_error("calibration time expired");
+        std::array<HANDLE, 2> pending{};
+        try
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                auto& s = streams[i];
+                auto& queue = _devices[s.Path.From]->Queues[Index(s.Target)].Queue;
+                ThrowIfFailed(queue->GetCommandQueue()->Wait(s.Gate.Get(), gateValue));
+            }
+            for (unsigned round = 0; round < rounds; ++round)
+                for (size_t i = 0; i < count; ++i)
+                {
+                    auto& s = streams[i];
+                    s.Tokens[0] = Submit(s.Path.From, s.Target, &s.Packets[0][round], 1,
+                        s.Tokens[1] ? std::vector<CompletionToken>{s.Tokens[1]} : std::vector<CompletionToken>{});
+                    s.Tokens[1] = Submit(s.Path.To, s.Target, &s.Packets[1][round], 1, {s.Tokens[0]});
+                }
+            for (size_t i = 0; i < count; ++i)
+            {
+                pending[i] = events[i].get();
+                NotifyOnCompletion(streams[i].Tokens[1], pending[i]);
+            }
+        }
+        catch (...)
+        {
+            for (size_t i = 0; i < count; ++i) streams[i].Gate->Signal(gateValue);
+            CheckHealth();
+            for (size_t i = 0; i < count; ++i)
+                for (auto token : streams[i].Tokens)
+                    if (token) Wait(token);
+            throw;
+        }
+        const auto start = Clock::now();
+        for (size_t i = 0; i < count; ++i) ThrowIfFailed(streams[i].Gate->Signal(gateValue));
+        std::array<double, 2> seconds{};
+        const auto wait = [&](DWORD active)
+        {
+            DWORD done;
+            do
+            {
+                done = WaitForMultipleObjects(active, pending.data(), FALSE, 100);
+                if (done == WAIT_TIMEOUT) CheckHealth();
+            } while (done == WAIT_TIMEOUT);
+            if (done == WAIT_FAILED) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
+            return done - WAIT_OBJECT_0;
+        };
+        const auto stream = wait(DWORD(count));
+        seconds[stream] = std::chrono::duration<double>(Clock::now() - start).count();
+        if (second)
+        {
+            pending[0] = pending[1 - stream];
+            wait(1);
+            seconds[1 - stream] = std::chrono::duration<double>(Clock::now() - start).count();
+        }
+        CheckHealth();
+        return seconds;
+    };
+    if (!second) result.DeliveryMs = 1000 * run(1, 1)[0];
+    const auto seconds = run(deliveries, 2);
+    const double mb = double(deliveries) * result.Bytes / 1e6;
+    for (size_t i = 0; i < count; ++i) result.MBps[i] = mb / seconds[i];
+    result.TotalMBps = count * mb / (std::max)(seconds[0], seconds[1]);
+    return result;
+}
+
 void QueueSubmission::Check() const {
     if(_quarantined.load()) throw std::runtime_error("submission domain quarantined");
     try {

@@ -46,8 +46,7 @@ GDX12LightGridConstants BuildLightGridConstants(const Matrix& projection, const 
     const float gridFar = (std::max)(nearPlane * 2, infinite ? settings.FarDepthCm : (std::min)(farPlane, settings.FarDepthCm));
     if (!std::isfinite(gridFar)) throw std::invalid_argument("Invalid light grid depth range");
     GDX12LightGridConstants constants;
-    constants.Size = { (width - 1) / settings.TileSize + 1, (height - 1) / settings.TileSize + 1,
-        settings.DepthSlices, static_cast<UINT>((lightCount + 31) / 32) };
+    constants.Size = LightGridSize(width, height, lightCount, settings);
     constants.Depth = { settings.DepthSlices / std::log2(gridFar / nearPlane), 0, float(settings.TileSize), nearPlane };
     constants.Depth.y = -std::log2(nearPlane) * constants.Depth.x;
     const size_t cells = size_t(constants.Size.x) * constants.Size.y * settings.DepthSlices;

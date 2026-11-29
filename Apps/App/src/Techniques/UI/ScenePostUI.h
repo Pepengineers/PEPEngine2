@@ -30,6 +30,7 @@ class ScenePostUI
 	const std::string& PostFallback() const { return _postFallback; }
 	const std::string& ReconstructionFailure() const;
 	Id PostDevice() const;
+	Id PresentationDevice() const;
 	CompletionToken ReconstructionFence(CompletionToken local) const;
 	bool ReconstructionRecorded() const;
 	void DrainPost();

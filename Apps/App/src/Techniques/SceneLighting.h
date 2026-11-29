@@ -21,6 +21,7 @@ class SceneLighting
 	void Freeze(SceneGeometry&, UINT slot, const std::shared_ptr<QueueSubmission>&, Id aoDevice);
 	void RetireShadowSkinInputs(UINT slot);
 	Id AOExecutionDevice() const { return _frames.at(_slot).AO->ExecutionDevice(); }
+	UINT BenchmarkLightCount() const { return _frames.at(_slot).LightCount; }
 	std::optional<Executor::PacketExchange> AOExchange(const Schedule& schedule)
 	{
 		return _frames.at(_slot).AO->Exchange(schedule, _aoHistory);

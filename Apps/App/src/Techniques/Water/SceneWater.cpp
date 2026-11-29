@@ -462,6 +462,14 @@ struct SceneWater::Remote
 	}
 };
 
+uint64_t SceneWater::DisplayPayloadBytes() const
+{
+	uint64_t bytes = 0;
+	for (const auto& source : _surface.DrawSources())
+		bytes += uint64_t(source.Particles->GetElementCount()) * sizeof(XMFLOAT4);
+	return bytes;
+}
+
 SceneWater::SceneWater(GDX12DeviceResources& resources, RenderPipelineCommonData& common)
     : _resources(resources),
       _collector(BenchmarkEngine::GetLocator().GetModule<SceneManagerModule>()), _surface(resources, &common)

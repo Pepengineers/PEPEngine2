@@ -169,6 +169,9 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
             throw std::runtime_error(result.Error);
+        const auto transferDeadline = (std::min)(_phaseDeadline - std::chrono::ceil<Clock::duration>(
+            std::chrono::duration<double>(PlacementFullCost())), Clock::now() + std::chrono::seconds(2));
+        _placementSearch.CalibrateTransfers(submissions, transferDeadline);
     }
     else _trial = {1, {}, "current settings", true};
     BeginPlacementTrial(world, console, pipeline, _trial, true);
@@ -212,6 +215,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     }
     if (_trial.SourceTrial) TrialField("SourceTrial", std::to_string(_trial.SourceTrial));
     if (_trial.SourcePass) TrialField("SourcePassId", std::to_string(_trial.SourcePass));
+    if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", "probe started");
     TrialField("Source", _trial.Source);
     TrialField("Scope", _trial.InspectImage ? "image mode discovery" : _trial.Full ? "full route" : "common windows");
     TrialField("PacketTimingRequested",
@@ -528,6 +532,11 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
         return false;
     }
     ObservePlacement(pipeline);
+    if (_calibrating && _multiGPU)
+    {
+        const auto [lights, waterPayload] = pipeline.BenchmarkTransferScene();
+        _placementSearch.ObserveTransferScene(lights, waterPayload);
+    }
     if (!_manualPlacement)
     {
         if (!_trial.Full && _frames.empty() && _trialFailure == TrialFailure::None)
@@ -559,6 +568,11 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
     if (_trial.InspectImage)
     {
         const auto available = _trialFailure == TrialFailure::SdkBudget ? std::nullopt : std::optional{_trialSdkFrameVerified};
+        if (available.value_or(false))
+        {
+            const auto present = pipeline.BenchmarkPresentationDevice();
+            _placementSearch.ObserveTransferLayout(_trial, _trialResult.Render, present ? int(present) - 1 : -1);
+        }
         _placementSearch.RecordImageMode(_trial, available, _journal);
         if (!_trialConfig.empty())
         {
@@ -835,6 +849,11 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
         return;
     }
     _trialResult.PassId = _trialLastPass;
+    if (_trialResult.Valid)
+    {
+        const auto present = pipeline.BenchmarkPresentationDevice();
+        _placementSearch.ObserveTransferLayout(_trial, _trialResult.Render, present ? int(present) - 1 : -1);
+    }
     _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure);
     if (auto references = _placementSearch.TakeReferenceUpdate())
         _store.SaveReferences(_measurementConditions, _placementProfile, std::move(*references));
@@ -920,6 +939,7 @@ void BistroBenchmark::WritePlacementTrialReport(BistroRenderPipeline& pipeline, 
     }
     TrialField("FailureCode", std::to_string(unsigned(_trialFailure)));
     TrialField("Status", status);
+    if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", status);
     _trialPending = false;
 }
 

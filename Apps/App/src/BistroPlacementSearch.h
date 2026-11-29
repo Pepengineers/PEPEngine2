@@ -6,6 +6,7 @@
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
 #include <cstdint>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <optional>
@@ -17,6 +18,7 @@
 #include <vector>
 
 namespace BistroBenchmarkData { class RunJournal; }
+namespace BistroRender { class QueueSubmission; }
 
 namespace BistroPlacement
 {
@@ -226,6 +228,9 @@ struct Trial
     std::int64_t SourcePass = 0;
     bool IsCalibration = false;
     CandidateClass Candidate = CandidateClass::Default;
+    bool HasTransferEstimate = false;
+    bool TransferDeferred = false;
+    bool ImageTuningProbe = false;
 
     TrialPurpose Purpose() const;
 };
@@ -237,6 +242,9 @@ public:
         : _profile(profile), _techniques(techniques) {}
 
     void LinkBaseline(const std::vector<ReferenceSeed>& references);
+    void CalibrateTransfers(BistroRender::QueueSubmission& submissions, std::chrono::steady_clock::time_point deadline);
+    void ObserveTransferLayout(const Trial& trial, Size render, int presentOwner);
+    void ObserveTransferScene(unsigned lights, uint64_t waterPayload);
     std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
         bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
@@ -354,7 +362,9 @@ private:
     const Result* QualityShort(const Config& settings) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
     void QueueQualityAlternative(Config settings, const std::string& source);
-    bool HasQueuedProbes() const { return !_pending.empty() || !_priority.empty(); }
+    bool HasQueuedProbes() const { return !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
+    void EstimateTransfers(Trial& trial);
+    bool CanRunDeferredProbe(const Trial& trial) const;
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
@@ -426,6 +436,7 @@ private:
     {
         Result Reference, ReferenceProbe;
         std::optional<Result> Challenger, Upgraded;
+        std::deque<Trial> Deferred;
         size_t NextProvider = 0;
         bool CheckedHigher = false;
     };
@@ -439,6 +450,8 @@ private:
     std::vector<int> _adapters;
     int _stagePeer = -1;
     std::optional<Result> _stageAnchor, _imageNativeMeasurement;
+    std::optional<Result> _transferAnchor;
+    std::optional<Result> _previousNativeLeader;
     std::optional<Config> _nativeStageAssignments;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::vector<Placement> _placements;
@@ -447,7 +460,24 @@ private:
     std::array<bool, std::size(Techniques)> _fixedQuality{};
     std::array<bool, std::size(Techniques)> _available{};
     std::array<std::array<bool, std::size(Techniques)>, 2> _qualityAvailable{};
-    std::deque<Trial> _pending, _priority;
+    std::deque<Trial> _pending, _priority, _deferredTransfers;
+    using TransferPath = std::pair<int, int>;  // DXGI indices, -1 is the scene adapter.
+    struct TransferSample
+    {
+        uint64_t Bytes;
+        double DeliveryMs, MBps;
+    };
+    struct TransferTraffic;
+    TransferTraffic DescribeTraffic(const Config& config, Size render, std::optional<int> present) const;
+    std::map<TransferPath, std::vector<TransferSample>> _transferPaths;
+    std::map<std::pair<TransferPath, TransferPath>, std::vector<TransferSample>> _jointTransfers;
+    std::map<std::tuple<int, int, int>, Size> _transferRenderSizes;
+    std::map<int, int> _presentOwners;
+    BistroRender::QueueSubmission* _transferSubmissions = nullptr;
+    BistroBenchmarkData::RunJournal* _transferJournal = nullptr;
+    Size _customCloudPicture{};
+    std::optional<unsigned> _minTransferLights;
+    std::optional<uint64_t> _minWaterPayload;
     struct PeerCoverage
     {
         size_t Attempt = 0, Completed = 0, Consumed = 0;
@@ -456,10 +486,7 @@ private:
     struct MeasuredProposal
     {
         double ParentFrameMs;
-        CandidateClass Kind;
-        std::string Source;
-        size_t SourceTrial;
-        std::int64_t SourcePass;
+        Trial Probe;
     };
     std::map<Config, MeasuredProposal> _proposals;
     std::set<Config> _dispatched;

@@ -43,6 +43,13 @@ class ProbeTransfer
 
     UINT MipCount() const { return _mips; }
     UINT64 TransferBytes() const { return _bytes; }
+    static uint64_t FacePayloadBytes(UINT resolution)
+    {
+        uint64_t bytes = 0;
+        for (; resolution; resolution >>= 1)
+            bytes += uint64_t(resolution) * resolution * 8;
+        return bytes;
+    }
 
     Id AppendExport(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work,
                     ID3D12Resource* filtered, UINT firstFace, UINT faceCount, UINT sourceCube = 0) const
@@ -104,14 +111,7 @@ class ProbeTransfer
                                     cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
                                 }
                         });
-        UINT64 bytes = 0;
-        for (UINT face = firstFace; face < firstFace + faceCount; ++face)
-            for (UINT mip = 0; mip < _mips; ++mip)
-            {
-                const auto& footprint = _footprints[face * _mips + mip].Footprint;
-                bytes += UINT64(footprint.Width) * footprint.Height * 8;
-            }
-        graph.Operations[operation].TransferBytes = bytes;
+        graph.Operations[operation].TransferBytes = faceCount * FacePayloadBytes(_resolution);
         return operation;
     }
 

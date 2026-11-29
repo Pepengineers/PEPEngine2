@@ -9,6 +9,11 @@ struct GDX12LightGridSettings
     float FarDepthCm;
 };
 GDX12LightGridSettings GetLightGridSettings();
+inline XMUINT4 LightGridSize(UINT width, UINT height, size_t lightCount, GDX12LightGridSettings settings)
+{
+    return {(width - 1) / settings.TileSize + 1, (height - 1) / settings.TileSize + 1,
+        settings.DepthSlices, UINT((lightCount + 31) / 32)};
+}
 
 struct GDX12LightGridConstants
 {

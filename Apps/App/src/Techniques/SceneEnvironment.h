@@ -19,6 +19,7 @@ class SceneEnvironment
     void Freeze(double simulationDelta, std::optional<double> routeTime, Executor&, uint64_t frame);
     void ResetClouds();
     Id BenchmarkCloudsOwner() const;
+    static D3D12_RESOURCE_DESC CloudTransferShape(UINT width, UINT height, unsigned quality);
     D3D12_GPU_DESCRIPTOR_HANDLE AddCloudReads(Graph&, std::vector<ID3D12Resource*>&, std::vector<Access>&);
     void Resize()
     {

@@ -35,7 +35,7 @@ std::string Escape(std::string_view value)
 
 void TextField(std::ostream& html, const char* label, std::string_view value)
 {
-    if (!value.empty()) html << "<p><strong>" << label << "</strong> &nbsp; " << Escape(value) << "</p>";
+    if (!value.empty()) html << "<p><strong>" << Escape(label) << "</strong> &nbsp; " << Escape(value) << "</p>";
 }
 
 fs::path SaveReport(const fs::path& directory, const std::wstring& name, const std::string& page)
@@ -132,6 +132,30 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
     html << std::setprecision(3) << run.SaveSeconds << " s saving SQLite";
     if (run.PresetSaveSeconds) html << " &nbsp; / &nbsp; " << *run.PresetSaveSeconds << " s saving presets";
     html << "</p>" << std::setprecision(1);
+
+    if (!run.Profile.empty())
+    {
+        html << "<details><summary>Inter-adapter transfer budget</summary>"
+             << "<p>Estimates use decimal MB and the profile's target frame rate.</p>"
+             << "<details><summary>Calibration</summary>";
+        for (const auto& [key, value] : run.TransferCalibration) TextField(html, key.c_str(), value);
+        html << "</details>";
+        for (const auto& [id, fields] : run.ReconstructionTrials)
+        {
+            const auto& decision = Value(fields, "TransferBudget.Decision");
+            if (decision.empty()) continue;
+            html << "<details><summary>#" << Escape(id) << " " << Escape(Value(fields, "Source"))
+                 << " / " << Escape(decision) << " / " << Escape(Value(fields, "TransferBudget.Outcome")) << "</summary>";
+            constexpr auto prefix = std::string_view("TransferBudget.");
+            for (const auto& [key, value] : fields)
+                if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
+                    TextField(html, key.c_str() + prefix.size(), value);
+            TextField(html, "FPS", Value(fields, "FPS"));
+            TextField(html, "p95 (ms)", Value(fields, "P95ms"));
+            html << "</details>";
+        }
+        html << "</details>";
+    }
 
     const auto writeMetrics = [&](const Pass& measured) {
         html << "<td class=\"number\">" << measured.Frames << "</td><td class=\"number\">";

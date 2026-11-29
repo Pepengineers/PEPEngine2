@@ -181,6 +181,9 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
     bool allowUpscalers, std::map<int, int> preferredProviders)
 {
     _adapters = std::move(adapters);
+    _transferJournal = &journal;
+    _customCloudPicture = {console.FindConsoleVariable(L"Render.CloudPicture.Width").GetUInt(),
+        console.FindConsoleVariable(L"Render.CloudPicture.Height").GetUInt()};
     _remote = remote;
     _aoDepthNormals = console.FindConsoleVariable(L"Render.DepthNormals.PrepassEnabled").GetBool();
     _windAlgorithm = console.FindConsoleVariable(L"Render.Wind.Algorithm").GetString();
@@ -315,6 +318,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     ClearProbeState();
     _probeIndex = 0;
     _stageAnchor.reset();
+    _transferAnchor.reset();
     if (Upscaled() && !_allowUpscalers) return false;
     if (RemotePhase())
     {
@@ -327,6 +331,9 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
             return false;
         }
         _stageAnchor = *reference;
+        if (!Upscaled()) _previousNativeLeader = *reference;
+        _transferAnchor = Upscaled() && !reference->Remote && _previousNativeLeader
+            ? *_previousNativeLeader : *reference;
         journal.Config("PlacementDecision", "GPU " + std::to_string(peer) +
             " added to trial " + std::to_string(reference->Id) +
             "; other adapters excluded by stage order and existing remote assignments preserved");
@@ -475,7 +482,7 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal)
 
 void Search::ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const
 {
-    if (!_pending.empty() || !_priority.empty() || !_proposals.empty())
+    if (HasQueuedProbes() || !_proposals.empty())
         journal.Config("PlacementDecision", std::string(ImageModeName(Upscaled() ? ImageMode::Upscaled : ImageMode::NativeAA)) +
             " GPU " + std::to_string(_stagePeer) + ": remaining probes skipped by budget to reserve a full route");
 }
@@ -490,19 +497,15 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal)
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::MeasuredRefinement,
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::NativeAA};
         const auto slot = proposalSlots[_probeIndex % std::size(proposalSlots)];
-        if (!_proposals.empty() && (slot != CandidateClass::Scheduled || !HasQueuedProbes()))
+        if (!_proposals.empty() && (slot != CandidateClass::Scheduled || (_priority.empty() && _pending.empty())))
         {
             const auto order = [slot](const MeasuredProposal& proposal) {
-                return std::pair{proposal.Kind != slot, proposal.ParentFrameMs};
+                return std::pair{proposal.Probe.Candidate != slot, proposal.ParentFrameMs};
             };
             const auto best = std::min_element(_proposals.begin(), _proposals.end(), [&](const auto& a, const auto& b) {
                 return order(a.second) < order(b.second);
             });
-            trial = Make(best->first, std::move(best->second.Source), false);
-            trial.RequireLive = RemotePhase();
-            trial.SourceTrial = best->second.SourceTrial;
-            trial.SourcePass = best->second.SourcePass;
-            trial.Candidate = best->second.Kind;
+            trial = std::move(best->second.Probe);
             _proposals.erase(best);
         }
         else
@@ -518,9 +521,23 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal)
         const auto previous = _short.find(trial.Settings);
         const bool needsLiveTiming = trial.RequireLive && previous != _short.end() && previous->second.Reused;
         if (!needsLiveTiming && (previous != _short.end() || (RemotePhase() && !_dispatched.insert(trial.Settings).second))) continue;
-        if (SupportsImage(trial.Settings)) return trial;
+        if (SupportsImage(trial.Settings))
+        {
+            if (!trial.TransferDeferred) return trial;
+            _deferredTransfers.push_back(std::move(trial));
+            continue;
+        }
         journal.TrialField(trial.Id, "Source", trial.Source);
         journal.TrialField(trial.Id, "SourceTrial", std::to_string(trial.SourceTrial));
+        journal.TrialField(trial.Id, "Status", "skipped: image mode unavailable on post adapter");
+    }
+    while (!_deferredTransfers.empty())
+    {
+        auto trial = std::move(_deferredTransfers.front());
+        _deferredTransfers.pop_front();
+        const auto previous = _short.find(trial.Settings);
+        if (previous != _short.end() && (!trial.RequireLive || !previous->second.Reused)) continue;
+        if (CanRunDeferredProbe(trial)) return trial;
         journal.TrialField(trial.Id, "Status", "skipped: image mode unavailable on post adapter");
     }
     return {};
@@ -704,14 +721,15 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             _fullSettings.insert(trial.Settings);
         return;
     }
-    const bool differentLayout = result.MixedOwners || (_tuningImage && !(trial.Settings == result.Settings));
+    const bool imageTuning = _tuningImage || trial.ImageTuningProbe;
+    const bool differentLayout = result.MixedOwners || (imageTuning && !(trial.Settings == result.Settings));
     if (!result.Valid || differentLayout)
     {
         _failedProbes.insert(trial.Settings);
         ++_rejected[Upscaled()];
         if (result.Valid && differentLayout)
             journal.TrialField(trial.Id, "ComparisonEligibility", "effective placement differs from requested layout");
-        if (!RemotePhase() || _tuningImage) return;
+        if (!RemotePhase() || imageTuning) return;
         if (rejection == TrialFailure::ReflectionDeadlineMissed)
         {
             ExpandPolicies(trial, result);
@@ -727,7 +745,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         effective = result;
     }
     effective.ConfirmationSettings = effective.Settings;
-    if (RemotePhase() && !_tuningImage) ComparePlacement(trial, effective, journal);
+    if (RemotePhase() && !imageTuning) ComparePlacement(trial, effective, journal);
     if (RemotePhase() && !Upscaled() && result.Remote && !result.MixedOwners && result.Settings.Owners[Post] >= 0 &&
         result.Settings == trial.Settings)
     {
@@ -757,7 +775,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             }
         return;
     }
-    if (_tuningImage)
+    if (imageTuning)
     {
         ObserveComposition(result);
         return;
@@ -934,7 +952,13 @@ bool Search::BeginImageSearch(int owner)
 void Search::BeginLockedPlacements(BistroBenchmarkData::RunJournal& journal)
 {
     _tuningImage = false;
+    auto deferred = std::move(_deferredTransfers);
+    for (auto* queue : {&_priority, &_pending})
+        for (auto& trial : *queue)
+            if (trial.TransferDeferred) deferred.push_back(std::move(trial));
     ClearProbeState();
+    _deferredTransfers = std::move(deferred);
+    for (const auto& trial : _deferredTransfers) _scheduled.insert(trial.Settings);
     if (!_stageAnchor->Settings.Upscaled())
     {
         const Result* measured = nullptr;
@@ -952,6 +976,7 @@ void Search::ClearProbeState()
     _short.clear();
     _pending.clear();
     _priority.clear();
+    _deferredTransfers.clear();
     _scheduled.clear();
     _dispatched.clear();
     _failedProbes.clear();
@@ -1103,6 +1128,17 @@ bool Search::ApplyLockedImage(Config& config) const
     return true;
 }
 
+bool Search::CanRunDeferredProbe(const Trial& trial) const
+{
+    if (SupportsImage(trial.Settings)) return true;
+    if (!trial.ImageTuningProbe || _tuningImage || !RemotePhase()) return false;
+    const auto& config = trial.Settings;
+    const int owner = config.Owners[Post];
+    const auto provider = _referenceProviders.find(owner);
+    return owner == _imageOwner && provider != _referenceProviders.end() && config.Provider == provider->second &&
+        Step(config) < Steps(owner).size() && !_unavailableModes.count({owner, config.Provider, config.Preset});
+}
+
 std::vector<Config> Search::AtStep(const Config& base, size_t step) const
 {
     const auto owner = base.Owners[Post];
@@ -1134,9 +1170,18 @@ std::optional<Trial> Search::NextImageQualityProbe()
     const auto tryProbe = [&](Config config, const char* source) -> std::optional<Trial>
     {
         config = Canonical(std::move(config));
-        if (!SupportsImage(config) || _short.count(config) || _failedProbes.count(config)) return {};
+        if (!SupportsImage(config) || _short.count(config) || _failedProbes.count(config) ||
+            _scheduled.count(config)) return {};
         auto trial = Make(config, source, false);
         trial.RequireLive = true;
+        trial.ImageTuningProbe = true;
+        EstimateTransfers(trial);
+        if (trial.TransferDeferred)
+        {
+            _scheduled.insert(config);
+            _deferredTransfers.push_back(std::move(trial));
+            return {};
+        }
         return trial;
     };
     const auto reduce = [&](Config& base, Level from, Level to, const char* source) -> std::optional<Trial>
@@ -1171,6 +1216,14 @@ std::optional<Trial> Search::NextImageQualityProbe()
     {
         high = AtStep(high, step).front();
         if (auto trial = tryProbe(high, "find the highest reference preset with full High")) return trial;
+        const auto key = Canonical(high);
+        if (!QualityShort(key) && _scheduled.count(key) && !_failedProbes.count(key))
+        {
+            for (size_t alternate = step; alternate-- > 0;)
+                if (auto trial = tryProbe(AtStep(high, alternate).front(), "measure another full High reference preset"))
+                    return trial;
+            return {};
+        }
         if (passed(QualityShort(high)))
         {
             lower = step;
@@ -1278,10 +1331,11 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& jou
         if (_profile == Quality)
         {
             if (auto probe = NextImageQualityProbe()) return probe;
+            if (auto probe = NextProbe(journal)) return probe;
         }
         else
         {
-            if (_pending.empty() && _priority.empty()) AdvancePerformance(journal);
+            if (!HasQueuedProbes()) AdvancePerformance(journal);
             if (auto probe = NextProbe(journal)) return probe;
         }
     }
@@ -1337,9 +1391,25 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal
         if (config.Provider == reference.Settings.Provider) continue;
         const bool supported = CanRequestMode(config.Provider, config.Preset) &&
             !_unavailableModes.count({config.Owners[Post], config.Provider, config.Preset});
-        if (supported && canProbe) return make(config, "challenger on the reference preset", false);
+        if (supported)
+        {
+            auto trial = make(config, "challenger on the reference preset", false);
+            EstimateTransfers(trial);
+            if (canProbe && !trial.TransferDeferred) return trial;
+            if (trial.TransferDeferred)
+            {
+                state.Deferred.push_back(std::move(trial));
+                continue;
+            }
+        }
         journal.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
             std::to_string(config.Provider) + " " + ModeName(config.Preset));
+    }
+    if (canProbe && !state.Deferred.empty())
+    {
+        auto trial = std::move(state.Deferred.front());
+        state.Deferred.pop_front();
+        return trial;
     }
     const double target = Threshold[_profile];
     if (state.Challenger && !std::exchange(state.CheckedHigher, true) && GateFps(*state.Challenger) >= target)
@@ -1351,7 +1421,12 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal
             higher.Preset = int(ImageOrder[next]);
             const bool supported = CanRequestMode(higher.Provider, higher.Preset) &&
                 !_unavailableModes.count({higher.Owners[Post], higher.Provider, higher.Preset});
-            if (supported && canProbe) return make(higher, "one preset higher for the best challenger", false);
+            if (supported)
+            {
+                auto trial = make(higher, "one preset higher for the best challenger", false);
+                EstimateTransfers(trial);
+                if (canProbe) return trial;
+            }
             journal.Config(prefix + (supported ? "SkippedBudget" : "UnavailablePreset"),
                 std::to_string(higher.Provider) + " " + ModeName(higher.Preset));
         }
@@ -2199,8 +2274,10 @@ void Search::Schedule(Config config, const std::string& source, bool priority, s
     if (!ApplyLockedImage(config) || !SupportsImage(config) || !_scheduled.insert(config).second) return;
     auto trial = Make(config, source, false);
     trial.RequireLive = _tuningImage || RemotePhase();
+    trial.ImageTuningProbe = _tuningImage;
     trial.SourceTrial = sourceTrial;
     trial.SourcePass = sourcePass;
+    EstimateTransfers(trial);
     if (priority) _priority.push_back(std::move(trial));
     else _pending.push_back(std::move(trial));
 }
@@ -2240,10 +2317,26 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
         _dispatched.count(config) || _short.count(config) || _failedProbes.count(config) ||
         !PreservesStageAssignments(config)) return;
     const double cost = MeanFrameMs(parent);
-    auto [it, inserted] = _proposals.try_emplace(config,
-        MeasuredProposal{cost, kind, source, parent.Id, parent.PassId});
-    if (!inserted && (kind == CandidateClass::Mixed || (it->second.Kind == kind && cost < it->second.ParentFrameMs)))
-        it->second = {cost, kind, std::move(source), parent.Id, parent.PassId};
+    auto it = _proposals.find(config);
+    if (it == _proposals.end())
+    {
+        auto trial = Make(config, std::move(source), false);
+        trial.RequireLive = RemotePhase();
+        trial.Candidate = kind;
+        trial.SourceTrial = parent.Id;
+        trial.SourcePass = parent.PassId;
+        EstimateTransfers(trial);
+        _proposals.emplace(config, MeasuredProposal{cost, std::move(trial)});
+    }
+    else if (kind == CandidateClass::Mixed || (it->second.Probe.Candidate == kind && cost < it->second.ParentFrameMs))
+    {
+        it->second.ParentFrameMs = cost;
+        auto& trial = it->second.Probe;
+        trial.Candidate = kind;
+        trial.Source = std::move(source);
+        trial.SourceTrial = parent.Id;
+        trial.SourcePass = parent.PassId;
+    }
     _scheduled.insert(std::move(config));
 }
 

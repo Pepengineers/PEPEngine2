@@ -4,6 +4,7 @@
 #include "Engine.RendererDX12/GDX12Device.h"
 #include "Engine.RendererDX12/GDX12DeviceFactory.h"
 #include <array>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <atomic>
@@ -57,6 +58,16 @@ public:
     };
     TransferBuffer CreateTransferBuffer(Id remote, uint64_t bytes) const;
     TransferBuffer CreateTransferBuffer(Id first, Id second, uint64_t bytes) const;
+    struct TransferPath { Id From, To; };
+    struct TransferSample
+    {
+        uint64_t Bytes = 0;
+        double DeliveryMs = 0;
+        std::array<double, 2> MBps{};
+        double TotalMBps = 0;
+    };
+    TransferSample MeasureTransfer(const D3D12_RESOURCE_DESC& shape, TransferPath first,
+        std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline);
     void CheckHealth() const;
     bool Complete(CompletionToken) const;
     void NotifyOnCompletion(CompletionToken, HANDLE event) const;

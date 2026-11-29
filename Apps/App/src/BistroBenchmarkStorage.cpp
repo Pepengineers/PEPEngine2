@@ -537,14 +537,17 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
     Statement fields(db, "SELECT name,value FROM run_field WHERE run_id=? ORDER BY rowid");
     fields.Bind(run.Id);
     run.Fields = ReadFields(fields);
+    if (std::none_of(run.Fields.begin(), run.Fields.end(), [](const auto& field) {
+        return field.Name == "TransferCalibration.Status";
+    })) run.Fields.push_back({"TransferCalibration.Status", "no calibration data recorded"});
     Statement trials(db, R"sql(
-        SELECT trial_id,name,value FROM trial_field WHERE run_id=? AND name IN (
+        SELECT trial_id,name,value FROM trial_field WHERE run_id=? AND (name IN (
             'Scope','Source','ReconstructionFallback','ReconstructionComparison','RequestedPostDevice','EffectivePostDevice',
             'ComparisonRole','ComparisonEligibility','RequestedImageMode','Render.Display.ImageMode',
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',
             'ReconstructionApplied','ReconstructionFrameVerified','Status','FPS','P95ms','InternalScale','SdkCheckSeconds',
-            'WallSeconds','LastPassId','PublicationError')
+            'WallSeconds','LastPassId','PublicationError') OR name GLOB 'TransferBudget.*')
         ORDER BY trial_id,rowid
     )sql");
     trials.Bind(run.Id);

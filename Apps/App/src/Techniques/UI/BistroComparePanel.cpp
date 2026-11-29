@@ -516,6 +516,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
     run.PlacementStages.clear();
     run.ReconstructionOwners.clear();
     run.ReconstructionTrials.clear();
+    run.TransferCalibration.clear();
     run.ReconstructionTimes.clear();
     run.ReconstructionDiscovery.clear();
     run.Reconstructions.clear();
@@ -546,6 +547,8 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             if (!value.empty() && value.front() == '[' && end != value.npos)
                 adapterLabels[value.substr(1, end - 1)] = value;
         }
+        else if (key.rfind("TransferCalibration.", 0) == 0)
+            run.TransferCalibration.push_back({key.substr(std::string_view("TransferCalibration.").size()), value});
         else if (key == "BaseBudgetSeconds") run.BaseBudget = Number(value);
         else if (key == "AddedFullRouteSeconds") run.AddedRoutes = Number(value);
         else if (key == "ReconstructionBudgetSeconds") run.ReconstructionBudget = Number(value);
@@ -2352,6 +2355,39 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     };
     drawReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");
     drawReconstruction(run.Reconstructions, ComparisonColumns, "Reconstruction comparisons");
+
+    if (!run.Profile.empty() && ImGui::TreeNode("Inter-adapter transfer budget"))
+    {
+        if (ImGui::TreeNode("Calibration"))
+        {
+            for (const auto& [key, value] : run.TransferCalibration)
+                ImGui::TextWrapped("%s  %s", key.c_str(), value.c_str());
+            ImGui::TreePop();
+        }
+        ImGui::TextWrapped("Estimates use decimal MB and the profile's target frame rate.");
+        for (const auto& [id, fields] : run.ReconstructionTrials)
+        {
+            const auto& decision = Value(fields, "TransferBudget.Decision");
+            if (decision.empty()) continue;
+            const auto& outcome = Value(fields, "TransferBudget.Outcome");
+            const auto& source = Value(fields, "Source");
+            ImGui::PushID(id.c_str());
+            if (ImGui::TreeNode("TransferTrial", "#%s  %s  /  %s  /  %s",
+                id.c_str(), source.c_str(), decision.c_str(), outcome.c_str()))
+            {
+                constexpr auto prefix = std::string_view("TransferBudget.");
+                for (const auto& [key, value] : fields)
+                    if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
+                        ImGui::TextWrapped("%s  %s", key.c_str() + prefix.size(), value.c_str());
+                const auto& fps = Value(fields, "FPS");
+                if (!fps.empty())
+                    ImGui::TextWrapped("%s FPS  /  p95 %s ms", fps.c_str(), Value(fields, "P95ms").c_str());
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
 
     if (winner)
     {

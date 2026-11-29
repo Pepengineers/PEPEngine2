@@ -95,6 +95,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 	const auto& BenchmarkPostFallback() const { return _post->PostFallback(); }
 	const auto& BenchmarkReconstructionFailure() const { return _post->ReconstructionFailure(); }
 	BistroRender::Id BenchmarkPostDevice() const { return _post->PostDevice(); }
+	BistroRender::Id BenchmarkPresentationDevice() const { return _post->PresentationDevice(); }
 	bool BenchmarkReconstructionRecorded() const { return _post->ReconstructionRecorded(); }
 	BistroRender::CompletionToken BenchmarkReconstructionFence() const { return _post->ReconstructionFence(BenchmarkFrameFence()); }
 	std::vector<std::pair<std::string, std::string>> PanelAdapters() const;
@@ -118,6 +119,10 @@ class BistroRenderPipeline final : public IRenderPipeline
 	const auto& BenchmarkSubmissions() const { return *_executor->Submissions(); }
 	auto& BenchmarkSubmissions() { return *_executor->Submissions(); }
 	auto BenchmarkTransferBytes() const { return _post->BenchmarkTransferBytes(); }
+	auto BenchmarkTransferScene() const
+	{
+		return std::pair{_lighting->BenchmarkLightCount(), _lighting->Water().DisplayPayloadBytes()};
+	}
 	auto BenchmarkPostEffects() const { return _post->BenchmarkPostEffects(); }
 	void PauseIndependentClocks();
 

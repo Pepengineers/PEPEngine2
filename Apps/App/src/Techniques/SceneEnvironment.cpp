@@ -545,8 +545,9 @@ struct SceneEnvironment::VolumetricClouds
 		const auto budget = Budgets[quality];
 		if (quality)
 		{
-			width = (width * budget.Numerator + budget.Denominator - 1) / budget.Denominator;
-			height = (height * budget.Numerator + budget.Denominator - 1) / budget.Denominator;
+			const auto shape = SceneEnvironment::CloudTransferShape(width, height, quality);
+			width = UINT(shape.Width);
+			height = shape.Height;
 		}
 		const bool resized = Image && (Image->GetWidth() != width || Image->GetHeight() != height);
 		if (quality != Quality || resized || (Secondary ? Secondary->Owner : 0) != device)
@@ -634,6 +635,14 @@ struct SceneEnvironment::VolumetricClouds
 		    " firstConsumer=clustered deferred lighting consumerFence=", completions[Consumer].Value);
 	}
 };
+D3D12_RESOURCE_DESC SceneEnvironment::CloudTransferShape(UINT width, UINT height, unsigned quality)
+{
+	const auto budget = VolumetricClouds::Budgets[quality];
+	return CD3DX12_RESOURCE_DESC::Tex2D(VolumetricClouds::Format,
+	    (width * budget.Numerator + budget.Denominator - 1) / budget.Denominator,
+	    (height * budget.Numerator + budget.Denominator - 1) / budget.Denominator, 1, 1);
+}
+
 SceneEnvironment::SceneEnvironment(GDX12DeviceResources& r, RenderPipelineCommonData& c)
     : _resources(r), _common(c), _cloud(std::make_unique<VolumetricClouds>(r)), _skyViewSampling(r.FrameConstants.size())
 {
