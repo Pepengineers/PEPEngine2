@@ -13,7 +13,7 @@ static AutoConsoleVariable<UINT> NumFrameConstantVariable(
     L"Render.Device.FramesInFlight",
     3,
     L"Number of buffered frames. Positive integer; set before GPU initialization.",
-    EConsoleVariableFlags::ReadOnly,
+    EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly,
     [](const UINT value) { return value > 0 && value <= static_cast<UINT>((std::numeric_limits<int>::max)()); });
 
 void GDX12DeviceResources::Initialize(GDX12Device* device)

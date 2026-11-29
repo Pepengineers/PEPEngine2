@@ -14,7 +14,7 @@ namespace
 {
     DebugConsoleVariable<bool> OptimizeShaders(L"Render.Shaders.Optimize", true,
         L"Optimize runtime DXC shaders. Set to 0 before startup for shader debugging.",
-        EConsoleVariableFlags::ReadOnly);
+        EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly);
 }
 
 GDX12ShaderCompiler* GDX12ShaderCompiler::_instance = nullptr;

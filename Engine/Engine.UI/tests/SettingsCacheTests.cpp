@@ -21,7 +21,8 @@ int main()
             std::snprintf(filter.InputBuf, sizeof(filter.InputBuf), "%s", text);
             filter.Build();
         };
-        AutoConsoleVariable<int> hidden(L"Alpha.Hidden", 1);
+        AutoConsoleVariable<int> hidden(L"Alpha.Hidden", 1, {},
+            EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly);
         const auto update = [&]
         {
             uint64_t revision;
@@ -29,6 +30,10 @@ int main()
             return cache.Update(variables, revision, filter);
         };
         Require(update() && !update(), "Warm tree rebuilt");
+        Require(cache.Root().Children.empty(), "INI-only setting created a group");
+        setFilter("Alpha.Hidden");
+        Require(update() && !cache.Contains(hidden.GetName()), "Search exposed an INI-only setting");
+        filter.Clear();
         auto revision = console.GetConsoleVariableRevision();
         {
             AutoConsoleVariable<int> value(L"Test.Settings.Count", 7, L"Live count");

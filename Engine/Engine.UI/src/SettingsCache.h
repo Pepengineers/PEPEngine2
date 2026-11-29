@@ -39,6 +39,7 @@ namespace Engine::UI
             _root = {};
             for (const auto* variable : variables)
             {
+                if (variable->HasFlag(EConsoleVariableFlags::IniOnly)) continue;
                 const auto name = std::filesystem::path(variable->GetName()).u8string();
                 const auto description = std::filesystem::path(variable->GetDescription()).u8string();
                 if (filter.IsActive() && !filter.PassFilter((name + " " + description).c_str())) continue;

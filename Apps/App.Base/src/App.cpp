@@ -25,13 +25,14 @@ using namespace DirectX;
 namespace Private
 {
     static AutoConsoleVariable<bool> RenderInBackground(
-        L"App.Window.RenderInBackground", true, L"Continue rendering without window focus. Minimize and resize still pause.");
+        L"App.Window.RenderInBackground", true, L"Continue rendering without window focus. Minimize and resize still pause.",
+        EConsoleVariableFlags::IniOnly);
     static AutoConsoleVariable<int> JobThreadCount(
         L"Jobs.ThreadCount", 0, L"Total job threads including the caller; <= 0 uses hardware concurrency. Restart required.",
-        EConsoleVariableFlags::ReadOnly);
+        EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly);
     static AutoConsoleVariable<int> JobBatchSize(
         L"Jobs.BatchSize", 64, L"Default minimum elements per job batch; must be positive. Restart required.",
-        EConsoleVariableFlags::ReadOnly, [](int value) { return value > 0; });
+        EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly, [](int value) { return value > 0; });
 
     static LRESULT CALLBACK MainWndProc(const HWND hwnd, const UINT msg, const WPARAM wParam, const LPARAM lParam)
     {

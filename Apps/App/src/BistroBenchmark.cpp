@@ -722,7 +722,7 @@ ConsoleVariablePatch BistroBenchmark::LocalAdapters(ConsoleModule& console)
     {
         const auto name = variable->GetName();
         constexpr std::wstring_view suffix = L".Adapter";
-        if (variable->GetFlags() == EConsoleVariableFlags::Default && name.size() > suffix.size() &&
+        if (!variable->HasFlag(EConsoleVariableFlags::ReadOnly) && name.size() > suffix.size() &&
             name.substr(name.size() - suffix.size()) == suffix)
             patch.emplace_back(name, "-1");
     }
@@ -753,7 +753,7 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         for (const auto& [name, value] : _launch.Settings)
         {
             const auto& variable = console.FindConsoleVariable(name);
-            if (variable.GetString() != value && variable.GetFlags() == EConsoleVariableFlags::Default)
+            if (variable.GetString() != value && !variable.HasFlag(EConsoleVariableFlags::ReadOnly))
                 changed.emplace_back(name, value);
         }
         Apply(console, changed);

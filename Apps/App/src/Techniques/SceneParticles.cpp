@@ -24,7 +24,7 @@ AutoConsoleVariable<int> CrossSync(L"Render.Particles.CrossSync", 1,
     L"Remote particles: 1 exact current, 0 exact previous (first uses current), 2 independent and 3 frame-driven (newest completed, empty until ready).",
     EConsoleVariableFlags::Default, [](int value) { return value >= 0 && value <= 3; });
 DebugConsoleVariable<bool> LogSnapshots(L"Render.Particles.LogSnapshots", false,
-    L"Read back visible remote particle counts for short MGPU diagnostics.");
+    L"Read back visible remote particle counts for short MGPU diagnostics.", EConsoleVariableFlags::IniOnly);
 
 constexpr State CopySource = D3D12_RESOURCE_STATE_COPY_SOURCE;
 constexpr State CopyDest = D3D12_RESOURCE_STATE_COPY_DEST;

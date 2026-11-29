@@ -22,7 +22,8 @@ namespace BistroRender
 namespace
 {
 bool InspectorFocused = false;
-DebugConsoleVariable<bool> Enabled(L"Render.Debug.SceneTextures", false, L"Show the scene texture inspector (F8).");
+DebugConsoleVariable<bool> Enabled(L"Render.Debug.SceneTextures", false, L"Show the scene texture inspector (F8).",
+	EConsoleVariableFlags::IniOnly);
 constexpr UINT Tile = 512;
 constexpr UINT TilesAcross = 3;
 constexpr UINT Capacity = 6;

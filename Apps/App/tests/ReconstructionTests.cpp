@@ -3,6 +3,7 @@
 #include "Engine.Core/ConsoleModule.h"
 #include "Common/GameTimer.h"
 #include "App.Base/Modules/RenderModule.h"
+#include "../src/Rendering/BistroRenderPipeline.h"
 #include <d3d12sdklayers.h>
 #include <cmath>
 #include <cstring>
@@ -22,7 +23,7 @@ static void Set(const wchar_t* name, int value)
 static void TestRenderSuspension()
 {
     GameTimer timer;
-    RenderModule renderer(nullptr, &timer);
+    RenderModule renderer(nullptr, &timer, std::make_unique<BistroRenderPipeline>(), {});
     auto& common = *renderer.GetRenderPipelineCommonData();
     common.RequestHistoryReset = false;
     renderer.SetFrameGenerationSuspended(false);
@@ -49,7 +50,7 @@ static void TestSettings()
     for (const auto* name : { L"Render.Upscaler.Provider", L"Render.Upscaler.Quality", L"Render.Reconstruction.Restart" })
     {
         auto& cvar = console.FindConsoleVariable(name);
-        Require(cvar.GetFlags() == EConsoleVariableFlags::Default, "Setting is not runtime writable");
+        Require(!cvar.HasFlag(EConsoleVariableFlags::ReadOnly), "Setting is not runtime writable");
         for (auto* invalid : { "-1", "nan", "inf", "18446744073709551616" })
             Require(!cvar.SetFromString(invalid), "Invalid setting accepted");
     }

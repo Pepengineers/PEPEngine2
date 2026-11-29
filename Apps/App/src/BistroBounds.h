@@ -18,7 +18,8 @@ namespace BistroBounds
 {
 #if defined(_DEBUG) || defined(DEBUG)
     inline AutoConsoleVariable<bool> Show(L"App.Bounds.Show", false,
-        L"Show current scene bounds; authored confined effects retain editable layout volumes. Session only.");
+        L"Show current scene bounds; authored confined effects retain editable layout volumes. Session only.",
+        EConsoleVariableFlags::IniOnly);
 #endif
     inline constexpr float InteriorYawDegrees = -28.5f;
 
@@ -34,13 +35,13 @@ namespace BistroBounds
             : _bounds(bounds.Center, Vector3::Max(Vector3(0.01f), Vector3(bounds.Extents))), _localBounds(Vector3::Zero, bounds.Extents),
               _tracked(tracked), Name(name), Color(color),
 #if defined(_DEBUG) || defined(DEBUG)
-              CenterX(Prefix() + L"CenterX", _bounds.Center.x, L"Bounds centre X, world cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default),
-              CenterY(Prefix() + L"CenterY", _bounds.Center.y, L"Bounds centre Y, world cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default),
-              CenterZ(Prefix() + L"CenterZ", _bounds.Center.z, L"Bounds centre Z, world cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default),
-              HalfExtentX(Prefix() + L"HalfExtentX", _bounds.Extents.x, L"Bounds half-size X, cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default, Positive),
-              HalfExtentY(Prefix() + L"HalfExtentY", _bounds.Extents.y, L"Bounds half-size Y, cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default, Positive),
-              HalfExtentZ(Prefix() + L"HalfExtentZ", _bounds.Extents.z, L"Bounds half-size Z, cm", tracked ? EConsoleVariableFlags::ReadOnly : EConsoleVariableFlags::Default, Positive),
-              Visible(Prefix() + L"Visible", true, L"Show this bounds box; does not disable its object"),
+              CenterX(Prefix() + L"CenterX", _bounds.Center.x, L"Bounds centre X, world cm", BoundsFlags(tracked)),
+              CenterY(Prefix() + L"CenterY", _bounds.Center.y, L"Bounds centre Y, world cm", BoundsFlags(tracked)),
+              CenterZ(Prefix() + L"CenterZ", _bounds.Center.z, L"Bounds centre Z, world cm", BoundsFlags(tracked)),
+              HalfExtentX(Prefix() + L"HalfExtentX", _bounds.Extents.x, L"Bounds half-size X, cm", BoundsFlags(tracked), Positive),
+              HalfExtentY(Prefix() + L"HalfExtentY", _bounds.Extents.y, L"Bounds half-size Y, cm", BoundsFlags(tracked), Positive),
+              HalfExtentZ(Prefix() + L"HalfExtentZ", _bounds.Extents.z, L"Bounds half-size Z, cm", BoundsFlags(tracked), Positive),
+              Visible(Prefix() + L"Visible", true, L"Show this bounds box; does not disable its object", EConsoleVariableFlags::IniOnly),
 #endif
               _yawDegrees(yawDegrees)
         {}
@@ -84,6 +85,10 @@ namespace BistroBounds
         float _yawDegrees;
 #if defined(_DEBUG) || defined(DEBUG)
         std::wstring Prefix() const { return L"App.Bounds." + std::wstring(Name.begin(), Name.end()) + L"."; }
+        static EConsoleVariableFlags BoundsFlags(bool tracked)
+        {
+            return tracked ? EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly : EConsoleVariableFlags::Default;
+        }
         static bool Positive(float value) { return value >= 0.01f && value <= 1000000; }
 #endif
     };

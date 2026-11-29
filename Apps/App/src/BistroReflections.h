@@ -16,7 +16,7 @@
 namespace BistroReflections
 {
     inline DebugConsoleVariable<bool> ShowBounds(L"Render.ReflectionProbes.ShowBounds", false,
-        L"Show colored table-sized reflection boxes and capture labels above Bistro tables");
+        L"Show colored table-sized reflection boxes and capture labels above Bistro tables", EConsoleVariableFlags::IniOnly);
     inline AutoConsoleVariable<UINT> Resolution(L"Render.ReflectionProbes.Resolution", 128,
         L"Capture face size, a power of two in 16..512", EConsoleVariableFlags::Default,
         [](UINT value) { return value >= 16 && value <= 512 && (value & (value - 1)) == 0; });

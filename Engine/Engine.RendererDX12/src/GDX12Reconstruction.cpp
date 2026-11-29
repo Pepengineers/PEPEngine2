@@ -11,7 +11,7 @@ namespace
         EConsoleVariableFlags::Default);
     AutoConsoleVariable<uint64_t> Restart(L"Render.Reconstruction.Restart", 0,
         L"Change this revision to recreate active reconstruction contexts at the next frame boundary",
-        EConsoleVariableFlags::Default);
+        EConsoleVariableFlags::IniOnly);
     AutoConsoleVariable<float> HistoryWeight(L"Render.TAA.HistoryWeight", 0.9f,
         L"Native TAA maximum history contribution, finite [0,1).", EConsoleVariableFlags::Default,
         [](float v) { return std::isfinite(v) && v >= 0 && v < 1; });

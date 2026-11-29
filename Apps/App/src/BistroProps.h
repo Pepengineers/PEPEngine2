@@ -148,27 +148,29 @@ namespace BistroPhysics
 
     inline constexpr uint32_t MaxBodies = 16384;
     inline AutoConsoleVariable<bool> Categorized(L"App.Physics.Categorized", false,
-        L"Opt in to authored interior category physics; ignores CountScale/ActiveTablewareFraction. Reload world to apply.");
+        L"Opt in to authored interior category physics; ignores CountScale/ActiveTablewareFraction. Reload world to apply.",
+        EConsoleVariableFlags::IniOnly);
     inline AutoConsoleVariable<float> GlassOpacity(L"App.Physics.GlassOpacity", .85f,
         L"Opacity of categorized Bistro glassware, 0..1; reload Bistro to apply.",
         EConsoleVariableFlags::Default, [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; });
     inline AutoConsoleVariable<int> Quality(L"App.Physics.Quality", 1,
         L"Interior categories: 0 Off, 1 glasses, 2 +plates, 3 +cutlery, 4 all movable props. Reload world to apply.",
-        EConsoleVariableFlags::Default, [](int value) { return value >= 0 && value <= 4; });
+        EConsoleVariableFlags::IniOnly, [](int value) { return value >= 0 && value <= 4; });
     inline bool EffectiveCategorized = false;
     inline int EffectiveQuality = -1;
     inline AutoConsoleVariableRef<bool> EffectiveCategorizedDisplay(L"App.Physics.EffectiveCategorized", EffectiveCategorized,
-        L"Category mode latched for the loaded world", EConsoleVariableFlags::ReadOnly);
+        L"Category mode latched for the loaded world", EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly);
     inline AutoConsoleVariableRef<int> EffectiveQualityDisplay(L"App.Physics.EffectiveQuality", EffectiveQuality,
-        L"Category quality latched for the loaded world; -1 means legacy", EConsoleVariableFlags::ReadOnly);
+        L"Category quality latched for the loaded world; -1 means legacy", EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly);
     inline AutoConsoleVariable<double> CountScale(L"App.Physics.CountScale", 1.0,
         L"Indoor tableware count, 0..16: >1 multiplies bottles/tableware only; original furniture is independent; reload to apply",
-        EConsoleVariableFlags::Default, [](double value) { return value >= 0 && value <= 16; });
+        EConsoleVariableFlags::IniOnly, [](double value) { return value >= 0 && value <= 16; });
     inline AutoConsoleVariable<double> ActiveTablewareFraction(L"App.Physics.ActiveTablewareFraction", 1.0,
         L"Fraction of authored tableware with dynamic bodies, 0..1. Restart Bistro to apply.",
-        EConsoleVariableFlags::Default, [](double value) { return value >= 0 && value <= 1; });
+        EConsoleVariableFlags::IniOnly, [](double value) { return value >= 0 && value <= 1; });
     inline AutoConsoleVariable<bool> SimulationEnabled(L"App.Physics.SimulationEnabled", true,
-        L"Simulate indoor props. When off, keep the authored meshes and static colliders. Restart Bistro to apply.");
+        L"Simulate indoor props. When off, keep the authored meshes and static colliders. Restart Bistro to apply.",
+        EConsoleVariableFlags::IniOnly);
 
 
     inline size_t GetCount(size_t tableware, double scale, size_t furniture = 0)

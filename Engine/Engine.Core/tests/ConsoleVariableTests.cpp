@@ -36,7 +36,8 @@ int main(int argc, char**)
         // These fixtures stay local to exercise scoped registration and destruction.
         AutoConsoleVariable<int> count(L"Test.Count", 3);
         AutoConsoleVariable<unsigned> frames(L"Test.Frames", 3, L"Startup setting",
-            EConsoleVariableFlags::ReadOnly, [](unsigned value) { return value > 0 && value <= 8; });
+            EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly,
+            [](unsigned value) { return value > 0 && value <= 8; });
         AutoConsoleVariable<float> scale(L"Test.Scale", 1.0f);
         AutoConsoleVariable<bool> enabled(L"Test.Enabled", false);
         AutoConsoleVariable<Quality> quality(L"Test.Quality", Quality::Low);
@@ -46,7 +47,8 @@ int main(int argc, char**)
         Require(console.TryFindConsoleVariable(L"tEsT.cOuNt", found) && found == &count,
             "Names must be case insensitive");
         Require(console.RegisterConsoleVariable(&count), "Same-pointer registration must be idempotent");
-        Require(frames.GetFlags() == EConsoleVariableFlags::ReadOnly, "Flags must be visible");
+        Require(frames.HasFlag(EConsoleVariableFlags::ReadOnly) && frames.HasFlag(EConsoleVariableFlags::IniOnly),
+            "Combined flags must both be visible");
         Require(count.SetFromString("-7") && count.GetInt() == -7, "Signed parsing failed");
         Require(!count.SetFromString("2147483648") && !count.SetFromString("7junk") && count.GetInt() == -7,
             "Invalid integers must not modify the value");

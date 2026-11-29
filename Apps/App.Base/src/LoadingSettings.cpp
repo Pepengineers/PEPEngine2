@@ -5,7 +5,7 @@
 
 static AutoConsoleVariable<int> LoadingTransientBudgetMiB(
     L"Loading.TransientBudgetMiB", 1024, L"Estimated temporary CPU/upload memory budget during scene loading, in MiB",
-    EConsoleVariableFlags::Default, [](int value) { return value > 0; });
+    EConsoleVariableFlags::IniOnly, [](int value) { return value > 0; });
 
 std::uint64_t GetLoadingBudgetBytes()
 {

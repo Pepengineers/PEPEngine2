@@ -16,16 +16,16 @@ namespace BistroCharacters
 {
     inline DebugConsoleVariable<int> NPCCount(L"App.NPC.Count", 10,
         L"Initial people count; crowded groups follow in single file, 0 disables, applies on startup",
-        EConsoleVariableFlags::ReadOnly, [](int value) { return value >= 0; });
+        EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly, [](int value) { return value >= 0; });
     inline DebugConsoleVariable<int> FoxCount(L"App.Fox.Count", 5,
         L"Initial single-file fox count; spawn positions repeat when crowded, 0 disables, applies on startup",
-        EConsoleVariableFlags::ReadOnly, [](int value) { return value >= 0; });
+        EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly, [](int value) { return value >= 0; });
     inline DebugConsoleVariable<int> PresetNPCCount(L"App.NPC.PresetCount", -1,
         L"People count override, -1 inherits startup count. Restart Bistro to apply.",
-        EConsoleVariableFlags::Default, [](int value) { return value >= -1 && value <= 10; });
+        EConsoleVariableFlags::IniOnly, [](int value) { return value >= -1 && value <= 10; });
     inline DebugConsoleVariable<int> PresetFoxCount(L"App.Fox.PresetCount", -1,
         L"Fox count override, -1 inherits startup count. Restart Bistro to apply.",
-        EConsoleVariableFlags::Default, [](int value) { return value >= -1 && value <= 5; });
+        EConsoleVariableFlags::IniOnly, [](int value) { return value >= -1 && value <= 5; });
     inline DebugConsoleVariable<int> NPCSkinningAdapter(L"Render.Skinning.NPC.Adapter", -1,
         L"DXGI skinning adapter for Bistro people at spawn. -1 uses GPU0.",
         EConsoleVariableFlags::ReadOnly, [](int value) { return value >= -1; });

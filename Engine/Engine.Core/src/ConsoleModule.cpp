@@ -219,7 +219,7 @@ namespace
             const auto key = std::filesystem::path(name).u8string();
             if (!console.TryFindConsoleVariable(name, variable)) return {index, "Unknown CVar: " + key};
             if (!seen.insert(variable).second) return {index, "Duplicate CVar: " + key};
-            if (checkReadOnly && StartupComplete.load() && variable->GetFlags() == EConsoleVariableFlags::ReadOnly)
+            if (checkReadOnly && StartupComplete.load() && variable->HasFlag(EConsoleVariableFlags::ReadOnly))
                 return {index, "Startup-only CVar: " + key};
             if (!variable->IsValidString(value)) return {index, "Invalid CVar value: " + key};
             resolved.push_back({variable, value});
@@ -242,7 +242,7 @@ void IConsoleVariable::NoteValueChange() { ValueChanges.fetch_add(1, std::memory
 
 bool IConsoleVariable::CanSetValue() const
 {
-    return Flags != EConsoleVariableFlags::ReadOnly || !StartupComplete.load();
+    return !HasFlag(EConsoleVariableFlags::ReadOnly) || !StartupComplete.load();
 }
 
 bool IConsoleVariable::SaveConfigValue(std::string_view value) const

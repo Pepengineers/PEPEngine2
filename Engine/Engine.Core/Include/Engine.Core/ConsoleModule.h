@@ -18,8 +18,14 @@
 enum class EConsoleVariableFlags : std::uint8_t
 {
     Default = 0,
-    ReadOnly = 1
+    ReadOnly = 1 << 0,
+    IniOnly = 1 << 1 // Hidden from the settings editor.
 };
+
+constexpr EConsoleVariableFlags operator|(EConsoleVariableFlags Left, EConsoleVariableFlags Right)
+{
+    return static_cast<EConsoleVariableFlags>(static_cast<unsigned>(Left) | static_cast<unsigned>(Right));
+}
 
 enum class EConsoleVariableType : std::uint8_t
 {
@@ -62,6 +68,10 @@ public:
 
     std::wstring_view GetDescription() const;
     EConsoleVariableFlags GetFlags() const { return Flags; }
+    bool HasFlag(EConsoleVariableFlags Flag) const
+    {
+        return (static_cast<unsigned>(Flags) & static_cast<unsigned>(Flag)) != 0;
+    }
     virtual EConsoleVariableType GetType() const = 0;
     virtual int GetEnumCount() const = 0;
     virtual int GetEnumFirstValue() const = 0;

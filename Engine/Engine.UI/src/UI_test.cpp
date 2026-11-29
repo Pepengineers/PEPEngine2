@@ -68,22 +68,6 @@ namespace Engine::UI
         std::vector<std::string> AdapterLabels;
         int PrimaryIndex = -1;
 
-        void DrawPhysicsQuality(ConsoleModule& console)
-        {
-            constexpr const char* tiers[] = {"Off", "Low", "Medium", "High", "Epic"};
-            const auto requested = console.FindConsoleVariable(L"App.Physics.Quality").GetInt();
-            const auto effective = console.FindConsoleVariable(L"App.Physics.EffectiveQuality").GetInt();
-            ImGui::Text("Physics requested: %s; effective: %s", tiers[std::clamp(requested, 0, 4)],
-                effective < 0 ? "Legacy" : tiers[std::clamp(effective, 0, 4)]);
-            ImGui::TextWrapped("Low: glasses; Medium: +plates; High: +cutlery; Epic: +furniture and movable props.");
-            const bool categorized = console.FindConsoleVariable(L"App.Physics.Categorized").GetBool();
-            const bool effectiveCategorized = console.FindConsoleVariable(L"App.Physics.EffectiveCategorized").GetBool();
-            const int next = console.FindConsoleVariable(L"App.Physics.SimulationEnabled").GetBool() ? requested : 0;
-            if (categorized != effectiveCategorized || (categorized && next != effective))
-                ImGui::TextColored(ImVec4(1, .7f, .2f, 1), "Physics is still using the startup settings.");
-            ImGui::TextWrapped("Set App.Physics.Quality and the physics options in Configs/Startup.ini, then restart Bistro.");
-        }
-
         struct SettingEditor
         {
             std::wstring Name;
@@ -98,12 +82,6 @@ namespace Engine::UI
 
             void Apply(IConsoleVariable& variable, std::string_view value)
             {
-                if (Name == L"Render.Debug.SceneTextures")
-                {
-                    Error = SetSceneTexturesVisible(value == "true");
-                    if (Error.empty()) Select(variable);
-                    return;
-                }
                 if (!variable.IsValidString(value))
                 {
                     Error = "Invalid value. Check the limits above.";
@@ -177,7 +155,7 @@ namespace Engine::UI
                 ImGui::Spacing();
                 if (!description.empty()) ImGui::TextWrapped("%s", description.c_str());
                 ImGui::Spacing();
-                if (variable.GetFlags() == EConsoleVariableFlags::ReadOnly)
+                if (variable.HasFlag(EConsoleVariableFlags::ReadOnly))
                 {
                     ImGui::TextDisabled("Locked during this run");
                     ImGui::TextWrapped("Current value: %s", Current.c_str());
@@ -766,8 +744,6 @@ namespace Engine::UI
     {
         if (!SettingsEditingEnabled) return;
         ConsoleModule console;
-        IConsoleVariable* inspector = nullptr;
-        const bool hasInspector = console.TryFindConsoleVariable(L"Render.Debug.SceneTextures", inspector);
         struct Browser
         {
             ImGuiTextFilter Filter;
@@ -782,7 +758,7 @@ namespace Engine::UI
         const auto area = ImGui::GetContentRegionAvail();
         const float em = ImGui::GetFontSize();
         const bool sideBySide = area.x >= 29.f * em;
-        const float panels = (std::max)(7.f * em, area.y - (hasInspector ? ImGui::GetFrameHeightWithSpacing() : 0.f));
+        const float panels = (std::max)(7.f * em, area.y);
         ImGui::BeginChild("Variables", {sideBySide ? area.x * .38f : 0.f, sideBySide ? panels : panels * .42f},
             ImGuiChildFlags_Borders);
         ImGui::SetNextItemWidth(-FLT_MIN);
@@ -803,7 +779,12 @@ namespace Engine::UI
             variables.erase(std::remove_if(variables.begin(), variables.end(), [&](const auto* variable)
             { return hidden(variable->GetName()); }), variables.end());
             settings.Update(variables, revision, filter, shadowPages);
-            if (editor.Name.empty() && !variables.empty() && !filter.IsActive()) editor.Select(*variables.front());
+            if (editor.Name.empty() && !filter.IsActive())
+            {
+                const auto first = std::find_if(variables.begin(), variables.end(), [&](const auto* variable)
+                { return settings.Contains(variable->GetName()); });
+                if (first != variables.end()) editor.Select(**first);
+            }
             browser.EditorInFilter = !editor.Name.empty() && settings.Contains(editor.Name);
         }
 
@@ -856,7 +837,6 @@ namespace Engine::UI
                 console.TryFindConsoleVariable(editor.Name, variable))
             {
                 editor.Draw(*variable);
-                if (editor.Name == L"App.Physics.Quality") DrawPhysicsQuality(console);
                 ImGui::Spacing();
                 ImGui::Separator();
                 ImGui::TextWrapped("For changes across launches, edit Configs/Startup.ini.");
@@ -865,14 +845,6 @@ namespace Engine::UI
                 ImGui::TextDisabled("Select a setting to edit");
         }
         ImGui::EndChild();
-        if (hasInspector)
-        {
-            bool enabled = inspector->GetBool();
-            static std::string visibilityError;
-            if (ImGui::Checkbox("Scene textures", &enabled))
-                visibilityError = SetSceneTexturesVisible(enabled);
-            if (!visibilityError.empty()) ImGui::TextWrapped("%s", visibilityError.c_str());
-        }
     }
 
     void BeginFrame()

@@ -92,7 +92,7 @@ class BistroBenchmark
     static constexpr unsigned Cases = 1u << Techniques.size();
     inline static AutoConsoleVariable<float> FlightSeconds{L"App.Benchmark.FlightSeconds", 100.f,
         L"Flight duration excluding warmup, including the painting stops.",
-        EConsoleVariableFlags::Default,
+        EConsoleVariableFlags::IniOnly,
         [](float seconds) { return std::isfinite(seconds) && seconds >= 1; }};
 public:
     enum class Action { None, Automatic, Search, Exhaustive, SingleGPU, MultiGPU, PlacementRun, Cancel };
@@ -137,20 +137,20 @@ private:
 
 public:
     inline static AutoConsoleVariable<bool> AutoStart{L"App.Benchmark.AutoStart", false,
-        L"Run quick Bistro queue tuning at Release startup."};
+        L"Run quick Bistro queue tuning at Release startup.", EConsoleVariableFlags::IniOnly};
     inline static AutoConsoleVariable<bool> SkipBenchmark{L"App.Benchmark.SkipBenchmark", false,
-        L"Skip automatic Bistro queue tuning at Release startup."};
+        L"Skip automatic Bistro queue tuning at Release startup.", EConsoleVariableFlags::IniOnly};
     inline static AutoConsoleVariable<float> PlacementBudgetSeconds{L"App.Benchmark.PlacementBudgetSeconds", 600.f,
         L"Profile search budget in seconds per eligible physical GPU, including the scene GPU.",
-        EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
 
     inline static AutoConsoleVariable<float> WarmupSeconds{L"App.Benchmark.WarmupSeconds", 3.f,
         L"Base warmup in seconds for each benchmark pass; captured when a run starts.",
-        EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
 
     inline static AutoConsoleVariable<float> PaintingHoldSeconds{L"App.Benchmark.PaintingHoldSeconds", 5.f,
         L"Seconds at each painting stop. Zero skips the pause. Flight time includes all painting stops.",
-        EConsoleVariableFlags::Default, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
 
     static const char* SectionName(size_t section);
 
