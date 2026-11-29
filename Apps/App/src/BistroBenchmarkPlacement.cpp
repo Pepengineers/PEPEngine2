@@ -28,6 +28,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
     _stageCarry = _stageSpent = _phaseComparisonSeconds = 0;
     _phaseStarted = {};
     _calibrating = !manual;
+    _transferRetirementStarted.reset();
     _reportedMeasuredPeers.clear();
     _placementSearch = BistroPlacement::Search(_placementProfile, _launch.Level->Techniques);
     _placementSetupReserve = 2;
@@ -171,7 +172,10 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             throw std::runtime_error(result.Error);
         const auto transferDeadline = (std::min)(_phaseDeadline - std::chrono::ceil<Clock::duration>(
             std::chrono::duration<double>(PlacementFullCost())), Clock::now() + std::chrono::seconds(2));
+        if (_multiGPU) _placementSearch.SetTransferLindenResponses(pipeline.BenchmarkLindenResponsePayloads());
         _placementSearch.CalibrateTransfers(submissions, transferDeadline);
+        if (!submissions.TransferCalibrationRetired()) _transferRetirementStarted = Clock::now();
+        else if (_multiGPU) _journal.Config("TransferCalibration.RetirementSeconds", "0");
         if (Seconds(Clock::now(), _phaseDeadline) < PlacementFullCost())
         {
             const auto* reason = "stage budget cannot fit Native route after transfer calibration";
@@ -546,9 +550,9 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
             const auto [snapshots, interaction, depth] = pipeline.BenchmarkParticleTransfer(ownerDraw);
             _placementSearch.ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth);
         }
-        const auto [lights, waterPayload, transparency, wind, lindenResponse, atmosphere, sun] = pipeline.BenchmarkTransferScene();
+        const auto [lights, waterPayload, transparency, wind, atmosphere, sun] = pipeline.BenchmarkTransferScene();
         _placementSearch.ObserveTransferScene(lights, waterPayload, transparency.Observed, transparency.Invariant,
-            transparency.Possible, wind, lindenResponse, atmosphere, sun);
+            transparency.Possible, wind, transparency.AlwaysOwnsParticles, transparency.MayOwnParticles, atmosphere, sun);
         if (!_placementSearch.HasTransferAtmosphere())
             if (const auto payloads = pipeline.BenchmarkAtmospherePayloads())
                 _placementSearch.SetTransferAtmosphere(*payloads);
@@ -966,6 +970,17 @@ BistroBenchmarkData::TrialWindow BistroBenchmark::PlacementLegTiming(Clock::time
     return {_trial.Id, _window.Id, _window.Role, _window.Begin, _window.End, _window.Weight,
         std::max(0., Seconds(start, now) - _elapsed), warmup, std::max(0., _elapsed - warmup), _reusedPass,
         _window.Role == WindowRole::FullRoute ? "Full route" : SectionName(Section(_window.Begin))};
+}
+
+void BistroBenchmark::RecordTransferRetirement(Clock::time_point now, bool retired)
+{
+    if (!_transferRetirementStarted) return;
+    _journal.Config("TransferCalibration.RetirementSeconds", RunJournal::Number(Seconds(*_transferRetirementStarted, now)));
+    _journal.Config("TransferCalibration.RetirementStatus", retired ? "completed" : "completion not observed before the run ended");
+    _transferRetirementStarted.reset();
+    // Native preparation starts after the retired copies. The stage deadline still counts the full wait.
+    _trialStarted = (std::max)(_trialStarted, now);
+    _placementLegStarted = (std::max)(_placementLegStarted, now);
 }
 
 bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now)

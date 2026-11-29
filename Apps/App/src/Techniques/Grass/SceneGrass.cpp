@@ -423,7 +423,6 @@ void SceneGrass::Prepare(RenderPipelineContext& c, float dt, Executor& primary,
 {
 	_scene.CollectScene(dt);
 	const auto* crown = mesh ? &mesh->CrownBounds : nullptr;
-	_lindenFragmentCount = mesh ? mesh->Fragments.size() : 0;
 	const bool enable = crown && BistroGrass::WindEnabled.GetValue() && _scene._controls.WindEnabled &&
 	                    _scene._controls.WindQuality > 0;
 	if (enable)
@@ -550,9 +549,17 @@ std::array<uint64_t, 4> SceneGrass::BenchmarkWindPayload(bool grassEnabled) cons
 	return bytes;
 }
 
-uint64_t SceneGrass::BenchmarkLindenResponsePayload() const
+std::array<uint64_t, 4> SceneGrass::BenchmarkLindenResponsePayloads() const
 {
-	return LindenResponseOnSecondary.GetValue() ? LindenResponseBytes(_lindenFragmentCount) : 0;
+	std::array<uint64_t, 4> bytes{};
+	if (LindenResponseOnSecondary.GetValue())
+	{
+		auto& scenes = *BenchmarkEngine::GetLocator().GetModule<SceneManagerModule>();
+		for (size_t quality = 0; quality < bytes.size(); ++quality)
+			if (const auto mesh = FindLindenMesh(scenes, int(quality)))
+				bytes[quality] = LindenResponseBytes(mesh->Fragments.size());
+	}
+	return bytes;
 }
 
 void SceneGrass::AppendWindImport(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work)

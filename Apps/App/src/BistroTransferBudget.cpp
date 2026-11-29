@@ -22,11 +22,20 @@ namespace
 {
 using BistroBenchmarkData::RunJournal;
 using BistroRender::Id;
+using BistroRender::Queue;
 using Clock = std::chrono::steady_clock;
 constexpr double BytesPerMB = 1'000'000;
 constexpr unsigned MaskSide = 128, MediumSide = 1024;
 constexpr uint64_t MaskBytes = uint64_t(MaskSide) * MaskSide * 4;
 constexpr uint64_t MediumBytes = uint64_t(MediumSide) * MediumSide * 4;
+
+struct TransferLimit
+{
+    std::string Path;
+    double Capacity = 0, Occupied = 0, Addition = 0;
+    double Remaining() const { return (std::max)(0., Capacity - Occupied); }
+    double Excess() const { return (std::max)(0., Addition - Remaining()); }
+};
 
 std::array<uint64_t, 4> PacketClasses(Size output)
 {
@@ -52,6 +61,37 @@ std::string GpuName(int index, const std::vector<int>& adapters)
 std::string PathName(std::pair<int, int> path, const std::vector<int>& adapters)
 {
     return GpuName(path.first, adapters) + " -> " + GpuName(path.second, adapters);
+}
+
+const char* QueueName(Queue queue)
+{
+    switch (queue)
+    {
+    case Queue::Copy: return "COPY";
+    case Queue::Compute: return "COMPUTE";
+    default: return "DIRECT";
+    }
+}
+
+struct AOPackets
+{
+    std::vector<D3D12_RESOURCE_DESC> Input, Result;
+};
+
+AOPackets AOTransferShapes(const GDX12AOSettings& ao, Size render, bool localXeFilter)
+{
+    if (!render.first || !render.second) return {};
+    if (ao.Resolution == GDX12AOResolution::Half)
+        render = {(render.first + 1) / 2, (render.second + 1) / 2};
+    if (ao.Implementation == 3 && (std::max)(render.first, render.second) < 16) render.first = 16;
+    const auto texture = [&](DXGI_FORMAT format) {
+        return CD3DX12_RESOURCE_DESC::Tex2D(format, render.first, render.second, 1, 1);
+    };
+    AOPackets packets{{texture(DXGI_FORMAT_R32_FLOAT)},
+        {texture(ao.Implementation == 2 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_FLOAT)}};
+    if (ao.Implementation != 1) packets.Input.push_back(texture(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    if (localXeFilter) packets.Result.push_back(texture(DXGI_FORMAT_R8_UNORM));
+    return packets;
 }
 
 template<class Samples>
@@ -88,64 +128,121 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, MediumSide, MediumSide, 1, 1),
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, _output.first, _output.second, 1, 1),
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, _output.first, _output.second, 1, 1)};
-    const auto measure = [&](TransferPath first, std::optional<TransferPath> second)
+    using Stream = BistroRender::QueueSubmission::TransferStream;
+    const auto measure = [&](const std::string& label, const Stream& first, const Stream* second)
+        -> std::optional<BistroRender::QueueSubmission::TransferSample>
     {
-        const auto label = PathName(first, _adapters) + (second ? " + " + PathName(*second, _adapters) : "");
-        const BistroRender::QueueSubmission::TransferPath a{device(first.first), device(first.second)};
-        const auto b = second ? std::optional{BistroRender::QueueSubmission::TransferPath{
-            device(second->first), device(second->second)}} : std::nullopt;
-        for (const auto& shape : shapes)
+        const auto prefix = "TransferCalibration." + label + " / ";
+        if (Clock::now() >= deadline)
         {
-            const auto prefix = "TransferCalibration." + label + " / " +
-                std::to_string(shape.Width) + "x" + std::to_string(shape.Height) +
-                (shape.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? " bundle" : "") + " / ";
-            if (Clock::now() >= deadline)
-            {
-                journal.Config(prefix + "Status", "unavailable: first warmup time budget expired");
-                continue;
-            }
-            const auto unavailable = [&](const std::string& reason) {
-                journal.Config(prefix + "Status", "unavailable: " + reason);
-                submissions.CheckHealth();
-            };
-            try
-            {
-                const auto sample = submissions.MeasureTransfer(shape, a, b, deadline);
-                journal.Config(prefix + "PayloadBytes", std::to_string(sample.Bytes));
-                journal.Config(prefix + "FirstMBps", RunJournal::Number(sample.MBps[0]));
-                if (second)
-                {
-                    journal.Config(prefix + "SecondMBps", RunJournal::Number(sample.MBps[1]));
-                    journal.Config(prefix + "TotalMBps", RunJournal::Number(sample.TotalMBps));
-                    _jointTransfers[{first, *second}].push_back({sample.Bytes, 0, sample.TotalMBps});
-                }
-                else
-                {
-                    journal.Config(prefix + "DeliveryMs", RunJournal::Number(sample.DeliveryMs));
-                    _transferPaths[first].push_back({sample.Bytes, sample.DeliveryMs, sample.MBps[0]});
-                }
-            }
-            catch (const DxException& e) { unavailable(WStringToString(e.ToString())); }
-            catch (const std::exception& e) { unavailable(e.what()); }
+            journal.Config(prefix + "Status", "unavailable: first warmup time budget expired");
+            return {};
         }
+        const auto unavailable = [&](const std::string& reason) {
+            journal.Config(prefix + "Status", "unavailable: " + reason);
+            submissions.CheckHealth();
+        };
+        const auto queues = [](const Stream& stream) {
+            return std::string(QueueName(stream.Export)) + "/" + QueueName(stream.Import);
+        };
+        try
+        {
+            const auto sample = submissions.MeasureTransfer(first, second, deadline);
+            journal.Config(prefix + "FirstQueues", queues(first));
+            journal.Config(prefix + "PayloadBytes", std::to_string(sample.Bytes[0]));
+            journal.Config(prefix + "FirstMBps", RunJournal::Number(sample.MBps[0]));
+            if (second)
+            {
+                journal.Config(prefix + "SecondQueues", queues(*second));
+                journal.Config(prefix + "SecondPayloadBytes", std::to_string(sample.Bytes[1]));
+                journal.Config(prefix + "SecondMBps", RunJournal::Number(sample.MBps[1]));
+                journal.Config(prefix + "TotalMBps", RunJournal::Number(sample.TotalMBps));
+                const auto fps = TargetFps[_profile];
+                const TransferLimit estimate{label, sample.TotalMBps,
+                    sample.Bytes[0] * fps / BytesPerMB, sample.Bytes[1] * fps / BytesPerMB};
+                journal.Config(prefix + "ModelAnchorGPU0GPU1MBps", RunJournal::Number(estimate.Occupied));
+                journal.Config(prefix + "ModelAdditionGPU2MBps", RunJournal::Number(estimate.Addition));
+                journal.Config(prefix + "ModelJointAvailableBeforeGPU2MBps", RunJournal::Number(estimate.Remaining()));
+                journal.Config(prefix + "ModelJointExcessMBps", RunJournal::Number(estimate.Excess()));
+            }
+            else journal.Config(prefix + "DeliveryMs", RunJournal::Number(sample.DeliveryMs));
+            return sample;
+        }
+        catch (const DxException& e) { unavailable(WStringToString(e.ToString())); }
+        catch (const std::exception& e) { unavailable(e.what()); }
+        return {};
     };
-    for (int from : gpu)
-        for (int to : gpu)
-            if (from != to) measure({from, to}, {});
+
+    // Give the implemented joint layout a chance before exhausting the larger directional classes.
     if (gpu.size() == 3)
-        for (auto a : {TransferPath{-1, gpu[1]}, TransferPath{gpu[1], -1}})
-            for (auto b : {TransferPath{-1, gpu[2]}, TransferPath{gpu[2], -1}})
-                measure(a, b);
+    {
+        auto ao = GetAmbientOcclusionSettings(QualityValue(AO, High));
+        ao.Enabled = true;
+        if (BistroRender::SceneAO::SupportsRemote(ao, _aoDepthNormals))
+        {
+            const auto aoPackets = AOTransferShapes(ao, _output, false);
+            const auto withEdges = AOTransferShapes(ao, _output, true).Result;
+            const auto wboit = [&](int owner) {
+                return std::array{
+                    Stream{0, device(owner), Queue::Direct, Queue::Copy, {CD3DX12_RESOURCE_DESC::Tex2D(
+                        DXGI_FORMAT_R32_TYPELESS, _output.first, _output.second, 1, 1)}},
+                    Stream{device(owner), 0, Queue::Direct, Queue::Direct, {shapes[2]}}};
+            };
+            for (const bool aoFirst : {true, false})
+            {
+                const auto aoOwner = gpu[aoFirst ? 1 : 2], wboitOwner = gpu[aoFirst ? 2 : 1];
+                const auto wboitStreams = wboit(wboitOwner);
+                const std::array aoStreams{
+                    Stream{0, device(aoOwner), Queue::Copy, Queue::Compute, aoPackets.Input},
+                    Stream{device(aoOwner), 0, Queue::Compute, Queue::Copy, aoPackets.Result},
+                    Stream{device(aoOwner), 0, Queue::Compute, Queue::Copy, withEdges}};
+                constexpr std::array aoNames{"AO input", "AO result", "AO result with edges"};
+                constexpr std::array aoKinds{JointPacket::AOInput, JointPacket::AOResult, JointPacket::AOResultWithEdges};
+                constexpr std::array wboitNames{"WBOIT depth", "WBOIT layer"};
+                constexpr std::array wboitKinds{JointPacket::WboitDepth, JointPacket::WboitLayer};
+                for (size_t i = 0; i < (ao.Implementation == 2 ? 3u : 2u); ++i)
+                    for (size_t j = 0; j < wboitStreams.size(); ++j)
+                    {
+                        const TransferPath a = i == 0 ? TransferPath{-1, aoOwner} : TransferPath{aoOwner, -1};
+                        const TransferPath b = j == 0 ? TransferPath{-1, wboitOwner} : TransferPath{wboitOwner, -1};
+                        const auto aoLabel = PathName(a, _adapters) + " " + aoNames[i];
+                        const auto wboitLabel = PathName(b, _adapters) + " " + wboitNames[j];
+                        const auto label = aoFirst ? aoLabel + " + " + wboitLabel : wboitLabel + " + " + aoLabel;
+                        const auto& first = aoFirst ? aoStreams[i] : wboitStreams[j];
+                        const auto& second = aoFirst ? wboitStreams[j] : aoStreams[i];
+                        if (const auto sample = measure(label, first, &second))
+                        {
+                            const auto key = aoFirst ? std::tuple{a, b, aoKinds[i], wboitKinds[j]} :
+                                std::tuple{b, a, wboitKinds[j], aoKinds[i]};
+                            _jointTransfers.emplace(key, JointSample{sample->Bytes, sample->TotalMBps});
+                        }
+                    }
+            }
+        }
+    }
+    for (const auto& shape : shapes)
+        for (int from : gpu)
+            for (int to : gpu)
+            {
+                if (from == to) continue;
+                const auto label = PathName({from, to}, _adapters) + " / " +
+                    std::to_string(shape.Width) + "x" + std::to_string(shape.Height) +
+                    (shape.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? " bundle" : "");
+                const Stream stream{device(from), device(to), Queue::Copy, Queue::Copy, {shape}};
+                if (const auto sample = measure(label, stream, nullptr))
+                    _transferPaths[{from, to}].push_back({sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
+            }
     for (auto& [path, samples] : _transferPaths)
-        std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
-    for (auto& [paths, samples] : _jointTransfers)
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
     journal.Config("TransferCalibration.Seconds", RunJournal::Number(std::chrono::duration<double>(Clock::now() - start).count()));
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
     journal.Config("TransferCalibration.Bundle", "16 bytes/pixel packed representative of an AO or Post input bundle. Its throughput covers the size class; delivery time is for the calibration texture.");
     journal.Config("TransferCalibration.Queues",
-        "Directional COPY/COPY. Joint first path COPY/COPY, second DIRECT/DIRECT, equal packet sizes and equal submitted bytes. The result models this pairing and can differ from production queues and overlap.");
-    journal.Config("TransferCalibration.Status", _transferPaths.empty() ? "unavailable" : "see paths and samples");
+        "Directional size classes use COPY/COPY. Joint samples use the native AO and WBOIT packets and their export/import queues, one publication per flow per round.");
+    if (!_jointTransfers.empty())
+        journal.Config("TransferCalibration.JointReference",
+            "The modeled reference keeps the GPU1 flow at target FPS and adds the GPU2 flow at the same publication cadence. Candidate estimates use the search stage's measured anchor layout.");
+    journal.Config("TransferCalibration.Status", _transferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
 }
 
 void Search::ObserveTransferLayout(const Trial& trial, Size render, int presentOwner)
@@ -159,7 +256,7 @@ void Search::ObserveTransferLayout(const Trial& trial, Size render, int presentO
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
     const std::array<std::array<bool, 2>, 2>& transparency, const std::array<std::array<bool, 2>, 2>& invariantTransparency,
     const std::array<std::array<bool, 2>, 2>& possibleTransparency,
-    const std::array<std::array<uint64_t, 4>, 2>& wind, uint64_t lindenResponse,
+    const std::array<std::array<uint64_t, 4>, 2>& wind, bool wboitAlwaysOwnsParticles, bool wboitMayOwnParticles,
     const std::array<bool, 2>& atmosphereUpdates, const std::array<unsigned, 2>& sunCascades)
 {
     _minTransferLights = (std::min)(_minTransferLights.value_or(lights), lights);
@@ -176,7 +273,8 @@ void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
         for (size_t tier = 0; tier < wind[variant].size(); ++tier)
             _minWindPayload[variant][tier] = (std::min)(_minWindPayload[variant][tier], wind[variant][tier]);
     }
-    _maxLindenResponse = (std::max)(_maxLindenResponse, lindenResponse);
+    _wboitAlwaysOwnsParticles &= wboitAlwaysOwnsParticles;
+    _wboitMayOwnParticles |= wboitMayOwnParticles;
     for (size_t lut = 0; lut < atmosphereUpdates.size(); ++lut)
         _atmosphereUpdateFrames[lut] += atmosphereUpdates[lut];
     _minDirtySunCascades = (std::min)(_minDirtySunCascades.value_or(sunCascades[0]), sunCascades[0]);
@@ -184,14 +282,16 @@ void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
     ++_transferSceneFrames;
 }
 
-void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<uint64_t, 4>& snapshots, uint64_t interaction, bool depth)
+void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
+    uint64_t interaction, bool depth)
 {
     auto& observed = _minParticleTransfer[ownerDraw];
     if (!_transferSceneFrames) observed = {snapshots, interaction, depth};
     else
     {
-        for (size_t i = 0; i < snapshots.size(); ++i)
-            observed.Snapshots[i] = (std::min)(observed.Snapshots[i], snapshots[i]);
+        for (size_t group = 0; group < snapshots.size(); ++group)
+            for (size_t tier = 0; tier < snapshots[group].size(); ++tier)
+                observed.Snapshots[group][tier] = (std::min)(observed.Snapshots[group][tier], snapshots[group][tier]);
         observed.Interaction = (std::min)(observed.Interaction, interaction);
         observed.DepthCamera &= depth;
     }
@@ -199,12 +299,11 @@ void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<uint64_t, 
 
 struct Search::TransferTraffic
 {
-    enum class CopyQueues { Unknown, CopyCopy, DirectDirect };
     struct Flow
     {
         double MBps = 0;
         uint64_t PacketBytes = 0;
-        CopyQueues SinglePacketQueues = CopyQueues::Unknown;
+        JointPacket Packet = JointPacket::None;
     };
     using Packet = std::pair<TransferPath, uint64_t>;
     struct Chain
@@ -222,10 +321,10 @@ struct Search::TransferTraffic
     std::vector<Chain> Exact;
     std::set<std::string> Unknown;
     uint64_t SetupBytes = 0;
-    unsigned ProbeFacesPerPublication = 0;
-    double ProbeFacesDuePerSecond = 0, ProbeFacesPublishedPerSecond = 0;
-    double ProbeScheduleMinimumMs = 0, ProbeScheduleCeilingHz = 0;
-    bool ProbeScheduleMiss = false;
+    unsigned RemoteProbes = 0, ProbeFacesPerPublication = 0, ProbeScheduleMinimumFrames = 0;
+    double ProbeFacesPublishedPerSecond = 0;
+    double ProbeFacesDuePerFrame = 0, ProbeScheduleCeilingPerFrame = 0;
+    bool ProbeScheduleDeficit = false;
 };
 
 Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size render, std::optional<int> present) const
@@ -239,12 +338,11 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
     const auto mode = [&](size_t role) {
         return config.Sync[role] < 0 ? _placements[role].Modes.front() : config.Sync[role];
     };
-    using CopyQueues = TransferTraffic::CopyQueues;
     const auto add = [&](int from, int to, uint64_t bytes, double hz, uint64_t packetBytes,
-                         CopyQueues queues = CopyQueues::Unknown) {
+                         JointPacket packet = JointPacket::None) {
         if (from == to || !bytes || hz <= 0) return;
         auto& flow = traffic.Flows[{from, to}];
-        flow.SinglePacketQueues = flow.MBps ? CopyQueues::Unknown : queues;
+        flow.Packet = flow.MBps ? JointPacket::None : packet;
         flow.MBps += bytes * hz / BytesPerMB;
         flow.PacketBytes = (std::max)(flow.PacketBytes, packetBytes);
     };
@@ -260,9 +358,9 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         return size.first && size.second ? payload(CD3DX12_RESOURCE_DESC::Tex2D(format, size.first, size.second, 1, 1)) : 0;
     };
     const auto exchange = [&](std::string name, int owner, uint64_t input, uint64_t output, bool exact,
-                              CopyQueues inputQueues = CopyQueues::Unknown, CopyQueues outputQueues = CopyQueues::Unknown) {
-        add(-1, owner, input, fps, input, inputQueues);
-        add(owner, -1, output, fps, output, outputQueues);
+                              JointPacket inputPacket = JointPacket::None, JointPacket outputPacket = JointPacket::None) {
+        add(-1, owner, input, fps, input, inputPacket);
+        add(owner, -1, output, fps, output, outputPacket);
         if (exact && (input || output))
         {
             auto& chain = traffic.Exact.emplace_back(TransferTraffic::Chain{std::move(name), {}});
@@ -287,17 +385,16 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             ao.Enabled = true;
             if (!SceneAO::SupportsRemote(ao, _aoDepthNormals)) continue;
             if (!depth) { unknown("AO internal size"); continue; }
-            auto grid = render;
-            if (ao.Resolution == GDX12AOResolution::Half)
-                grid = {(render.first + 1) / 2, (render.second + 1) / 2};
-            if (ao.Implementation == 3 && (std::max)(grid.first, grid.second) < 16) grid.first = 16;
-            const uint64_t input = tex(DXGI_FORMAT_R32_FLOAT, grid) +
-                (ao.Implementation == 1 ? 0 : tex(DXGI_FORMAT_R16G16B16A16_FLOAT, grid));
-            const uint64_t output = ao.Implementation == 2
-                ? tex(DXGI_FORMAT_R8_UINT, grid) * (1 + (!config.RemoteAOFilter && ao.DenoisePasses > 0))
-                : tex(DXGI_FORMAT_R32_FLOAT, grid);
-            const auto queues = ao.Implementation == 1 ? CopyQueues::CopyCopy : CopyQueues::Unknown;
-            exchange("AO", owner, input, output, mode(role) == 1, queues, queues);
+            const bool edges = ao.Implementation == 2 && !config.RemoteAOFilter && ao.DenoisePasses > 0;
+            const auto packets = AOTransferShapes(ao, render, edges);
+            const auto packetBytes = [&](const auto& shapes) {
+                return std::accumulate(shapes.begin(), shapes.end(), uint64_t{0},
+                    [&](uint64_t total, const auto& shape) { return total + payload(shape); });
+            };
+            const bool exact = mode(role) == 1;
+            const auto result = edges ? JointPacket::AOResultWithEdges : JointPacket::AOResult;
+            exchange("AO", owner, packetBytes(packets.Input), packetBytes(packets.Result), exact,
+                exact ? JointPacket::AOInput : JointPacket::None, exact ? result : JointPacket::None);
         }
         else if (role == Grid)
         {
@@ -320,11 +417,14 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             const auto& sizes = _minWindPayload[enabled(TechniqueId::Grass)];
             const uint64_t bytes = tier >= 1 && size_t(tier) <= sizes.size() ? sizes[tier - 1] : 0;
             exchange("ProjectedGrid wind", owner, 0, bytes, true);
-            if (!bytes && !_maxLindenResponse) unknown("active ProjectedGrid wind fields at candidate quality");
-            if (_maxLindenResponse)
+            const int treeQuality = quality(TechniqueId::Trees);
+            const auto lindenResponse = treeQuality >= 0 && size_t(treeQuality) < _lindenResponsePayloads.size()
+                ? _lindenResponsePayloads[treeQuality] : 0;
+            if (!bytes && !lindenResponse) unknown("active ProjectedGrid wind fields at candidate quality");
+            if (lindenResponse)
             {
-                traffic.PayloadBytes["LindenResponse"] = _maxLindenResponse;
-                optionalFlow(owner, -1, _maxLindenResponse);
+                traffic.PayloadBytes["LindenResponse"] = lindenResponse;
+                optionalFlow(owner, -1, lindenResponse);
                 unknown("Linden fragment publication cadence");
             }
         }
@@ -359,7 +459,7 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
                 traffic.ObservedPublicationHz["WBOIT layer"] = fps * counts[1] / _transferSceneFrames;
             }
             exchange("WBOIT Exact", owner, depthRequired ? depth : 0, layerRequired ? hdr : 0, true,
-                CopyQueues::Unknown, CopyQueues::DirectDirect);
+                JointPacket::WboitDepth, JointPacket::WboitLayer);
             if (!depthRequired && (!_transferSceneFrames || possible[0])) optionalFlow(-1, owner, depth);
             if (!layerRequired && (!_transferSceneFrames || possible[1])) optionalFlow(owner, -1, hdr);
             if (!_transferSceneFrames || possible[0] || possible[1]) unknown("WBOIT mesh visibility and scene inputs at candidate settings");
@@ -412,20 +512,48 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         }
         else if (role == Particles && enabled(TechniqueId::Particles))
         {
-            const auto& observed = _minParticleTransfer[config.Owners[Wboit] >= 0];
+            const bool remoteWboit = config.Owners[Wboit] >= 0;
+            const bool mayOwn = remoteWboit && (!_transferSceneFrames || _wboitMayOwnParticles);
+            const bool alwaysOwn = remoteWboit && _transferSceneFrames && _wboitAlwaysOwnsParticles;
             const int tier = quality(TechniqueId::Particles);
-            const auto outgoing = tier >= 1 && size_t(tier) <= observed.Snapshots.size() ? observed.Snapshots[tier - 1] : 0;
-            const auto incoming = observed.Interaction +
-                (observed.DepthCamera && depth ? depth + sizeof(GDX12CameraConstants) : 0);
-            if (mode(role) != 2) exchange("particle inputs", owner, incoming, 0, mode(role) != 3);
-            if (mode(role) <= 1) exchange("particle snapshot", owner, 0, outgoing, true);
-            else if (mode(role) == 3) optionalFlow(owner, -1, outgoing);
-            else
+            constexpr std::array groups{"Frame", "Interaction", "DepthCamera"};
+            const auto incoming = [&](const ParticleTransfer& observed) {
+                return std::array<uint64_t, groups.size()>{0, observed.Interaction,
+                    observed.DepthCamera && depth ? depth + sizeof(GDX12CameraConstants) : 0};
+            };
+            const auto& least = _minParticleTransfer[mayOwn];
+            const auto& most = _minParticleTransfer[alwaysOwn];
+            const auto input = incoming(least), possibleInput = incoming(most);
+            const auto snapshot = [&](const ParticleTransfer& observed, size_t group) {
+                const auto& sizes = observed.Snapshots[group];
+                return tier >= 1 && size_t(tier) <= sizes.size() ? sizes[tier - 1] : uint64_t{0};
+            };
+            const auto sync = mode(role);
+            bool available = false;
+            for (size_t group = 0; group < groups.size(); ++group)
             {
-                if (incoming) traffic.PayloadBytes["IndependentParticles.Inputs"] = incoming;
-                if (outgoing) traffic.PayloadBytes["IndependentParticles.Snapshot"] = outgoing;
+                const auto output = snapshot(least, group);
+                const auto extraInput = (std::max)(possibleInput[group], input[group]) - input[group];
+                const auto extraOutput = (std::max)(snapshot(most, group), output) - output;
+                available |= input[group] || output || extraInput || extraOutput;
+                const auto name = std::string("particles ") + groups[group];
+                if (sync != 2)
+                {
+                    exchange(name, owner, input[group], sync <= 1 ? output : 0, sync != 3);
+                    optionalFlow(-1, owner, extraInput);
+                    optionalFlow(owner, -1, extraOutput + (sync == 3 ? output : 0));
+                }
+                else
+                {
+                    const auto prefix = std::string("IndependentParticles.") + groups[group];
+                    if (input[group]) traffic.PayloadBytes[prefix + ".Inputs"] = input[group];
+                    if (extraInput) traffic.PayloadBytes[prefix + ".PossibleInputs"] = input[group] + extraInput;
+                    if (output) traffic.PayloadBytes[prefix + ".Snapshot"] = output;
+                    if (extraOutput) traffic.PayloadBytes[prefix + ".PossibleSnapshot"] = output + extraOutput;
+                }
             }
-            if (mode(role) >= 2 || !(incoming || outgoing) || (observed.DepthCamera && !depth))
+            if (mayOwn != alwaysOwn) unknown("effective WBOIT owner for particle transfer groups");
+            if (sync >= 2 || !available || (most.DepthCamera && !depth))
                 unknown("particle input availability or snapshot publication cadence");
         }
         else if (role == SunShadow && enabled(TechniqueId::SunShadows))
@@ -448,13 +576,25 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             traffic.Unknown.insert(_placements[role].Owner + " dirty shadow regions and caster input updates");
     }
     const auto probeCount = size_t(config.Levels[ProbeQuality]);
-    if (probeCount && std::any_of(config.Owners.begin() + FirstProbe, config.Owners.begin() + FirstProbe + probeCount,
-        [](int owner) { return owner >= 0; }))
+    const auto firstProbe = config.Owners.begin() + FirstProbe;
+    traffic.RemoteProbes = unsigned(std::count_if(firstProbe, firstProbe + probeCount, [](int owner) { return owner >= 0; }));
+    using namespace GDX12ReflectionSchedule;
+    const auto frequency = CanonicalFrequency(config.ProbeFrequency, probeCount);
+    const auto face = traffic.RemoteProbes ? ProbeTransfer::FacePayloadBytes(BistroReflections::Side(unsigned(probeCount))) : 0;
+    traffic.SetupBytes += 6 * face * traffic.RemoteProbes;
+    if (traffic.RemoteProbes && frequency == Frequency::Off)
     {
-        using namespace GDX12ReflectionSchedule;
-        const auto face = ProbeTransfer::FacePayloadBytes(BistroReflections::Side(unsigned(probeCount)));
-        const int policy = ActiveDeliveryMode(config.ProbeDelivery, config.ProbeFrequency, false);
-        const auto frequency = CanonicalFrequency(config.ProbeFrequency, probeCount);
+        for (auto probe = firstProbe; probe != firstProbe + probeCount; ++probe)
+            if (*probe >= 0)
+            {
+                const TransferPath path{*probe, -1};
+                traffic.ReflectionForecastMBps[path] = 0;
+                traffic.AdditionalPossibleMBps.try_emplace(path);
+            }
+    }
+    else if (traffic.RemoteProbes)
+    {
+        const int policy = ActiveDeliveryMode(config.ProbeDelivery, frequency, false);
         SceneBudget schedule;
         std::vector<uint64_t> ids(probeCount);
         std::iota(ids.begin(), ids.end(), uint64_t(1));
@@ -495,7 +635,7 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             {
                 // A capture can first be copied in the following frame, before considering any actual GPU delay.
                 const auto frames = policy == 2 ? remoteFaces : policy == 1 ? remoteProbes : 1u;
-                traffic.ProbeScheduleMinimumMs = (std::max)(traffic.ProbeScheduleMinimumMs, frames * 1000. / fps);
+                traffic.ProbeScheduleMinimumFrames = (std::max)(traffic.ProbeScheduleMinimumFrames, frames);
             }
             std::map<int, unsigned> packetFaces;
             for (size_t offset = 0; offset < probeCount; ++offset)
@@ -532,19 +672,19 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         }
         const unsigned facesPerCapture = frequency == Frequency::Low ? 1 : 6;
         // Each remote version occupies one capture frame plus its publication frames.
-        const double perProbeCeiling = fps * facesPerCapture / (policy == 2 ? 1 + facesPerCapture : 2);
+        const double perProbeCeiling = double(facesPerCapture) / (policy == 2 ? 1 + facesPerCapture : 2);
         for (size_t i = 0; i < probeCount; ++i)
         {
             const auto owner = config.Owners[FirstProbe + i];
             if (owner < 0) continue;
-            const double dueHz = fps * demand[i] / period;
-            traffic.ProbeFacesDuePerSecond += dueHz;
-            traffic.ProbeScheduleCeilingHz += perProbeCeiling;
-            traffic.ProbeScheduleMiss |= dueHz > perProbeCeiling + 1e-9;
+            const double duePerFrame = double(demand[i]) / period;
+            traffic.ProbeFacesDuePerFrame += duePerFrame;
+            traffic.ProbeScheduleCeilingPerFrame += perProbeCeiling;
+            traffic.ProbeScheduleDeficit |= duePerFrame > perProbeCeiling + 1e-9;
         }
-        if (policy) traffic.ProbeScheduleCeilingHz = (std::min)(traffic.ProbeScheduleCeilingHz, fps * (policy == 2 ? 1 : 6));
-        traffic.ProbeScheduleMiss |= traffic.ProbeFacesDuePerSecond > traffic.ProbeScheduleCeilingHz + 1e-9 ||
-            traffic.ProbeScheduleMinimumMs > ProbeFreshness::ToleranceMs[_profile] + 1e-9;
+        if (policy)
+            traffic.ProbeScheduleCeilingPerFrame = (std::min)(traffic.ProbeScheduleCeilingPerFrame, policy == 2 ? 1. : 6.);
+        traffic.ProbeScheduleDeficit |= traffic.ProbeFacesDuePerFrame > traffic.ProbeScheduleCeilingPerFrame + 1e-9;
         for (const auto& [owner, total] : delivered)
         {
             const auto hz = fps * total / period;
@@ -561,10 +701,8 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         for (const auto& [owner, count] : probesPerOwner)
         {
             const double globalCeiling = fps * (policy == 2 ? 1u : policy == 1 ? facesPerCapture : facesPerCapture * count);
-            traffic.AdditionalPossibleMBps[{owner, -1}] += face * (std::min)(globalCeiling, count * perProbeCeiling) / BytesPerMB;
+            traffic.AdditionalPossibleMBps[{owner, -1}] += face * (std::min)(globalCeiling, count * perProbeCeiling * fps) / BytesPerMB;
         }
-        traffic.SetupBytes += 6 * face * std::count_if(config.Owners.begin() + FirstProbe,
-            config.Owners.begin() + FirstProbe + probeCount, [](int owner) { return owner >= 0; });
         unknown("reflection capture readiness and input updates");
     }
     const auto find = [&](std::string_view name) {
@@ -637,32 +775,30 @@ void Search::EstimateTransfers(Trial& trial)
     report("KnownSetupMB", RunJournal::Number(candidate.SetupBytes / BytesPerMB));
     if (const auto present = display(config.Owners[Post]))
         report("PresentationOwner", GpuName(*present, _adapters));
-    if (candidate.ProbeFacesDuePerSecond > 0)
+    const double reflectionMinimumMsAtTarget = candidate.ProbeScheduleMinimumFrames * 1000. / fps;
+    const bool reflectionLateAtTarget = reflectionMinimumMsAtTarget > ProbeFreshness::ToleranceMs[_profile] + 1e-9;
+    if (candidate.RemoteProbes)
     {
-        report("ReflectionCaptureDueFacesPerSecond", RunJournal::Number(candidate.ProbeFacesDuePerSecond));
+        report("ReflectionCaptureDueFacesPerFrame", RunJournal::Number(candidate.ProbeFacesDuePerFrame));
+        report("ReflectionCaptureDueFacesPerSecond", RunJournal::Number(candidate.ProbeFacesDuePerFrame * fps));
         report("ReflectionEstimatedDeliveryFacesPerSecond", RunJournal::Number(candidate.ProbeFacesPublishedPerSecond));
         report("ReflectionEstimatedFreshnessShortfallFacesPerSecond",
-            RunJournal::Number((std::max)(0., candidate.ProbeFacesDuePerSecond - candidate.ProbeFacesPublishedPerSecond)));
-        report("ReflectionScheduleDeliveryCeilingFacesPerSecond", RunJournal::Number(candidate.ProbeScheduleCeilingHz));
-        report("ReflectionScheduleMinimumCompletionMs", RunJournal::Number(candidate.ProbeScheduleMinimumMs));
-        report("ReflectionScheduleMissesFreshness", candidate.ProbeScheduleMiss ? "yes" : "no proven miss");
+            RunJournal::Number((std::max)(0., candidate.ProbeFacesDuePerFrame * fps - candidate.ProbeFacesPublishedPerSecond)));
+        report("ReflectionScheduleDeliveryCeilingFacesPerFrame", RunJournal::Number(candidate.ProbeScheduleCeilingPerFrame));
+        report("ReflectionScheduleFacesPerFrameDeficit", candidate.ProbeScheduleDeficit ? "yes" : "no");
+        report("ReflectionScheduleMinimumCompletionFrames", std::to_string(candidate.ProbeScheduleMinimumFrames));
+        report("ReflectionScheduleMinimumCompletionMsAtTargetFps", RunJournal::Number(reflectionMinimumMsAtTarget));
+        report("ReflectionScheduleForecastLateAtTargetFps", reflectionLateAtTarget ? "yes" : "no");
         report("ReflectionPeakFacesPerPathPublication", std::to_string(candidate.ProbeFacesPerPublication));
         report("ReflectionDeliveryMode", std::to_string(config.ProbeDelivery));
         report("ReflectionFreshnessMs", RunJournal::Number(ProbeFreshness::ToleranceMs[_profile]));
     }
     candidate.Unknown.insert(base.Unknown.begin(), base.Unknown.end());
-    struct Limit
-    {
-        std::string Path;
-        double Capacity = 0, Occupied = 0, Addition = 0;
-        double Remaining() const { return (std::max)(0., Capacity - Occupied); }
-        double Excess() const { return (std::max)(0., Addition - Remaining()); }
-    };
-    std::optional<Limit> limit;
+    std::optional<TransferLimit> limit;
     const auto check = [&](std::string path, double capacity, double occupied, double demand) {
         const double addition = demand - occupied;
         if (addition <= 0) return;
-        Limit lane{std::move(path), capacity, occupied, addition};
+        TransferLimit lane{std::move(path), capacity, occupied, addition};
         if (!limit || std::pair{lane.Excess(), lane.Addition - lane.Remaining()} >
                       std::pair{limit->Excess(), limit->Addition - limit->Remaining()}) limit = std::move(lane);
     };
@@ -726,40 +862,41 @@ void Search::EstimateTransfers(Trial& trial)
         }
     }
     if (_adapters.size() > 1)
+    {
+        const auto activeLegs = [&](int peer) {
+            return int(flow(candidate, {-1, peer}).MBps > 0) + int(flow(candidate, {peer, -1}).MBps > 0);
+        };
+        const int first = activeLegs(_adapters[0]), second = activeLegs(_adapters[1]);
+        if (first && second && first + second > 2)
+            candidate.Unknown.insert("aggregate contention across more than two simultaneous legs");
         for (auto a : {TransferPath{-1, _adapters[0]}, TransferPath{_adapters[0], -1}})
             for (auto b : {TransferPath{-1, _adapters[1]}, TransferPath{_adapters[1], -1}})
             {
                 const auto x = flow(candidate, a), y = flow(candidate, b);
                 if (!x.MBps || !y.MBps) continue;
                 const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
-                const auto measured = _jointTransfers.find({a, b});
-                if (measured == _jointTransfers.end()) { candidate.Unknown.insert("joint calibration " + name); continue; }
-                const bool matchedLoad = std::abs(x.MBps - y.MBps) <= 1e-9 * (std::max)(x.MBps, y.MBps);
-                if (x.PacketBytes != y.PacketBytes || !matchedLoad)
+                const auto measured = _jointTransfers.find({a, b, x.Packet, y.Packet});
+                const bool sameCadence = std::abs(x.MBps / x.PacketBytes - y.MBps / y.PacketBytes) <= 1e-9 * fps / BytesPerMB;
+                if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
+                    measured->second.Bytes != std::array{x.PacketBytes, y.PacketBytes})
                 {
-                    report(name + ".CapacityModel", "uncovered: the joint run had equal packets and equal byte demand");
-                    candidate.Unknown.insert("joint calibration for asymmetric packets or byte rates on " + name);
+                    report(name + ".CapacityModel", "uncovered joint packet, queues, render size or publication mix");
+                    candidate.Unknown.insert("joint calibration for " + name);
                     continue;
                 }
-                if (const auto capacity = measuredCapacity(measured->second, x.PacketBytes, name))
-                {
-                    const double occupied = flow(base, a).MBps + flow(base, b).MBps;
-                    report(name + ".JointCalibrationMBps", RunJournal::Number(*capacity));
-                    report(name + ".EstimatedJointAdditionMBps", RunJournal::Number(x.MBps + y.MBps - occupied));
-                    const bool matchedQueues = x.SinglePacketQueues == TransferTraffic::CopyQueues::CopyCopy &&
-                        y.SinglePacketQueues == TransferTraffic::CopyQueues::DirectDirect;
-                    if (matchedQueues)
-                    {
-                        report(name + ".CapacityModel", "equal-packet, equal-rate joint COPY/COPY + DIRECT/DIRECT calibration");
-                        check(name, *capacity, occupied, x.MBps + y.MBps);
-                    }
-                    else
-                    {
-                        report(name + ".CapacityModel", "advisory: production packets or queues differ from COPY/COPY + DIRECT/DIRECT");
-                        candidate.Unknown.insert("joint calibration for production packets and queues on " + name);
-                    }
-                }
+                const double occupied = flow(base, a).MBps + flow(base, b).MBps;
+                const double demand = x.MBps + y.MBps;
+                const double capacity = measured->second.MBps;
+                const TransferLimit joint{name, capacity, occupied, demand - occupied};
+                report(name + ".CapacityModel", "two-stream native AO/WBOIT sample at one publication per flow per round");
+                report(name + ".JointCalibrationMBps", RunJournal::Number(capacity));
+                report(name + ".EstimatedJointAnchorMBps", RunJournal::Number(occupied));
+                report(name + ".EstimatedJointAdditionMBps", RunJournal::Number(joint.Addition));
+                report(name + ".EstimatedJointAvailableMBps", RunJournal::Number(joint.Remaining()));
+                report(name + ".EstimatedJointExcessMBps", RunJournal::Number(joint.Excess()));
+                check(name, capacity, occupied, demand);
             }
+    }
     const bool overBandwidth = limit && limit->Excess() > 0;
     if (limit)
     {
@@ -835,12 +972,16 @@ void Search::EstimateTransfers(Trial& trial)
         for (const auto& reason : candidate.Unknown) unknown << (unknown.tellp() > 0 ? "; " : "") << reason;
         report("Unavailable", unknown.str());
     }
-    const bool overSchedule = candidate.ProbeScheduleMiss;
-    trial.TransferDeferred = overBandwidth || overExact || overSchedule;
+    trial.TransferDeferred = overBandwidth || overExact || candidate.ProbeScheduleDeficit || reflectionLateAtTarget;
     std::string decision;
-    if (overBandwidth) decision = "bandwidth";
-    if (overExact) decision += decision.empty() ? "Exact delivery deadline" : " and Exact delivery deadline";
-    if (overSchedule) decision += decision.empty() ? "reflection freshness schedule" : " and reflection freshness schedule";
+    const auto reason = [&](std::string_view value) {
+        if (!decision.empty()) decision += " and ";
+        decision += value;
+    };
+    if (overBandwidth) reason("bandwidth");
+    if (overExact) reason("Exact delivery deadline");
+    if (candidate.ProbeScheduleDeficit) reason("reflection publication capacity per frame");
+    if (reflectionLateAtTarget) reason("reflection freshness forecast at target FPS");
     report("Decision", trial.TransferDeferred ? "deferred: " + decision :
         candidate.Unknown.empty() ? "within estimated budget" : "estimate unavailable or partial; normal order");
 }

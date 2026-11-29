@@ -1285,8 +1285,9 @@ SceneParticles::TransferPayload SceneParticles::BenchmarkTransferPayload(bool ow
 		const auto resources = SnapshotResources(*source);
 		const auto width = [&](size_t i) { return resources[i]->D3DResource->GetDesc().Width; };
 		const auto stride = (width(0) + width(1)) / source->Emitter.MaxParticles;
-		for (size_t tier = 0; tier < result.Snapshots.size(); ++tier)
-			result.Snapshots[tier] += stride * ResolveParticleEmitterSettings(emitter, int(tier + 1)).MaxParticles +
+		auto& snapshots = result.Snapshots[size_t(*lane)];
+		for (size_t tier = 0; tier < snapshots.size(); ++tier)
+			snapshots[tier] += stride * ResolveParticleEmitterSettings(emitter, int(tier + 1)).MaxParticles +
 			    width(2) + width(3);
 	}
 	return result;

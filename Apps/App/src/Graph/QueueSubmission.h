@@ -58,16 +58,20 @@ public:
     };
     TransferBuffer CreateTransferBuffer(Id remote, uint64_t bytes) const;
     TransferBuffer CreateTransferBuffer(Id first, Id second, uint64_t bytes) const;
-    struct TransferPath { Id From, To; };
+    struct TransferStream {
+        Id From, To;
+        Queue Export, Import;
+        std::vector<D3D12_RESOURCE_DESC> Shapes;
+    };
     struct TransferSample
     {
-        uint64_t Bytes = 0;
+        std::array<uint64_t, 2> Bytes{};
         double DeliveryMs = 0;
         std::array<double, 2> MBps{};
         double TotalMBps = 0;
     };
-    TransferSample MeasureTransfer(const D3D12_RESOURCE_DESC& shape, TransferPath first,
-        std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline);
+    TransferSample MeasureTransfer(const TransferStream& first, const TransferStream* second,
+        std::chrono::steady_clock::time_point deadline);
     bool TransferCalibrationRetired();
     void CheckHealth() const;
     bool Complete(CompletionToken) const;

@@ -45,10 +45,15 @@ struct QueueSubmission::TransferCalibration
     using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
     struct Stream
     {
-        TransferPath Path{};
-        Queue Target{};
-        std::array<TransferBuffer, SlotCount> Shared;
-        std::array<GDX12ResourceHandle, 2> Local;
+        Id From = Invalid, To = Invalid;
+        Queue Export{}, Import{};
+        struct Texture
+        {
+            std::array<TransferBuffer, SlotCount> Shared;
+            std::array<GDX12ResourceHandle, 2> Local;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT Layout{};
+        };
+        std::vector<Texture> Textures;
         std::array<ComPtr<ID3D12CommandAllocator>, 2> Allocators;
         std::array<std::array<ComPtr<ID3D12GraphicsCommandList>, Deliveries>, 2> Commands;
         std::array<std::array<std::vector<ID3D12CommandList*>, Deliveries>, 2> Packets;
@@ -348,8 +353,8 @@ bool QueueSubmission::TransferCalibrationRetired()
     return true;
 }
 
-QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RESOURCE_DESC& shape,
-    TransferPath first, std::optional<TransferPath> second, std::chrono::steady_clock::time_point deadline)
+QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const TransferStream& first,
+    const TransferStream* second, std::chrono::steady_clock::time_point deadline)
 {
     using Clock = std::chrono::steady_clock;
     constexpr unsigned deliveries = TransferCalibration::Deliveries;
@@ -366,27 +371,34 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
     {
         requireTime();
         auto& stream = streams[i];
-        stream.Path = i == 0 ? first : *second;
-        // The joint sample represents a COPY/COPY and DIRECT/DIRECT pairing.
-        // Using separate timelines permits overlap at a shared endpoint.
-        stream.Target = i == 0 ? Queue::Copy : Queue::Direct;
-        const auto type = i == 0 ? D3D12_COMMAND_LIST_TYPE_COPY : D3D12_COMMAND_LIST_TYPE_DIRECT;
-        const auto [from, to] = stream.Path;
+        const auto& request = i == 0 ? first : *second;
+        const auto& [from, to, exportQueue, importQueue, shapes] = request;
         const auto [low, high] = std::minmax(from, to);
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{}, peerLayout{};
-        UINT rows = 0;
-        UINT64 rowBytes = 0, bytes = 0, peerBytes = 0;
-        Device(from).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &layout, &rows, &rowBytes, &bytes);
-        Device(to).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &peerLayout, nullptr, nullptr, &peerBytes);
-        if (!bytes || bytes == UINT64_MAX || peerBytes != bytes ||
-            peerLayout.Footprint.RowPitch != layout.Footprint.RowPitch)
-            throw std::runtime_error("incompatible calibration texture footprints");
-        result.Bytes = rows * rowBytes * layout.Footprint.Depth;
-        for (auto& slot : stream.Shared)
+        stream.From = from;
+        stream.To = to;
+        stream.Export = exportQueue;
+        stream.Import = importQueue;
+        for (const auto& shape : shapes)
         {
-            requireTime();
-            slot = CreateTransferBuffer(low, high, bytes);
+            auto& texture = stream.Textures.emplace_back();
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT peerLayout{};
+            UINT rows = 0;
+            UINT64 rowBytes = 0, bytes = 0, peerBytes = 0;
+            Device(from).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &texture.Layout, &rows, &rowBytes, &bytes);
+            Device(to).GetDevice()->GetCopyableFootprints(&shape, 0, 1, 0, &peerLayout, nullptr, nullptr, &peerBytes);
+            if (!bytes || bytes == UINT64_MAX || peerBytes != bytes ||
+                peerLayout.Footprint.RowPitch != texture.Layout.Footprint.RowPitch)
+                throw std::runtime_error("incompatible calibration texture footprints");
+            result.Bytes[i] += rows * rowBytes * texture.Layout.Footprint.Depth;
+            for (auto& slot : texture.Shared)
+            {
+                requireTime();
+                slot = CreateTransferBuffer(low, high, bytes);
+            }
+            texture.Local[0] = Device(from).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            texture.Local[1] = Device(to).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COPY_DEST);
         }
+        if (!result.Bytes[i]) throw std::invalid_argument("empty calibration packet");
         ThrowIfFailed(Device(from).GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stream.Gate)));
         work->Events[i].reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!work->Events[i]) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
@@ -395,19 +407,23 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
             requireTime();
             const auto id = side == 0 ? from : to;
             auto& device = Device(id);
-            stream.Local[side] = device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape,
-                side == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
+            const auto queue = side == 0 ? exportQueue : importQueue;
+            const auto type = queue == Queue::Copy ? D3D12_COMMAND_LIST_TYPE_COPY :
+                queue == Queue::Compute ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
             ThrowIfFailed(device.GetDevice()->CreateCommandAllocator(type, IID_PPV_ARGS(&stream.Allocators[side])));
-            const CD3DX12_TEXTURE_COPY_LOCATION local(stream.Local[side].Get(), 0);
             for (unsigned round = 0; round < deliveries; ++round)
             {
                 requireTime();
-                const auto& slot = stream.Shared[round % slotCount];
-                const CD3DX12_TEXTURE_COPY_LOCATION shared(slot.Resources[id == low ? 0 : 1].Get(), layout);
                 auto& list = stream.Commands[side][round];
                 ThrowIfFailed(device.GetDevice()->CreateCommandList(0, type, stream.Allocators[side].Get(), nullptr,
                     IID_PPV_ARGS(&list)));
-                list->CopyTextureRegion(side == 0 ? &shared : &local, 0, 0, 0, side == 0 ? &local : &shared, nullptr);
+                for (const auto& texture : stream.Textures)
+                {
+                    const auto& slot = texture.Shared[round % slotCount];
+                    const CD3DX12_TEXTURE_COPY_LOCATION shared(slot.Resources[id == low ? 0 : 1].Get(), texture.Layout);
+                    const CD3DX12_TEXTURE_COPY_LOCATION local(texture.Local[side].Get(), 0);
+                    list->CopyTextureRegion(side == 0 ? &shared : &local, 0, 0, 0, side == 0 ? &local : &shared, nullptr);
+                }
                 ThrowIfFailed(list->Close());
                 stream.Packets[side][round].push_back(list.Get());
             }
@@ -443,7 +459,7 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
             {
                 requireTime();
                 auto& s = streams[i];
-                auto& queue = _devices[s.Path.From]->Queues[Index(s.Target)].Queue;
+                auto& queue = _devices[s.From]->Queues[Index(s.Export)].Queue;
                 progress[i].Gated = true;
                 checkGate(queue->GetCommandQueue()->Wait(s.Gate.Get(), gateValue));
             }
@@ -455,10 +471,10 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
                     auto& p = progress[i];
                     auto& reuse = p.Imported[round % slotCount];
                     // Only reusing a slot requires the earlier import to finish.
-                    p.LastExport = Submit(s.Path.From, s.Target, &s.Packets[0][round], 1,
+                    p.LastExport = Submit(s.From, s.Export, &s.Packets[0][round], 1,
                         reuse ? std::vector<CompletionToken>{reuse} : std::vector<CompletionToken>{});
                     requireTime();
-                    p.LastImport = Submit(s.Path.To, s.Target, &s.Packets[1][round], 1, {p.LastExport});
+                    p.LastImport = Submit(s.To, s.Import, &s.Packets[1][round], 1, {p.LastExport});
                     reuse = p.LastImport;
                 }
             for (size_t i = 0; i < count; ++i)
@@ -523,7 +539,7 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
                     {
                         // A queued gate may still reference its fence with no export to retire it.
                         const auto& stream = streams[i];
-                        auto* queue = _devices[stream.Path.From]->Queues[Index(stream.Target)].Queue;
+                        auto* queue = _devices[stream.From]->Queues[Index(stream.Export)].Queue;
                         p.GateRetirement = gateValue + 1;
                         checkGate(queue->GetCommandQueue()->Signal(stream.Gate.Get(), p.GateRetirement));
                     }
@@ -541,9 +557,9 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const D3D12_RES
     };
     if (!second) result.DeliveryMs = 1000 * run(1, 1)[0];
     const auto seconds = run(deliveries, 2);
-    const double mb = double(deliveries) * result.Bytes / 1e6;
-    for (size_t i = 0; i < count; ++i) result.MBps[i] = mb / seconds[i];
-    result.TotalMBps = count * mb / (std::max)(seconds[0], seconds[1]);
+    for (size_t i = 0; i < count; ++i)
+        result.MBps[i] = double(deliveries) * result.Bytes[i] / 1e6 / seconds[i];
+    result.TotalMBps = double(deliveries) * (result.Bytes[0] + result.Bytes[1]) / 1e6 / (std::max)(seconds[0], seconds[1]);
     return result;
 }
 

@@ -37,7 +37,7 @@ class SceneGrass
 	void Prepare(RenderPipelineContext&, float dt, Executor&, const std::shared_ptr<const LindenMesh>&, const LindenSimulation&);
 	Id WindExecutionDevice() const;
 	std::array<uint64_t, 4> BenchmarkWindPayload(bool grassEnabled = true) const;
-	uint64_t BenchmarkLindenResponsePayload() const;
+	std::array<uint64_t, 4> BenchmarkLindenResponsePayloads() const;
 	void AddWindWaits(const Schedule&, std::vector<PacketWait>&);
 	void WindSubmitted(uint64_t frame, const std::vector<CompletionToken>&);
 	const LindenWindSample& LindenWind() const { return _lindenWind; }
@@ -92,7 +92,6 @@ class SceneGrass
 	std::unique_ptr<RemoteWind> _remoteWind;
 	int _failedWindAdapter = -1;
 	LindenWindSample _lindenWind;
-	size_t _lindenFragmentCount = 0;
 	bool _importLindenResponse = false;
 	std::vector<RecordedFrame> _frames;
 	std::unique_ptr<GDX12RootSignature> _geometryRoot, _hiZRoot;

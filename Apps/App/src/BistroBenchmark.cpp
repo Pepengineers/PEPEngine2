@@ -372,6 +372,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
                 }
                 return {};
             }
+            RecordTransferRetirement(Clock::now(), true);
             if (!_manualPlacement)
             {
                 ObservePlacementImage(render, pipeline);
@@ -1709,6 +1710,7 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     {
         if (_stage == Stage::Placement)
         {
+            RecordTransferRetirement(Clock::now(), false);
             if (!_manualPlacement)
             {
                 SettlePlacementComparison(true);

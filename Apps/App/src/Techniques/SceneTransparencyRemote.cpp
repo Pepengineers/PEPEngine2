@@ -236,7 +236,7 @@ SceneTransparency::TransferUsage SceneTransparency::BenchmarkRequestedTransfers(
 	inputs.VisibleMesh = false;
 	const auto invariant = legs();
 	inputs.VisibleMesh = inputs.MeshPresent;
-	return {observed, invariant, legs()};
+	return {observed, invariant, legs(), inputs.ParticlePool, inputs.CanOffload()};
 }
 
 Id SceneTransparency::Begin(const std::shared_ptr<QueueSubmission>& submit, UINT slot, uint64_t frame,

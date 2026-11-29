@@ -21,7 +21,7 @@ public:
     bool BenchmarkReady() const;
     struct TransferPayload
     {
-        std::array<uint64_t, 4> Snapshots{};
+        std::array<std::array<uint64_t, 4>, 3> Snapshots{}; // Frame, Interaction, Depth, indexed by Inputs.
         uint64_t Interaction = 0;
         bool DepthCamera = false;
     };

@@ -259,6 +259,7 @@ private:
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
     BistroBenchmarkData::TrialWindow PlacementLegTiming(Clock::time_point now) const;
+    void RecordTransferRetirement(Clock::time_point now, bool retired);
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
@@ -389,6 +390,7 @@ private:
     bool _inspectorWasVisible = false;
     bool _manualPlacement = false, _manualGpuTimings = false, _calibrating = false, _placementWaitsOpen = false;
     bool _placementInitialProbesReady = false;
+    std::optional<Clock::time_point> _transferRetirementStarted;
     BistroRender::CompletionToken _placementPreparationFence;
     SearchPhase _placementPhase = SearchPhase::LocalNative;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;

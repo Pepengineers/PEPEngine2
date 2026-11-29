@@ -250,11 +250,13 @@ public:
         const std::array<std::array<bool, 2>, 2>& transparency,
         const std::array<std::array<bool, 2>, 2>& invariantTransparency,
         const std::array<std::array<bool, 2>, 2>& possibleTransparency,
-        const std::array<std::array<uint64_t, 4>, 2>& wind, uint64_t lindenResponse,
+        const std::array<std::array<uint64_t, 4>, 2>& wind, bool wboitAlwaysOwnsParticles, bool wboitMayOwnParticles,
         const std::array<bool, 2>& atmosphereUpdates, const std::array<unsigned, 2>& sunCascades);
+    void SetTransferLindenResponses(std::array<uint64_t, 4> payloads) { _lindenResponsePayloads = payloads; }
     void SetTransferAtmosphere(AtmospherePayloads payloads) { _atmospherePayloads = payloads; }
     bool HasTransferAtmosphere() const { return _atmospherePayloads.has_value(); }
-    void ObserveParticleTransfer(bool ownerDraw, const std::array<uint64_t, 4>& snapshots, uint64_t interaction, bool depth);
+    void ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
+        uint64_t interaction, bool depth);
     std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
         bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
@@ -477,10 +479,16 @@ private:
         uint64_t Bytes;
         double DeliveryMs, MBps;
     };
+    enum class JointPacket { None, AOInput, AOResult, AOResultWithEdges, WboitDepth, WboitLayer };
+    struct JointSample
+    {
+        std::array<uint64_t, 2> Bytes;
+        double MBps;
+    };
     struct TransferTraffic;
     TransferTraffic DescribeTraffic(const Config& config, Size render, std::optional<int> present) const;
     std::map<TransferPath, std::vector<TransferSample>> _transferPaths;
-    std::map<std::pair<TransferPath, TransferPath>, std::vector<TransferSample>> _jointTransfers;
+    std::map<std::tuple<TransferPath, TransferPath, JointPacket, JointPacket>, JointSample> _jointTransfers;
     std::map<std::tuple<int, int, int>, Size> _transferRenderSizes;
     std::map<int, int> _presentOwners;
     BistroRender::QueueSubmission* _transferSubmissions = nullptr;
@@ -492,15 +500,16 @@ private:
     std::array<std::array<size_t, 2>, 2> _wboitTransferFrames{};
     std::array<std::array<size_t, 2>, 2> _wboitInvariantFrames{};
     std::array<std::array<bool, 2>, 2> _wboitPossible{};
+    bool _wboitAlwaysOwnsParticles = true, _wboitMayOwnParticles = false;
     std::array<std::array<uint64_t, 4>, 2> _minWindPayload{};
-    uint64_t _maxLindenResponse = 0;
+    std::array<uint64_t, 4> _lindenResponsePayloads{};
     std::array<size_t, 2> _atmosphereUpdateFrames{};
     std::optional<AtmospherePayloads> _atmospherePayloads;
     std::optional<unsigned> _minDirtySunCascades;
     unsigned _maxRemoteSunCascades = 0;
     struct ParticleTransfer
     {
-        std::array<uint64_t, 4> Snapshots{};
+        std::array<std::array<uint64_t, 4>, 3> Snapshots{};
         uint64_t Interaction = 0;
         bool DepthCamera = false;
     };
