@@ -1910,8 +1910,12 @@ std::array<std::string, 8> BistroComparePanel::ReconstructionRow(const Run& run,
     auto requestedMode = provider("Render.Upscaler.Provider");
     if (const auto& preset = Value(fields, "Render.Upscaler.Quality"); !preset.empty())
         requestedMode += " " + DisplayValue("Render.Upscaler.Quality", preset);
+    auto actualMode = applied.empty() ? provider("Render.Upscaler.EffectiveProvider") : applied;
+    const auto& effectivePreset = Value(fields, "Render.Upscaler.EffectiveQuality");
+    if (applied.empty() && !effectivePreset.empty() && effectivePreset != "n/a")
+        actualMode += " " + DisplayValue("Render.Upscaler.EffectiveQuality", effectivePreset);
     return {id, std::move(requestedMode),
-        applied.empty() ? provider("Render.Upscaler.EffectiveProvider") : applied,
+        std::move(actualMode),
         device.empty() || device == requested ? requested : requested + " -> " + device,
         std::move(resolution), Value(fields, "FPS"), Value(fields, "P95ms"), std::move(status)};
 }
@@ -1952,7 +1956,7 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     return result;
 }
 
-std::array<std::array<std::string, 3>, 6> BistroComparePanel::PlacementComparison::Rows() const
+std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison::Rows(double targetFps) const
 {
     const auto timing = [](const PlacementResult& result, const char* key) -> std::string {
         const auto value = Number(Value(result.Fields, key));
@@ -1970,14 +1974,68 @@ std::array<std::array<std::string, 3>, 6> BistroComparePanel::PlacementCompariso
             value += " / " + DisplayValue("Render.Upscaler.EffectiveQuality", preset);
         return value;
     };
-    return {{
+    std::vector<std::array<std::string, 3>> rows{
         {"Status", SingleStatus, MultiStatus},
         {"Average FPS", timing(Single, "FPS"), timing(Multi, "FPS")},
         {"p95 frame interval (ms)", timing(Single, "P95ms"), timing(Multi, "P95ms")},
         {"Output resolution", Value(Single.Fields, "Output"), Value(Multi.Fields, "Output")},
         {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
-        {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
-    }};
+        {"Reconstruction", reconstruction(Single), reconstruction(Multi)},
+        {"Post GPU", Value(Single.Fields, "PostDevice"), Value(Multi.Fields, "PostDevice")}
+    };
+    if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
+    {
+        char label[64];
+        std::snprintf(label, sizeof(label), "Frames over %.2f ms (%%)", 1000. / targetFps);
+        rows.insert(rows.begin() + 3, {label, timing(Single, "OverTargetPct"), timing(Multi, "OverTargetPct")});
+    }
+    if (!Value(Single.Fields, "PresentDevice").empty() || !Value(Multi.Fields, "PresentDevice").empty())
+        rows.push_back({"Present GPU", Value(Single.Fields, "PresentDevice"), Value(Multi.Fields, "PresentDevice")});
+    return rows;
+}
+
+std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::PlacementStageRows(
+    const Values& fields, const char* mode) const
+{
+    std::vector<std::pair<std::string, std::string>> rows;
+    const auto value = [&](const std::string& key) -> const std::string& { return Value(fields, std::string(mode) + "." + key); };
+    const auto add = [&](const char* label, const std::string& text) {
+        if (!text.empty()) rows.emplace_back(label, text);
+    };
+    add("Stage status", value("Status"));
+    add("Selection", value("Selection"));
+    const auto summary = [&](const std::string& prefix) {
+        const auto& trial = value(prefix + ".Trial");
+        if (trial.empty()) return value(prefix + ".Status");
+        const auto fps = Number(value(prefix + ".FPS"));
+        const auto p95 = Number(value(prefix + ".P95ms"));
+        const auto slower = Number(value(prefix + ".OverTargetPct"));
+        std::string text = "Trial " + trial;
+        if (fps && p95)
+        {
+            char timing[80];
+            std::snprintf(timing, sizeof(timing), " / %.2f FPS / p95 %.2f ms", *fps, *p95);
+            text += timing;
+        }
+        if (slower && Target() > 0)
+        {
+            char timing[80];
+            std::snprintf(timing, sizeof(timing), " / %.1f%% of frames over %.2f ms", *slower, 1000. / Target());
+            text += timing;
+        }
+        return text;
+    };
+    add("Stage leader", summary("Leader"));
+    add("Best measured transfer", summary("BestTransfer"));
+    add("Work on added GPU", value("BestTransfer.Work"));
+    add("Active techniques and levels", value("BestTransfer.ActiveLevels"));
+    if (const auto seconds = Number(value("RemainingSeconds")))
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.1f s", *seconds);
+        add("Budget remaining", text);
+    }
+    return rows;
 }
 
 void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& winner)
@@ -2006,8 +2064,24 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
     }
     if (BeginComparisonTable("Placement results", left, "Result", right, true))
     {
-        for (const auto& [label, single, multi] : result.Rows()) ComparisonRow(label, single, multi);
+        for (const auto& [label, single, multi] : result.Rows(run.Target())) ComparisonRow(label, single, multi);
         ImGui::EndTable();
+    }
+    const auto* mode = &winner == &run.Winners[0] ? "Native" : "Upscaled";
+    for (const auto& [index, fields] : run.PlacementStages)
+    {
+        if (index == 0) continue;
+        const auto rows = run.PlacementStageRows(fields, mode);
+        if (rows.empty()) continue;
+        const auto& adapter = Value(fields, "AddedAdapter");
+        ImGui::PushID(int(index));
+        if (ImGui::TreeNode("Stage", "%s", adapter.c_str()))
+        {
+            for (const auto& [label, value] : rows)
+                ImGui::TextWrapped("%s  /  %s", label.c_str(), value.c_str());
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
     }
     if (!result.Single.Settings.empty() || !result.Multi.Settings.empty())
         DrawSettings(result.Multi.Settings, result.Single.Settings, "Preset settings", right, left);
@@ -2136,7 +2210,9 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
             ImGui::TextWrapped("Base %.1f s, carry-in %.1f s, carry-out %.1f s",
                 seconds("BaseSeconds"), seconds("CarryInSeconds"), seconds("CarryOutSeconds"));
             ImGui::TextWrapped("Native %.1f s, Upscaled %.1f s, SDK comparison %.1f s",
-                seconds("NativeSpentSeconds"), seconds("UpscaledSpentSeconds"), seconds("UpscaledComparisonSeconds"));
+                Number(Value(fields, "Native.SpentSeconds")).value_or(seconds("NativeSpentSeconds")),
+                Number(Value(fields, "Upscaled.SpentSeconds")).value_or(seconds("UpscaledSpentSeconds")),
+                Number(Value(fields, "Upscaled.ComparisonSeconds")).value_or(seconds("UpscaledComparisonSeconds")));
         }
         for (size_t i = 0; i < run.Phases.size(); ++i)
         {
@@ -2216,6 +2292,9 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 for (const auto& [key, value] : fields)
                     if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
                         ImGui::TextWrapped("%s  %s", key.c_str() + prefix.size(), value.c_str());
+                for (const auto* key : {"PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
+                    if (const auto& value = Value(fields, key); !value.empty())
+                        ImGui::TextWrapped("%s", value.c_str());
                 const auto& fps = Value(fields, "FPS");
                 if (!fps.empty())
                     ImGui::TextWrapped("%s FPS  /  p95 %s ms", fps.c_str(), Value(fields, "P95ms").c_str());

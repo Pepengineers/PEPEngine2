@@ -1063,7 +1063,10 @@ BistroBenchmark::Stats BistroBenchmark::WriteLeg(const char* status, const Bistr
         if (!_manualPlacement)
             pass.Fields.push_back({"ReplayScene", _trial.Full ? "placement full" : "placement window " + std::to_string(_window.Id)});
         if (!_trialConfig.empty())
+        {
             pass.Fields.push_back({"EffectivePostDevice", _trialResult.PostDevice});
+            pass.Fields.push_back({"EffectivePresentDevice", _trialResult.PresentDevice});
+        }
         for (const auto& [name, value] : _trialRequested)
             pass.Fields.push_back({std::filesystem::path(name).u8string(), value});
         for (const auto& [name, value] : _trialConfig) pass.Fields.push_back({name, value});
@@ -1716,10 +1719,16 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
                 SettlePlacementComparison(true);
                 if (_phaseStarted != Clock::time_point{})
                 {
-                    ClosePlacementPhase();
-                    const auto prefix = "PlacementStage." + std::to_string(_placementStage) + ".";
-                    _journal.Config(prefix + "UnusedSeconds",
-                        RunJournal::Number(std::max(0., _stageBaseSeconds + _stageCarry - _stageSpent)));
+                    if (_placementStage && Clock::now() >= _placementDeadline && status == "placement budget exhausted")
+                        AdvancePlacementPhase();
+                    else
+                    {
+                        ClosePlacementPhase();
+                        const auto prefix = PlacementPhasePrefix(_placementStage);
+                        const auto budget = _placementStage ? _remoteModeBudget : _stageBaseSeconds;
+                        _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(std::max(0., budget - _stageSpent)));
+                        _placementSearch.EndPhase(_journal, prefix);
+                    }
                 }
             }
             WritePlacementWaits(pipeline);

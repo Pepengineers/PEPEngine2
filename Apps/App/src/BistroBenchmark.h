@@ -267,16 +267,13 @@ private:
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
     static constexpr double SdkCheckCost = 2.;
-    static double PlacementDiscoveryReserve()
-    {
-        return BistroPlacement::Search::ReferencePresetCount() * SdkCheckCost + FinishReserve;
-    }
 
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
     void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void ClosePlacementPhase();
     void AdvancePlacementPhase();
     void BeginPlacementStage();
+    std::string PlacementPhasePrefix(size_t stage) const;
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
 
@@ -399,6 +396,7 @@ private:
     std::vector<int> _placementStages;
     size_t _placementStage = 0;
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
+    double _remoteModeBudget = 0, _remoteBudget = 0;
     static constexpr double ComparisonBudgetPerGpu = 300;
     struct ComparisonBudget
     {
@@ -408,8 +406,7 @@ private:
     };
     std::map<int, ComparisonBudget> _comparisonBudgets;
     bool _imageOwnerActive = false;
-    bool _lockedPlacementSearch = false;
-    double _lockedPlacementReserve = 0;
+    bool _imageOwnerPending = false;
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;

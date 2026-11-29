@@ -64,7 +64,7 @@ class BistroComparePanel
         const PlacementResult& Multi;
         std::string SingleStatus, MultiStatus, Winner;
         std::optional<double> EqualQualityGain;
-        std::array<std::array<std::string, 3>, 6> Rows() const;
+        std::vector<std::array<std::string, 3>> Rows(double targetFps) const;
     };
     struct ReconstructionComparison
     {
@@ -82,6 +82,7 @@ class BistroComparePanel
         std::optional<double> SummaryFps, MinimumFps, TargetFps;
         std::optional<double> BaseBudget, AddedRoutes, ReconstructionBudget, Budget, Elapsed;
         std::map<unsigned, Values> PlacementStages;
+        std::vector<std::pair<std::string, std::string>> PlacementStageRows(const Values& fields, const char* mode) const;
         std::map<std::string, Values> ReconstructionOwners;
         struct PhaseBudget
         {

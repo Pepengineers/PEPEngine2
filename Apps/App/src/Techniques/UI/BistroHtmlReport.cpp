@@ -172,8 +172,18 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
                 html << "<p>Multi-GPU FPS at equal quality: " << std::showpos << *result.EqualQualityGain
                      << std::noshowpos << "%</p>";
             heading("Result");
-            for (const auto& [label, single, multi] : result.Rows()) row(label, single, multi);
+            for (const auto& [label, single, multi] : result.Rows(run.Target())) row(label, single, multi);
             html << "</tbody></table></div>";
+            for (const auto& [index, fields] : run.PlacementStages)
+            {
+                if (index == 0) continue;
+                const auto rows = run.PlacementStageRows(fields, mode);
+                if (rows.empty()) continue;
+                html << "<details><summary>" << Escape(Value(fields, "AddedAdapter")) << "</summary>";
+                for (const auto& [label, value] : rows)
+                    TextField(html, label.c_str(), value);
+                html << "</details>";
+            }
             writeSettings("Preset settings", result.Single.Settings, result.Multi.Settings, FieldKind::Setting);
             writeSettings("Measured techniques", result.Single.Techniques, result.Multi.Techniques, FieldKind::Technique);
             writeSettings("GPU placement", result.Single.GpuSettings, result.Multi.GpuSettings, FieldKind::Placement);
@@ -289,9 +299,13 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
                 html << "<h3>Stage " << index + 1 << " / " << Escape(Value(fields, "AddedAdapter")) << "</h3>";
                 TextField(html, "Base allocation (s)", Value(fields, "BaseSeconds"));
                 TextField(html, "Carry-in (s)", Value(fields, "CarryInSeconds"));
-                TextField(html, "Native (s)", Value(fields, "NativeSpentSeconds"));
-                TextField(html, "Upscaled (s)", Value(fields, "UpscaledSpentSeconds"));
-                TextField(html, "SDK comparison (s)", Value(fields, "UpscaledComparisonSeconds"));
+                const auto seconds = [&](const char* key, const char* old) {
+                    const auto& current = Value(fields, key);
+                    return current.empty() ? Value(fields, old) : current;
+                };
+                TextField(html, "Native (s)", seconds("Native.SpentSeconds", "NativeSpentSeconds"));
+                TextField(html, "Upscaled (s)", seconds("Upscaled.SpentSeconds", "UpscaledSpentSeconds"));
+                TextField(html, "SDK comparison (s)", seconds("Upscaled.ComparisonSeconds", "UpscaledComparisonSeconds"));
                 TextField(html, "Carry-out (s)", Value(fields, "CarryOutSeconds"));
             }
             html << "</details>";
@@ -344,6 +358,9 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, const Run& ru
                         TextField(html, key.c_str() + prefix.size(), value);
                 TextField(html, "FPS", Value(fields, "FPS"));
                 TextField(html, "p95 (ms)", Value(fields, "P95ms"));
+                TextField(html, "Queue decision", Value(fields, "PlacementPriority"));
+                TextField(html, "Matched transfer", Value(fields, "MatchedTransfer"));
+                TextField(html, "Mean local shadow texels", Value(fields, "MeanLocalShadowTexels"));
                 html << "</details>";
             }
             html << "</details>";

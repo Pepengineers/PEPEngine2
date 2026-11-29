@@ -253,12 +253,14 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     journal.Config("TransferCalibration.Status", _transferPaths.empty() && _nativeTransferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
 }
 
-void Search::ObserveTransferLayout(const Trial& trial, Size render, int presentOwner)
+void Search::ObserveTransferLayout(const Config& config, Size render, int presentOwner)
 {
     if (!_transferSubmissions || render.first == 0 || render.second == 0) return;
-    const int post = trial.Settings.Owners[Post];
-    _presentOwners[post] = presentOwner;
-    _transferRenderSizes[{post, trial.Settings.Provider, trial.Settings.Preset}] = render;
+    const int post = config.Owners[Post];
+    _presentLayouts.insert_or_assign(config, presentOwner);
+    const auto [observed, first] = _presentOwners.try_emplace(post, presentOwner);
+    if (!first && observed->second != presentOwner) observed->second.reset();
+    _transferRenderSizes[{post, config.Provider, config.Preset}] = render;
 }
 
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
@@ -307,13 +309,26 @@ void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array
 
 struct Search::TransferTraffic
 {
-    struct Flow
+    struct Stream
     {
         double MBps = 0;
         uint64_t PacketBytes = 0;
-        JointPacket Packet = JointPacket::None;
     };
-    using Packet = std::pair<TransferPath, uint64_t>;
+    struct Flow : Stream
+    {
+        std::map<JointPacket, Stream> Native;
+    };
+    struct Packet
+    {
+        TransferPath Path;
+        uint64_t Bytes;
+        JointPacket Kind = JointPacket::None;
+
+        bool operator==(const Packet& other) const
+        {
+            return std::tie(Path, Bytes, Kind) == std::tie(other.Path, other.Bytes, other.Kind);
+        }
+    };
     struct Chain
     {
         std::string Name;
@@ -350,9 +365,15 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
                          JointPacket packet = JointPacket::None) {
         if (from == to || !bytes || hz <= 0) return;
         auto& flow = traffic.Flows[{from, to}];
-        flow.Packet = flow.MBps ? JointPacket::None : packet;
-        flow.MBps += bytes * hz / BytesPerMB;
+        const double mbps = bytes * hz / BytesPerMB;
+        flow.MBps += mbps;
         flow.PacketBytes = (std::max)(flow.PacketBytes, packetBytes);
+        if (packet != JointPacket::None)
+        {
+            auto& stream = flow.Native[packet];
+            stream.MBps += mbps;
+            stream.PacketBytes = (std::max)(stream.PacketBytes, packetBytes);
+        }
     };
     auto& device = _transferSubmissions->Device(0);
     const auto payload = [&](const D3D12_RESOURCE_DESC& shape) {
@@ -372,8 +393,8 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         if (exact && (input || output))
         {
             auto& chain = traffic.Exact.emplace_back(TransferTraffic::Chain{std::move(name), {}});
-            if (input) chain.Packets.push_back({{-1, owner}, input});
-            if (output) chain.Packets.push_back({{owner, -1}, output});
+            if (input) chain.Packets.push_back({{-1, owner}, input, inputPacket});
+            if (output) chain.Packets.push_back({{owner, -1}, output, outputPacket});
         }
     };
     const auto unknown = [&](const char* name) { traffic.Unknown.insert(name); };
@@ -697,6 +718,7 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         {
             const auto hz = fps * total / period;
             traffic.ReflectionForecastMBps[{owner, -1}] = face * hz / BytesPerMB;
+            add(owner, -1, face, hz, face * publicationPeak[owner]);
             traffic.ProbeFacesPublishedPerSecond += hz;
             traffic.ProbeFacesPerPublication = (std::max)(traffic.ProbeFacesPerPublication, peak[owner]);
             traffic.PayloadBytes["Reflection." + GpuName(owner, _adapters)] = face * publicationPeak[owner];
@@ -709,7 +731,9 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         for (const auto& [owner, count] : probesPerOwner)
         {
             const double globalCeiling = fps * (policy == 2 ? 1u : policy == 1 ? facesPerCapture : facesPerCapture * count);
-            traffic.AdditionalPossibleMBps[{owner, -1}] += face * (std::min)(globalCeiling, count * perProbeCeiling * fps) / BytesPerMB;
+            const auto path = TransferPath{owner, -1};
+            const auto maximum = face * (std::min)(globalCeiling, count * perProbeCeiling * fps) / BytesPerMB;
+            traffic.AdditionalPossibleMBps[path] += (std::max)(0., maximum - traffic.ReflectionForecastMBps[path]);
         }
         unknown("reflection capture readiness and input updates");
     }
@@ -773,21 +797,30 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         const auto found = _transferRenderSizes.find({config.Owners[Post], config.Provider, config.Preset});
         render = found == _transferRenderSizes.end() ? trial.ExpectedRender : found->second;
     }
-    const auto display = [&](int post) -> std::optional<int> {
+    const auto display = [&](const Config& layout) -> std::optional<int> {
+        const int post = layout.Owners[Post];
         if (post < 0) return -1;
+        if (const auto found = _presentLayouts.find(layout); found != _presentLayouts.end()) return found->second;
         const auto found = _presentOwners.find(post);
-        return found == _presentOwners.end() ? std::nullopt : std::optional{found->second};
+        return found == _presentOwners.end() ? std::nullopt : found->second;
     };
     auto baseline = _transferAnchor->Settings;
     baseline.Provider = config.Provider;
     baseline.Preset = config.Preset;
-    if (_stagePeer != _adapters.front()) baseline.Levels = config.Levels;
-    const auto base = DescribeTraffic(baseline, render, display(baseline.Owners[Post]));
-    auto candidate = DescribeTraffic(config, render, display(config.Owners[Post]));
+    if (_stagePeer != _adapters.front())
+    {
+        baseline.Levels = config.Levels;
+        baseline.ProbeFrequency = config.ProbeFrequency;
+        baseline.ProbeCapture = config.ProbeCapture;
+        baseline.ProbeDelivery = config.ProbeDelivery;
+        baseline = Canonical(std::move(baseline));
+    }
+    const auto base = DescribeTraffic(baseline, render, _transferAnchor->PresentOwner);
+    auto candidate = DescribeTraffic(config, render, display(config));
     report("EstimatedInternalSize", render.first ? std::to_string(render.first) + "x" + std::to_string(render.second) : "unknown");
     report("OutputSize", std::to_string(_output.first) + "x" + std::to_string(_output.second));
     report("KnownSetupMB", RunJournal::Number(candidate.SetupBytes / BytesPerMB));
-    if (const auto present = display(config.Owners[Post]))
+    if (const auto present = display(config))
         report("PresentationOwner", GpuName(*present, _adapters));
     const double reflectionMinimumMsAtTarget = candidate.ProbeScheduleMinimumFrames * 1000. / fps;
     const bool reflectionLateAtTarget = reflectionMinimumMsAtTarget > ProbeFreshness::ToleranceMs[_profile] + 1e-9;
@@ -817,14 +850,19 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         if (!result || std::pair{lane.Excess(), lane.Addition - lane.Remaining()} >
                        std::pair{result->Excess(), result->Addition - result->Remaining()}) result = std::move(lane);
     };
-    const auto flow = [](const TransferTraffic& traffic, TransferPath path) {
+    const auto flow = [](const TransferTraffic& traffic, TransferPath path) -> const TransferTraffic::Flow& {
+        static const TransferTraffic::Flow empty;
         const auto it = traffic.Flows.find(path);
-        return it == traffic.Flows.end() ? TransferTraffic::Flow{} : it->second;
+        return it == traffic.Flows.end() ? empty : it->second;
+    };
+    const auto nativeRate = [](const TransferTraffic::Flow& flow, JointPacket packet) {
+        const auto it = flow.Native.find(packet);
+        return it == flow.Native.end() ? 0. : it->second.MBps;
     };
     const bool sameQueueMode = asyncQueues == _calibratedAsyncQueues;
-    const auto nativeSample = [&](TransferPath path, uint64_t bytes) -> const TransferSample* {
+    const auto nativeSample = [&](TransferPath path, JointPacket packet, uint64_t bytes) -> const TransferSample* {
         if (!sameQueueMode || render != _output) return nullptr;
-        const auto measured = _nativeTransferPaths.find({path, flow(candidate, path).Packet});
+        const auto measured = _nativeTransferPaths.find({path, packet});
         return measured != _nativeTransferPaths.end() && measured->second.Bytes == bytes ? &measured->second : nullptr;
     };
     for (const auto& [path, optional] : candidate.AdditionalPossibleMBps)
@@ -844,7 +882,7 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
     {
         const auto name = PathName(path, _adapters);
         report(name + ".ReflectionForecastMBps", RunJournal::Number(mbps));
-        report(name + ".EstimatedWithReflectionForecastMBps", RunJournal::Number(flow(candidate, path).MBps + mbps));
+        report(name + ".EstimatedWithReflectionForecastMBps", RunJournal::Number(flow(candidate, path).MBps));
     }
     const auto classes = PacketClasses(_output);
     const auto measuredCapacity = [&](const auto& samples, uint64_t bytes, const std::string& name) -> std::optional<double> {
@@ -872,15 +910,21 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         report(name + ".EstimatedMBps", RunJournal::Number(demand.MBps));
         report(name + ".EstimatedDeltaMBps", RunJournal::Number(demand.MBps - occupied));
         if (!demand.MBps) continue;
-        if (const auto sample = nativeSample(path, demand.PacketBytes))
+        bool entirePathMatched = false;
+        for (const auto& [packet, stream] : demand.Native)
         {
+            const auto sample = nativeSample(path, packet, stream.PacketBytes);
+            if (!sample) continue;
             hasKnownFlow = true;
-            report(name + ".CapacitySampleBytes", std::to_string(sample->Bytes));
-            report(name + ".EstimatedAvailableMBps", RunJournal::Number((std::max)(0., sample->MBps - occupied)));
-            report(name + ".CapacityModel", "native directional AO/WBOIT packet with matching queues");
-            check(name, sample->MBps, occupied, demand.MBps);
-            continue;
+            const auto& anchored = flow(base, path);
+            const double nativeOccupied = nativeRate(anchored, packet);
+            const auto nativePath = name + " / " + std::to_string(sample->Bytes) + " byte native packet";
+            report(nativePath + ".CapacityMBps", RunJournal::Number(sample->MBps));
+            report(nativePath + ".EstimatedAvailableMBps", RunJournal::Number((std::max)(0., sample->MBps - nativeOccupied)));
+            check(nativePath, sample->MBps, nativeOccupied, stream.MBps);
+            entirePathMatched |= demand.MBps == stream.MBps && occupied == nativeOccupied;
         }
+        if (entirePathMatched) continue;
         candidate.Unknown.insert("native directional capacity for " + name);
         const auto measured = _transferPaths.find(path);
         if (measured == _transferPaths.end()) continue;
@@ -902,7 +946,8 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         for (auto a : {TransferPath{-1, _adapters[0]}, TransferPath{_adapters[0], -1}})
             for (auto b : {TransferPath{-1, _adapters[1]}, TransferPath{_adapters[1], -1}})
             {
-                const auto x = flow(candidate, a), y = flow(candidate, b);
+                const auto& x = flow(candidate, a);
+                const auto& y = flow(candidate, b);
                 if (!x.MBps || !y.MBps) continue;
                 const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
                 if (!asyncQueues || !sameQueueMode)
@@ -911,26 +956,36 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
                     candidate.Unknown.insert("joint queue configuration for " + name);
                     continue;
                 }
-                const auto measured = _jointTransfers.find({a, b, x.Packet, y.Packet});
-                const bool sameCadence = std::abs(x.MBps / x.PacketBytes - y.MBps / y.PacketBytes) <= 1e-9 * fps / BytesPerMB;
-                if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
-                    measured->second.Bytes != std::array{x.PacketBytes, y.PacketBytes})
+                bool entireMixMatched = false;
+                for (const auto& [firstPacket, firstStream] : x.Native)
+                    for (const auto& [secondPacket, secondStream] : y.Native)
+                    {
+                        const auto measured = _jointTransfers.find({a, b, firstPacket, secondPacket});
+                        const bool sameCadence = std::abs(firstStream.MBps / firstStream.PacketBytes -
+                            secondStream.MBps / secondStream.PacketBytes) <= 1e-9 * fps / BytesPerMB;
+                        if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
+                            measured->second.Bytes != std::array{firstStream.PacketBytes, secondStream.PacketBytes})
+                            continue;
+                        const double occupied = nativeRate(flow(base, a), firstPacket) + nativeRate(flow(base, b), secondPacket);
+                        const double demand = firstStream.MBps + secondStream.MBps;
+                        const double capacity = measured->second.MBps;
+                        const auto streams = name + " / " + std::to_string(firstStream.PacketBytes) + "+" +
+                            std::to_string(secondStream.PacketBytes) + " byte native packets";
+                        const TransferLimit joint{streams, capacity, occupied, demand - occupied};
+                        report(streams + ".CapacityModel", "two-stream native AO/WBOIT sample at one publication per flow per round");
+                        report(streams + ".JointCalibrationMBps", RunJournal::Number(capacity));
+                        report(streams + ".EstimatedJointAnchorMBps", RunJournal::Number(occupied));
+                        report(streams + ".EstimatedJointAdditionMBps", RunJournal::Number(joint.Addition));
+                        report(streams + ".EstimatedJointAvailableMBps", RunJournal::Number(joint.Remaining()));
+                        report(streams + ".EstimatedJointExcessMBps", RunJournal::Number(joint.Excess()));
+                        check(streams, capacity, occupied, demand);
+                        entireMixMatched |= x.MBps == firstStream.MBps && y.MBps == secondStream.MBps;
+                    }
+                if (!entireMixMatched)
                 {
-                    report(name + ".CapacityModel", "uncovered joint packet, queues, render size or publication mix");
-                    candidate.Unknown.insert("joint calibration for " + name);
-                    continue;
+                    report(name + ".CapacityModel", "joint calibration does not cover the whole publication mix");
+                    candidate.Unknown.insert("complete joint calibration for " + name);
                 }
-                const double occupied = flow(base, a).MBps + flow(base, b).MBps;
-                const double demand = x.MBps + y.MBps;
-                const double capacity = measured->second.MBps;
-                const TransferLimit joint{name, capacity, occupied, demand - occupied};
-                report(name + ".CapacityModel", "two-stream native AO/WBOIT sample at one publication per flow per round");
-                report(name + ".JointCalibrationMBps", RunJournal::Number(capacity));
-                report(name + ".EstimatedJointAnchorMBps", RunJournal::Number(occupied));
-                report(name + ".EstimatedJointAdditionMBps", RunJournal::Number(joint.Addition));
-                report(name + ".EstimatedJointAvailableMBps", RunJournal::Number(joint.Remaining()));
-                report(name + ".EstimatedJointExcessMBps", RunJournal::Number(joint.Excess()));
-                check(name, capacity, occupied, demand);
             }
     }
     const bool overBandwidth = limit && limit->Excess() > 0;
@@ -952,8 +1007,8 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         report("EstimatedAdditionMBps", "0");
 
     struct Delivery { double Estimate, MeasuredFloor; };
-    const auto delivery = [&](TransferPath path, uint64_t bytes) -> std::optional<Delivery> {
-        if (const auto sample = nativeSample(path, bytes)) return Delivery{sample->DeliveryMs, sample->DeliveryMs};
+    const auto delivery = [&](TransferPath path, uint64_t bytes, JointPacket packet) -> std::optional<Delivery> {
+        if (const auto sample = nativeSample(path, packet, bytes)) return Delivery{sample->DeliveryMs, sample->DeliveryMs};
         const auto found = _transferPaths.find(path);
         if (found == _transferPaths.end()) return {};
         const auto& samples = found->second;
@@ -978,13 +1033,13 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         double ms = 0, floor = 0;
         bool complete = true;
         uint64_t bytes = 0;
-        for (const auto& [path, payload] : chain.Packets)
+        for (const auto& [path, payload, packet] : chain.Packets)
         {
             bytes += payload;
-            if (const auto cost = delivery(path, payload))
+            if (const auto cost = delivery(path, payload, packet))
             {
                 ms += cost->Estimate;
-                if (!chain.Reflection) floor += cost->MeasuredFloor;
+                floor += cost->MeasuredFloor;
             }
             else
             {

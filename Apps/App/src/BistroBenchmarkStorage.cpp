@@ -542,7 +542,8 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
     })) run.Fields.push_back({"TransferCalibration.Status", "no calibration data recorded"});
     Statement trials(db, R"sql(
         SELECT trial_id,name,value FROM trial_field WHERE run_id=? AND (name IN (
-            'Scope','Source','ReconstructionFallback','ReconstructionComparison','RequestedPostDevice','EffectivePostDevice',
+            'Scope','Source','SourceTrial','ReconstructionFallback','ReconstructionComparison','RequestedPostDevice','EffectivePostDevice',
+            'EffectivePresentDevice','PlacementPriority','MatchedTransfer','FullRouteCredit','MeanLocalShadowTexels','OverTargetPct',
             'ComparisonRole','ComparisonEligibility','RequestedImageMode','Render.Display.ImageMode',
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',

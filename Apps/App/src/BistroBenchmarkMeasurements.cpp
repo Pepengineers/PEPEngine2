@@ -45,6 +45,7 @@ BistroBenchmark::WindowObservation BistroBenchmark::ObserveWindow(const BistroRe
 {
     WindowObservation result{_trialConfig, _measurementChanges, _legMeasurements.Activity, _legMeasurements.ActiveOwners,
         _legMeasurements.UsefulOwners, _legMeasurements.Publications};
+    result.Effective.emplace_back("EffectivePresentDevice", _trialResult.PresentDevice);
     const auto& links = pipeline.BenchmarkLinks();
     const auto& packets = pipeline.BenchmarkSchedule()->Packets;
     result.Imports.reserve(links.size());
@@ -270,14 +271,14 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
         t.PrimarySeconds += w.Seconds;
         t.FullP95 = w.FullP95;
         t.PrimaryIntervals.insert(t.PrimaryIntervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
+        for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.Activity[i] |= w.Activity[i];
+        for (size_t i = 0; i < w.SectionShadowSamples.size(); ++i)
+        {
+            t.SectionShadowTexels[i] += w.SectionShadowTexels[i];
+            t.SectionShadowSamples[i] += w.SectionShadowSamples[i];
+        }
     }
     for (size_t i = 0; i < w.TransferBytes.size(); ++i) t.TransferBytes[i] += w.TransferBytes[i];
-    for (size_t i = 0; i < w.SectionShadowSamples.size(); ++i)
-    {
-        t.SectionShadowTexels[i] += w.SectionShadowTexels[i];
-        t.SectionShadowSamples[i] += w.SectionShadowSamples[i];
-    }
-    for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.Activity[i] |= w.Activity[i];
     t.Passes.insert(w.Passes.begin(), w.Passes.end());
     t.Publications.insert(w.Publications.begin(), w.Publications.end());
     for (const auto& [role, owners] : w.ActiveOwners) t.ActiveOwners[role].insert(owners.begin(), owners.end());
