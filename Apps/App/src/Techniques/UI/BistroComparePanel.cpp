@@ -2437,14 +2437,21 @@ void BistroComparePanel::DrawRunList()
         if (ImGui::Button("Clear filters")) _filters = {};
     }
 
-    ImGui::PushStyleVarX(ImGuiStyleVar_CellPadding, ImGui::GetStyle().FramePadding.x);
-    const bool showTable = ImGui::BeginTable("Recorded runs", 6,
+    const float em = ImGui::GetFontSize();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const bool compact = width < 42.f * em;
+    const bool dateOnly = width < 19.f * em;
+    if (!compact) ImGui::PushStyleVarX(ImGuiStyleVar_CellPadding, ImGui::GetStyle().FramePadding.x);
+    const bool showTable = ImGui::BeginTable("Recorded runs", compact ? 3 : 6,
         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
-        ImGuiTableFlags_PadOuterX | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY);
-    ImGui::PopStyleVar();
+        ImGuiTableFlags_PadOuterX | ImGuiTableFlags_ScrollY);
+    if (!compact) ImGui::PopStyleVar();
     if (!showTable) return;
-    for (const char* label : {"Run", "Mode", "Output", "Status", "Recorded", "FPS"})
-        ImGui::TableSetupColumn(label);
+    ImGui::TableSetupColumn("Run");
+    if (!compact)
+        for (const char* label : {"Mode", "Output", "Status"}) ImGui::TableSetupColumn(label);
+    ImGui::TableSetupColumn("Recorded");
+    ImGui::TableSetupColumn("FPS");
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
     auto padding = ImGui::GetStyle().CellPadding;
@@ -2463,17 +2470,21 @@ void BistroComparePanel::DrawRunList()
             ImGui::TableNextColumn();
             if (ImGui::Selectable(run.MapName.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
                 _historyRun = run.Id;
-            ImGui::SetItemTooltip("%s", run.Label.c_str());
+            ImGui::SetItemTooltip("%s%s%s", run.Label.c_str(), run.Output.empty() ? "" : "  |  ", run.Output.c_str());
+            if (!compact)
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(run.DisplayMode.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", run.Output.c_str());
+                ImGui::TableNextColumn();
+                const auto color = status == "error" || status == "cancelled" || status == "invalid measurement"
+                    ? ImGui::ColorConvertU32ToFloat4(ComparisonColors[1]) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+                ImGui::TextColored(color, "%s", status.c_str());
+            }
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(run.DisplayMode.c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", run.Output.c_str());
-            ImGui::TableNextColumn();
-            const auto color = status == "error" || status == "cancelled" || status == "invalid measurement"
-                ? ImGui::ColorConvertU32ToFloat4(ComparisonColors[1]) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
-            ImGui::TextColored(color, "%s", status.c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", run.Timestamp.c_str());
+            const auto timeStart = dateOnly ? run.Timestamp.find(' ') : std::string::npos;
+            ImGui::TextDisabled("%.*s", int(std::min(timeStart, run.Timestamp.size())), run.Timestamp.c_str());
             ImGui::TableNextColumn();
             if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" ||
                 run.FinalStatus == "target reached" || run.FinalStatus == "reserve"))
