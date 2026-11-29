@@ -50,6 +50,7 @@ void BistroInfoPanel::ShowSettings(bool openResults, const std::string& error)
     ResetMeasurementSeries();
     _displayError = error;
     _tab = openResults ? Tab::Results : Tab::Setup;
+    if (openResults) _compare.ShowRunList();
 }
 
 void BistroInfoPanel::ResetMeasurementSeries()
@@ -235,98 +236,102 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
 {
     const float em = ImGui::GetFontSize(), gap = ImGui::GetStyle().ItemSpacing.y;
     const float actionHeight = 2.4f * em;
+    const bool manual = _launch.Kind == BistroRun::Mode::Manual;
     ImGui::BeginDisabled(!benchmark.CanStart());
     if (ImGui::BeginChild("Setup choices", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
     {
         const float width = ImGui::GetContentRegionAvail().x;
         const bool columns = width >= 40.f * em;
-        if (!_parametersOpen)
+        const float mapHeight = 17.7f * em + actionHeight + gap;
+        const float panelHeight = std::max(mapHeight, ImGui::GetContentRegionAvail().y);
+        const auto heading = [&](const char* name, float scale) {
+            ImGui::PushFont(_headingFont, scale * ImGui::GetStyle().FontSizeBase);
+            ImGui::TextUnformatted(name);
+            ImGui::PopFont();
+        };
+        if (ImGui::BeginChild("Run mode", {columns ? std::floor(width * .57f) : 0.f, columns ? panelHeight : 17.7f * em},
+            ImGuiChildFlags_Borders))
         {
-            const float mapHeight = 17.7f * em + actionHeight + gap;
-            const float panelHeight = std::max(mapHeight, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeight() - gap);
-            const auto heading = [&](const char* name, float scale) {
-                ImGui::PushFont(_headingFont, scale * ImGui::GetStyle().FontSizeBase);
-                ImGui::TextUnformatted(name);
-                ImGui::PopFont();
-            };
-            if (ImGui::BeginChild("Run mode", {columns ? std::floor(width * .57f) : 0.f, columns ? panelHeight : 17.7f * em},
-                ImGuiChildFlags_Borders))
+            heading("Run mode", 1.52f);
+            const float rowHeight = std::max(3.65f * em, std::floor((ImGui::GetContentRegionAvail().y - 2 * gap) / 3));
+            for (const auto& mode : RunModes) DrawModeCard(mode, _launch, _headingFont, rowHeight);
+        }
+        ImGui::EndChild();
+        if (columns) ImGui::SameLine();
+        if (ImGui::BeginChild("Map and output", {0, columns ? panelHeight : mapHeight}, ImGuiChildFlags_Borders))
+        {
+            heading("Map and output", 1.52f);
+            if constexpr (std::size(BistroRun::Maps) == 1)
+                heading(_launch.Level->Name, 1.08f);
+            else
             {
-                heading("Run mode", 1.52f);
-                const float rowHeight = std::max(3.65f * em, std::floor((ImGui::GetContentRegionAvail().y - 2 * gap) / 3));
-                for (const auto& mode : RunModes) DrawModeCard(mode, _launch, _headingFont, rowHeight);
-            }
-            ImGui::EndChild();
-            if (columns) ImGui::SameLine();
-            if (ImGui::BeginChild("Map and output", {0, columns ? panelHeight : mapHeight}, ImGuiChildFlags_Borders))
-            {
-                heading("Map and output", 1.52f);
-                if constexpr (std::size(BistroRun::Maps) == 1)
-                    heading(_launch.Level->Name, 1.08f);
-                else
+                heading("Map", 1.08f);
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::BeginCombo("##Map", _launch.Level->Name))
                 {
-                    heading("Map", 1.08f);
-                    ImGui::SetNextItemWidth(-FLT_MIN);
-                    if (ImGui::BeginCombo("##Map", _launch.Level->Name))
+                    for (const auto& map : BistroRun::Maps)
                     {
-                        for (const auto& map : BistroRun::Maps)
-                        {
-                            const bool selected = &map == _launch.Level;
-                            if (ImGui::Selectable(map.Name, selected)) _launch.Level = &map;
-                            if (selected) ImGui::SetItemDefaultFocus();
-                        }
-                        ImGui::EndCombo();
+                        const bool selected = &map == _launch.Level;
+                        if (ImGui::Selectable(map.Name, selected)) _launch.Level = &map;
+                        if (selected) ImGui::SetItemDefaultFocus();
                     }
+                    ImGui::EndCombo();
                 }
-                const bool profile = _launch.Kind == BistroRun::Mode::Profile;
-                constexpr auto outputLabel = "Output resolution";
-                const auto& style = ImGui::GetStyle();
-                const float pickerWidth = ImGui::CalcTextSize(OutputLabel(_launch.Output).c_str()).x +
-                    ImGui::GetFrameHeight() + 2.f * style.FramePadding.x;
-                const bool inlineOutput = ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize(outputLabel).x +
-                    style.ItemSpacing.x + pickerWidth;
-                float bottom = ImGui::GetFrameHeight() + actionHeight + 2 * gap;
-                if (!inlineOutput) bottom += 1.08f * em + gap;
-                if (profile) bottom += ImGui::GetFrameHeightWithSpacing();
-#if defined(_DEBUG) || defined(DEBUG)
-                bottom += ImGui::GetFrameHeightWithSpacing();
-#endif
-                DrawRoutePreview(*_launch.Level, std::max(2.8f * em, ImGui::GetContentRegionAvail().y - bottom));
-                if (inlineOutput)
-                {
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(outputLabel);
-                    ImGui::SameLine();
-                }
-                else heading(outputLabel, 1.08f);
-                DrawOutputPicker(_launch.Output);
-                if (profile) ImGui::Checkbox("Include upscalers in search", &_launch.AllowUpscalers);
-                const char* action = !profile ? "Start benchmark" :
-                    (_launch.Profile == BistroPlacement::Performance ? "Find Performance" : "Find Quality");
-                ImGui::PushStyleColor(ImGuiCol_Button, Theme::Lime);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Rgb(0xc7f496));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, Rgb(0x98cf66));
-                ImGui::PushStyleColor(ImGuiCol_Text, Theme::Ink);
-                ImGui::PushFont(_headingFont, 0.f);
-                if (ImGui::Button(action, {-FLT_MIN, actionHeight}))
-                    benchmark.Launch(_launch, *BenchmarkEngine::GetLocator().GetModule<ConsoleModule>());
-                ImGui::PopFont();
-                ImGui::PopStyleColor(4);
-#if defined(_DEBUG) || defined(DEBUG)
-                if (ImGui::Button("Explore map (Debug)", {-FLT_MIN, 0})) _requestedDebugMap = _launch.Level;
-#endif
             }
-            ImGui::EndChild();
+            const bool profile = _launch.Kind == BistroRun::Mode::Profile;
+            constexpr auto outputLabel = "Output resolution";
+            const auto& style = ImGui::GetStyle();
+            constexpr auto parametersLabel = "Render parameters";
+            const float parametersWidth = ImGui::CalcTextSize(parametersLabel).x + 2.f * style.FramePadding.x;
+            ImGui::PushFont(_headingFont, 0.f);
+            const float startWidth = ImGui::CalcTextSize("Start benchmark").x + 2.f * style.FramePadding.x;
+            ImGui::PopFont();
+            const bool inlineParameters = manual &&
+                ImGui::GetContentRegionAvail().x >= startWidth + style.ItemSpacing.x + parametersWidth;
+            const float pickerWidth = ImGui::CalcTextSize(OutputLabel(_launch.Output).c_str()).x +
+                ImGui::GetFrameHeight() + 2.f * style.FramePadding.x;
+            const bool inlineOutput = ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize(outputLabel).x +
+                style.ItemSpacing.x + pickerWidth;
+            float bottom = ImGui::GetFrameHeight() + actionHeight + 2 * gap;
+            if (!inlineOutput) bottom += 1.08f * em + gap;
+            if (profile) bottom += ImGui::GetFrameHeightWithSpacing();
+            if (manual && !inlineParameters) bottom += actionHeight + gap;
+#if defined(_DEBUG) || defined(DEBUG)
+            bottom += ImGui::GetFrameHeightWithSpacing();
+#endif
+            DrawRoutePreview(*_launch.Level, std::max(2.8f * em, ImGui::GetContentRegionAvail().y - bottom));
+            if (inlineOutput)
+            {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(outputLabel);
+                ImGui::SameLine();
+            }
+            else heading(outputLabel, 1.08f);
+            DrawOutputPicker(_launch.Output);
+            if (profile) ImGui::Checkbox("Include upscalers in search", &_launch.AllowUpscalers);
+            const char* action = !profile ? "Start benchmark" :
+                (_launch.Profile == BistroPlacement::Performance ? "Find Performance" : "Find Quality");
+            ImGui::PushStyleColor(ImGuiCol_Button, Theme::Lime);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Rgb(0xc7f496));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, Rgb(0x98cf66));
+            ImGui::PushStyleColor(ImGuiCol_Text, Theme::Ink);
+            ImGui::PushFont(_headingFont, 0.f);
+            const float actionWidth = inlineParameters ? ImGui::GetContentRegionAvail().x - parametersWidth - style.ItemSpacing.x : -FLT_MIN;
+            if (ImGui::Button(action, {actionWidth, actionHeight}))
+                benchmark.Launch(_launch, *BenchmarkEngine::GetLocator().GetModule<ConsoleModule>());
+            ImGui::PopFont();
+            ImGui::PopStyleColor(4);
+            if (manual)
+            {
+                if (inlineParameters) ImGui::SameLine();
+                if (ImGui::Button(parametersLabel, {inlineParameters ? parametersWidth : -FLT_MIN, actionHeight}))
+                    Engine::UI::OpenSettings();
+            }
+#if defined(_DEBUG) || defined(DEBUG)
+            if (ImGui::Button("Explore map (Debug)", {-FLT_MIN, 0})) _requestedDebugMap = _launch.Level;
+#endif
         }
-        ImGui::SetNextItemOpen(_parametersOpen);
-        _parametersOpen = ImGui::CollapsingHeader("Render parameters");
-        if (_parametersOpen)
-        {
-            if (ImGui::BeginChild("Render parameter editor", {0, std::max(12.f * em, ImGui::GetContentRegionAvail().y)},
-                ImGuiChildFlags_Borders))
-                Engine::UI::DrawSettingsEditor();
-            ImGui::EndChild();
-        }
+        ImGui::EndChild();
     }
     ImGui::EndChild();
     ImGui::EndDisabled();
@@ -409,19 +414,17 @@ void BistroInfoPanel::DrawSettings(RenderModule& render, BistroBenchmark& benchm
         const ImVec2 titleSize = ImGui::GetItemRectSize();
         const float navWidth = std::clamp(width * .125f, 5.1f * em, 8.f * em);
         const float navGap = ImGui::GetStyle().ItemSpacing.x * .35f;
-        const bool historyToggle = _tab == Tab::Results && _compare.CanToggleHistory();
-        const float navSpan = 2.f * navWidth + navGap + (historyToggle ? navHeight + navGap : 0.f);
+        const float navSpan = 2.f * navWidth + navGap;
         if (titleSize.x + navSpan + navGap < width)
             ImGui::SetCursorPos({start.x + width - navSpan, start.y + (titleSize.y - navHeight) * .5f});
         ImGui::PushFont(_headingFont, 1.12f * baseSize);
-        if (historyToggle)
-        {
-            _compare.DrawHistoryToggle(navHeight);
-            ImGui::SameLine(0.f, navGap);
-        }
         if (PageButton("Setup", _tab == Tab::Setup, {navWidth, navHeight})) _tab = Tab::Setup;
         ImGui::SameLine(0.f, navGap);
-        if (PageButton("Results", _tab == Tab::Results, {navWidth, navHeight})) _tab = Tab::Results;
+        if (PageButton("Results", _tab == Tab::Results, {navWidth, navHeight}) && _tab != Tab::Results)
+        {
+            _compare.ShowRunList();
+            _tab = Tab::Results;
+        }
         ImGui::PopFont();
         ImGui::Separator();
         if (!_displayError.empty())

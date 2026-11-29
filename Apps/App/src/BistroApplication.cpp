@@ -557,7 +557,7 @@ class BistroApplication final : public App
 		}
 #endif
 		if (key == VK_ESCAPE && _map) { _benchmark.RequestCancel(); return true; }
-		return key == VK_F1 || key == VK_F6 || key == VK_F7 || key == VK_F8;
+		return (key == VK_F1 && _map) || key == VK_F6 || key == VK_F7 || key == VK_F8;
 	}
 	uint64_t _legNumber = 0;
 #if defined(_DEBUG) || defined(DEBUG)

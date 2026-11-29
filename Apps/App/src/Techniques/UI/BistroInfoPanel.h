@@ -39,7 +39,6 @@ private:
     void ApplyPreset(const std::filesystem::path& path);
 
     BistroRun::Launch _launch;
-    bool _parametersOpen = false;
 #if defined(_DEBUG) || defined(DEBUG)
     const BistroRun::Map* _requestedDebugMap = nullptr;
 #endif

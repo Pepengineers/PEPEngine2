@@ -42,7 +42,6 @@ namespace Engine::UI
     bool SettingsVisible();
     bool HasActiveToolInteraction();
     void OpenSettings();
-    void DrawSettingsEditor(bool sceneTools = false);
     void EnableDebugUI(); // Startup opt-in for non-Debug builds.
     bool DebugUIVisible();
 }

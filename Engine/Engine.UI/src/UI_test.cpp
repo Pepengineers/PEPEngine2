@@ -29,6 +29,8 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 namespace Engine::UI
 {
+    static void DrawSettingsEditor();
+
     struct AtlasSnapshot
     {
         UINT Width = 0;
@@ -301,7 +303,7 @@ namespace Engine::UI
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {.5f * size, .32f * size});
             if (ImGui::Begin("Console variables   [F1]###Settings (F1)", &Visible))
             {
-                DrawSettingsEditor(true);
+                DrawSettingsEditor();
             }
             ImGui::End();
             ImGui::PopStyleVar(3);
@@ -760,12 +762,12 @@ namespace Engine::UI
         catch (...) { ShutdownUI(); throw; }
     }
 
-    void DrawSettingsEditor(bool sceneTools)
+    static void DrawSettingsEditor()
     {
         if (!SettingsEditingEnabled) return;
         ConsoleModule console;
         IConsoleVariable* inspector = nullptr;
-        const bool hasInspector = sceneTools && console.TryFindConsoleVariable(L"Render.Debug.SceneTextures", inspector);
+        const bool hasInspector = console.TryFindConsoleVariable(L"Render.Debug.SceneTextures", inspector);
         struct Browser
         {
             ImGuiTextFilter Filter;
@@ -773,8 +775,7 @@ namespace Engine::UI
             SettingEditor Editor;
             bool EditorInFilter = false;
         };
-        static Browser launcher, scene;
-        auto& browser = sceneTools ? scene : launcher;
+        static Browser browser;
         auto& filter = browser.Filter;
         auto& settings = browser.Settings;
         auto& editor = browser.Editor;
@@ -789,9 +790,8 @@ namespace Engine::UI
             filter.Build();
         const UINT shadowPages = console.FindConsoleVariable(L"Render.Shadows.Local.Resolution").GetUInt()
             ? console.FindConsoleVariable(L"Render.Shadows.Local.AtlasCount").GetUInt() : 0u;
-        const auto hidden = [shadowPages, sceneTools](std::wstring_view name)
+        const auto hidden = [shadowPages](std::wstring_view name)
         {
-            if (!sceneTools && name == L"Render.Debug.SceneTextures") return true;
             const auto page = LocalShadowPageSettingsIndex(name);
             return page && *page >= shadowPages;
         };
@@ -1028,7 +1028,12 @@ namespace Engine::UI
     {
         if ((!DebugEnabled && !ApplicationUIInput) || !ImGui::GetCurrentContext()) return false;
         const bool handled = ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam) != 0;
-        if (SettingsEditingEnabled && message == WM_KEYUP && wParam == VK_F1) { Visible = !Visible; return true; }
+        if (SettingsEditingEnabled && message == WM_KEYUP && wParam == VK_F1)
+        {
+            if (Visible) HideSettings();
+            else OpenSettings();
+            return true;
+        }
         return handled || (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST && WantsMouseInput()) ||
             (message >= WM_KEYFIRST && message <= WM_KEYLAST && WantsKeyboardInput());
     }

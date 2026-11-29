@@ -982,7 +982,7 @@ namespace
 {
 constexpr float LineSampleWidthEm = 1.65f;
 
-enum class ChartIcon { Expand, ZoomIn, ZoomOut, Reset, Help, Close, History };
+enum class ChartIcon { Expand, ZoomIn, ZoomOut, Reset, Help, Close };
 
 bool ChartButton(const char* label, ChartIcon icon, float size = 0.f)
 {
@@ -1037,14 +1037,6 @@ bool ChartButton(const char* label, ChartIcon icon, float size = 0.f)
         const float radius = .15f * size;
         draw->AddLine({center.x - radius, center.y - radius}, {center.x + radius, center.y + radius}, color, stroke);
         draw->AddLine({center.x - radius, center.y + radius}, {center.x + radius, center.y - radius}, color, stroke);
-    }
-    else
-    {
-        const ImVec2 left{center.x - .26f * size, center.y - .19f * size};
-        const ImVec2 right{center.x + .26f * size, center.y + .19f * size};
-        const float divider = center.x - .09f * size;
-        draw->AddRect(left, right, color, .04f * size, 0, stroke);
-        draw->AddLine({divider, left.y}, {divider, right.y}, color, stroke);
     }
     if (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible) ImGui::SetTooltip("%s", label);
     else ImGui::SetItemTooltip("%s", label);
@@ -1777,10 +1769,7 @@ void BistroComparePanel::UpdateHistory(const fs::path& latestCompleted)
             return entry.PresetAnchor == latestCompleted;
         });
         if (run != _runs.end())
-        {
-            _historyRun = run->Id;
             _filters = {};
-        }
     }
     _latestCompleted = latestCompleted;
 }
@@ -1924,32 +1913,40 @@ void BistroComparePanel::DrawPlacementComparison(const Winner& winner)
     constexpr const char* left = "Single GPU reference";
     constexpr const char* right = "Multi-GPU candidate";
     ImGui::SeparatorText("Single GPU vs Multi-GPU");
-    if (const auto& gpu = Value(winner.Fields, "Winner"); !gpu.empty())
-        ImGui::Text("Winning placement   %s", gpu.c_str());
-    if (const auto& criterion = Value(winner.Fields, "RankingCriterion"); !criterion.empty())
-        ImGui::Text("Selection criterion   %s", criterion.c_str());
     const auto gain = Number(Value(winner.Fields, "SameImageFpsGainPct"));
     const auto& baseline = Value(winner.Fields, "SameImageBaselinePassId");
     const bool sameImage = gain && !baseline.empty() && baseline == Value(single.Fields, "PassId");
+    const auto& gpu = Value(winner.Fields, "Winner");
+    const auto& criterion = Value(winner.Fields, "RankingCriterion");
+    if (!gpu.empty())
+    {
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s wins", gpu.c_str());
+        if (!criterion.empty())
+        {
+            BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(criterion.c_str()).x);
+            ImGui::TextDisabled("%s", criterion.c_str());
+        }
+    }
     if (gain)
     {
-        ImGui::Text("Same-image FPS change    %+.1f%%", *gain);
-        if (!sameImage && !baseline.empty()) ImGui::TextDisabled("Compared with pass %s", baseline.c_str());
+        char delta[64];
+        std::snprintf(delta, sizeof(delta), "%+.1f%% Multi-GPU FPS at equal quality", *gain);
+        if (!gpu.empty()) BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(delta).x);
+        ImGui::TextUnformatted(delta);
+        if (!sameImage && !baseline.empty()) ImGui::SetItemTooltip("Single-GPU baseline pass %s", baseline.c_str());
     }
-    if (!explanation.empty())
-        ImGui::TextWrapped("%s", explanation.c_str());
-    if (!Number(Value(multi.Fields, "FPS")))
+    const bool hasMulti = Number(Value(multi.Fields, "FPS")).has_value();
+    if (!hasMulti || !Number(Value(single.Fields, "FPS")))
     {
-        if (explanation.empty()) ImGui::TextDisabled("No confirmed multi-GPU candidate.");
-        return;
+        if (!explanation.empty()) ImGui::TextWrapped("%s", explanation.c_str());
+        else if (!hasMulti) ImGui::TextDisabled("No confirmed multi-GPU candidate.");
     }
+    if (!hasMulti) return;
     if (!winner.Improvements.empty())
     {
         ImGui::TextUnformatted("Quality gains in the multi-GPU candidate");
         for (const auto& setting : winner.Improvements) ImGui::BulletText("%s", setting.c_str());
     }
-    else if (Number(Value(single.Fields, "FPS")))
-        ImGui::TextDisabled("No technique quality gains recorded.");
 
     DrawTechniques(single, multi, "GPU placement and technique changes", left, right);
     if (!ImGui::TreeNode("Placement metrics and configuration")) return;
@@ -2078,28 +2075,29 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         const auto expected = run.PresetAnchor.stem().wstring() + (candidate == &run.Winners[0] ? L"-native.ini" : L"-upscaled.ini");
         return file == expected ? run.PresetAnchor.parent_path() / file : fs::path{};
     }();
-    ImGui::PushFont(_headingFont, ImGui::GetStyle().FontSizeBase * 1.9f);
+    const auto& style = ImGui::GetStyle();
+    const auto buttonWidth = [&](const char* label) { return ImGui::CalcTextSize(label).x + 2.f * style.FramePadding.x; };
+    const float closeSize = ImGui::GetFrameHeight();
+    ImGui::PushFont(_headingFont, style.FontSizeBase * 1.5f);
+    ImGui::AlignTextToFramePadding();
     ImGui::TextWrapped("%s", run.MapName.c_str());
     ImGui::PopFont();
-    const float compareWidth = ImGui::CalcTextSize("Compare passes").x + 2.f * ImGui::GetStyle().FramePadding.x;
-    const float exportWidth = ImGui::CalcTextSize("Export HTML").x + 2.f * ImGui::GetStyle().FramePadding.x;
-    const float applyWidth = ImGui::CalcTextSize("Apply preset").x + 2.f * ImGui::GetStyle().FramePadding.x;
-    const float actionWidth = compareWidth + exportWidth + ImGui::GetStyle().ItemSpacing.x +
-        (preset.empty() ? 0.f : applyWidth + ImGui::GetStyle().ItemSpacing.x);
-    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-    if (ImGui::GetItemRectMax().x + em < right - actionWidth)
-    {
-        ImGui::SameLine();
-        ImGui::SetCursorScreenPos({right - actionWidth, ImGui::GetCursorScreenPos().y});
-    }
+    BistroPlot::ContinueRowIfFits(buttonWidth("Export HTML"));
+    const bool exportHtml = ImGui::Button("Export HTML");
     if (!preset.empty())
     {
+        BistroPlot::ContinueRowIfFits(buttonWidth("Apply preset"));
         if (ImGui::Button("Apply preset")) pendingPreset = preset;
-        BistroPlot::ContinueRowIfFits(compareWidth);
     }
+    BistroPlot::ContinueRowIfFits(buttonWidth("Compare passes") + style.ItemSpacing.x + closeSize);
     const bool compare = ImGui::Button("Compare passes");
-    BistroPlot::ContinueRowIfFits(exportWidth);
-    const bool exportHtml = ImGui::Button("Export HTML");
+    BistroPlot::ContinueRowIfFits(closeSize);
+    if (ChartButton("Close run and return to history", ChartIcon::Close))
+    {
+        ShowRunList();
+        ImGui::PopID();
+        return;
+    }
     int measuredRun = index;
     int pass = showingSource ? source->second.second : run.DisplayPass();
     const Winner* winner = nullptr;
@@ -2199,16 +2197,7 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     if (!outcome.empty())
         metadata(outcome == "completed" ? "Completed" : outcome, outcome == "completed" ? ImGuiCol_NavCursor : ImGuiCol_Text);
     metadata(run.Timestamp);
-    if (selection.FrameCount) metadata(std::to_string(selection.FrameCount) + " measured frames");
     if (!selection.Status.empty() && selection.Status != "completed") metadata("Pass / " + selection.Status, ImGuiCol_Text);
-    if (run.Elapsed || run.Budget)
-    {
-        char time[64];
-        if (run.Elapsed && run.Budget) std::snprintf(time, sizeof(time), "%.1f s elapsed / %.1f s budget", *run.Elapsed, *run.Budget);
-        else if (run.Elapsed) std::snprintf(time, sizeof(time), "%.1f s elapsed", *run.Elapsed);
-        else std::snprintf(time, sizeof(time), "%.1f s budget", *run.Budget);
-        metadata(time);
-    }
     if (run.Mode == "Manual" && run.FinalStatus == "invalid measurement")
     {
         ImGui::TextWrapped("%s", run.StopReason.c_str());
@@ -2216,16 +2205,6 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
             ImGui::TextWrapped("%s", run.ManualReconstructionFallback.c_str());
     }
     if (!run.FailureReason.empty()) ImGui::TextWrapped("%s", run.FailureReason.c_str());
-    char storageTime[48];
-    std::snprintf(storageTime, sizeof(storageTime), "%.3f s saving SQLite", run.SaveSeconds);
-    metadata(storageTime);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Includes preparation and completed SQLite commits up to the final commit.");
-    if (run.PresetSaveSeconds)
-    {
-        std::snprintf(storageTime, sizeof(storageTime), "%.3f s saving presets", *run.PresetSaveSeconds);
-        metadata(storageTime);
-    }
     if (!run.DetailsError.empty()) ImGui::TextWrapped("%s", run.DetailsError.c_str());
     if (winner && preset.empty())
         if (const auto& error = Value(winner->Fields, "PresetError"); !error.empty())
@@ -2396,28 +2375,35 @@ bool BistroComparePanel::MatchesHistoryFilters(const Run& run) const
         (_filters[2].empty() || _filters[2] == run.Output);
 }
 
-int BistroComparePanel::DrawRunList(bool compact)
+void BistroComparePanel::ShowRunList()
 {
-    ImGui::PushFont(_headingFont, ImGui::GetStyle().FontSizeBase * 1.45f);
-    ImGui::TextUnformatted("Run history");
-    ImGui::PopFont();
-    BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize("Refresh").x + 2.f * ImGui::GetStyle().FramePadding.x);
+    _historyRun.clear();
+    _historyPass = 0;
+    _drawnCard.clear();
+    _showComparison = false;
+}
+
+void BistroComparePanel::DrawRunList()
+{
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Saved runs");
+    const auto buttonWidth = [](const char* label) {
+        return ImGui::CalcTextSize(label).x + 2.f * ImGui::GetStyle().FramePadding.x;
+    };
+    BistroPlot::ContinueRowIfFits(buttonWidth("Refresh"));
     if (ImGui::Button("Refresh")) Refresh();
-    if (!_notice.empty()) ImGui::TextWrapped("%s", _notice.c_str());
-    if (_runs.empty()) return -1;
-    if (compact)
+    if (!_runs.empty())
     {
-        BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize("Filters").x + 2.f * ImGui::GetStyle().FramePadding.x);
+        BistroPlot::ContinueRowIfFits(buttonWidth("Filters"));
         if (ImGui::Button("Filters")) ImGui::OpenPopup("History filters");
     }
-    if (!compact) ImGui::TextUnformatted("Filters");
-    if (!compact || ImGui::BeginPopup("History filters"))
+    if (ImGui::BeginPopup("History filters"))
     {
         constexpr const char* labels[]{"All maps", "All modes", "All resolutions"};
         for (size_t i = 0; i < _filters.size(); ++i)
         {
             ImGui::PushID(labels[i]);
-            ImGui::SetNextItemWidth(compact ? 14.f * ImGui::GetFontSize() : -1.f);
+            ImGui::SetNextItemWidth(14.f * ImGui::GetFontSize());
             if (ImGui::BeginCombo("##filter", _filters[i].empty() ? labels[i] : _filters[i].c_str()))
             {
                 if (ImGui::Selectable(labels[i], _filters[i].empty())) _filters[i].clear();
@@ -2427,117 +2413,84 @@ int BistroComparePanel::DrawRunList(bool compact)
             }
             ImGui::PopID();
         }
-        if (compact) ImGui::EndPopup();
+        ImGui::EndPopup();
     }
-    std::vector<int> visible;
-    int selected = -1;
-    for (int i = 0; i < int(_runs.size()); ++i)
+    if (!_notice.empty()) ImGui::TextWrapped("%s", _notice.c_str());
+    if (_runs.empty())
     {
-        const auto& run = _runs[i];
-        if (!MatchesHistoryFilters(run)) continue;
-        visible.push_back(i);
-        if (_historyRun == run.Id) selected = i;
+        if (_notice.empty()) ImGui::TextUnformatted("No saved runs. Start a benchmark from Setup.");
+        return;
     }
-    if (visible.empty()) return -1;
-    if (selected < 0) selected = visible.front();
-    if (compact)
-    {
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo("##Record", _runs[selected].Label.c_str()))
-        {
-            for (int i : visible)
-            {
-                ImGui::PushID(i);
-                if (ImGui::Selectable(_runs[i].Label.c_str(), selected == i)) selected = i;
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-    }
-    else
-    {
-        ImGui::Spacing();
-        ImGui::TextDisabled("Recent runs   %zu", visible.size());
-        if (ImGui::BeginChild("Recorded runs"))
-        {
-            ImGuiListClipper clipper;
-            clipper.Begin(int(visible.size()));
-            const float em = ImGui::GetFontSize();
-            while (clipper.Step())
-            {
-                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
-                {
-                    const int i = visible[row];
-                    const auto& run = _runs[i];
-                    const bool active = i == selected;
-                    ImGui::PushID(i);
-                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, active ? 2.f : 1.f);
-                    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(active ? ImGuiCol_NavCursor : ImGuiCol_Border));
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(active ? ImGuiCol_HeaderActive : ImGuiCol_FrameBg));
-                    if (ImGui::Button("##run", {-1.f, 4.85f * em})) selected = i;
-                    ImGui::PopStyleColor(2);
-                    ImGui::PopStyleVar();
-                    const auto min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-                    const float x = min.x + .75f * em, right = max.x - .7f * em;
-                    auto* draw = ImGui::GetWindowDrawList();
-                    auto* font = ImGui::GetFont();
-                    auto* heading = _headingFont ? _headingFont : font;
-                    const auto text = [&](float y, float limit, const std::string& value, ImFont* face, float size, ImGuiCol color)
-                    {
-                        const ImVec2 pos{x, min.y + y * em};
-                        const char* end = nullptr;
-                        const float width = limit - x;
-                        if (face->CalcTextSizeA(size, FLT_MAX, 0.f, value.c_str()).x > width)
-                        {
-                            const float dots = face->CalcTextSizeA(size, FLT_MAX, 0.f, "...").x;
-                            const auto fit = face->CalcTextSizeA(size, std::max(0.f, width - dots), 0.f, value.c_str(), nullptr, &end);
-                            draw->AddText(face, size, {x + fit.x, pos.y}, ImGui::GetColorU32(color), "...");
-                        }
-                        draw->AddText(face, size, pos, ImGui::GetColorU32(color), value.c_str(), end);
-                    };
-                    float titleRight = right;
-                    if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" || run.FinalStatus == "target reached" || run.FinalStatus == "reserve"))
-                    {
-                        char fps[32];
-                        std::snprintf(fps, sizeof(fps), "%.1f FPS", *run.SummaryFps);
-                        const float fpsX = right - heading->CalcTextSizeA(em, FLT_MAX, 0.f, fps).x;
-                        if (fpsX > x + 5.f * em)
-                        {
-                            draw->AddText(heading, em, {fpsX, min.y + .69f * em}, ImGui::GetColorU32(ImGuiCol_CheckMark), fps);
-                            titleRight = fpsX - .5f * em;
-                        }
-                    }
-                    text(.48f, titleRight, run.MapName, heading, 1.28f * em, ImGuiCol_Text);
-                    text(1.99f, right, run.DisplayMode + (run.Output.empty() ? "" : "  /  " + run.Output), font, em, ImGuiCol_Text);
-                    const auto& status = run.FinalStatus.empty() ? run.StopReason : run.FinalStatus;
-                    const auto statusSize = .90f * em;
-                    const float statusWidth = font->CalcTextSizeA(statusSize, FLT_MAX, 0.f, status.c_str()).x;
-                    if (!status.empty() && statusWidth < (right - x) * .44f)
-                    {
-                        const auto color = status == "cancelled" || status == "error" || status == "invalid measurement"
-                            ? ComparisonColors[1] : ImGui::GetColorU32(ImGuiCol_Text);
-                        draw->AddText(font, statusSize, {right - statusWidth, min.y + 3.25f * em}, color, status.c_str());
-                        text(3.25f, right - statusWidth - .45f * em, run.Timestamp, font, .93f * em, ImGuiCol_TextDisabled);
-                    }
-                    else
-                        text(3.25f, right, status.empty() ? run.Timestamp : status, font, .93f * em, ImGuiCol_TextDisabled);
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", run.Label.c_str());
-                    ImGui::PopID();
-                }
-            }
-        }
-        ImGui::EndChild();
-    }
-    _historyRun = _runs[selected].Id;
-    return selected;
-}
 
-void BistroComparePanel::DrawHistoryToggle(float size)
-{
-    if (_showHistory) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-    const bool pressed = ChartButton(_showHistory ? "Hide history" : "Show history", ChartIcon::History, size);
-    if (_showHistory) ImGui::PopStyleColor();
-    if (pressed) _showHistory = !_showHistory;
+    std::vector<const Run*> visible;
+    for (const auto& run : _runs)
+        if (MatchesHistoryFilters(run)) visible.push_back(&run);
+    if (visible.empty())
+    {
+        ImGui::TextUnformatted("No runs match these filters.");
+        if (ImGui::Button("Clear filters")) _filters = {};
+        return;
+    }
+    if (std::any_of(_filters.begin(), _filters.end(), [](const auto& value) { return !value.empty(); }))
+    {
+        BistroPlot::ContinueRowIfFits(buttonWidth("Clear filters"));
+        if (ImGui::Button("Clear filters")) _filters = {};
+    }
+
+    const float em = ImGui::GetFontSize();
+    const bool compact = ImGui::GetContentRegionAvail().x < 48.f * em;
+    if (!ImGui::BeginTable("Recorded runs", compact ? 2 : 6,
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY))
+        return;
+    ImGui::TableSetupColumn("Run", ImGuiTableColumnFlags_WidthStretch, 1.f);
+    if (!compact)
+    {
+        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::TableSetupColumn("Output", ImGuiTableColumnFlags_WidthFixed, 6.f * em);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.f);
+        ImGui::TableSetupColumn("Recorded", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000-00-00 00:00:00").x);
+    }
+    ImGui::TableSetupColumn("FPS", ImGuiTableColumnFlags_WidthFixed, 4.f * em);
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+    auto padding = ImGui::GetStyle().CellPadding;
+    padding.y = std::ceil(2.f * padding.y + .5f * ImGui::GetTextLineHeight());
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, 2.f * padding.y});
+    ImGuiListClipper clipper;
+    clipper.Begin(int(visible.size()));
+    while (clipper.Step())
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+        {
+            const auto& run = *visible[row];
+            const auto& status = run.FinalStatus.empty() ? run.StopReason : run.FinalStatus;
+            ImGui::PushID(run.Id.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(compact ? run.Label.c_str() : run.MapName.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
+                _historyRun = run.Id;
+            ImGui::SetItemTooltip("%s", run.Label.c_str());
+            if (!compact)
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(run.DisplayMode.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", run.Output.c_str());
+                ImGui::TableNextColumn();
+                const auto color = status == "error" || status == "cancelled" || status == "invalid measurement"
+                    ? ImGui::ColorConvertU32ToFloat4(ComparisonColors[1]) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+                ImGui::TextColored(color, "%s", status.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", run.Timestamp.c_str());
+            }
+            ImGui::TableNextColumn();
+            if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" ||
+                run.FinalStatus == "target reached" || run.FinalStatus == "reserve"))
+                ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%.1f", *run.SummaryFps);
+            ImGui::PopID();
+        }
+    ImGui::PopStyleVar(2);
+    ImGui::EndTable();
 }
 
 size_t BistroComparePanel::PassCount() const
@@ -2574,82 +2527,38 @@ void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& 
         ImGui::EndChild();
         return;
     }
-    const auto listStarted = ResultsClock::now();
-    const float em = ImGui::GetFontSize();
-    const auto room = ImGui::GetContentRegionAvail();
-    const bool compact = room.x < 48.f * em || room.y < 19.f * em;
-    int selected = -1;
-    if (!_showHistory && !_runs.empty())
+    const auto selected = std::find_if(_runs.begin(), _runs.end(), [&](const Run& run) { return run.Id == _historyRun; });
+    if (selected == _runs.end())
     {
-        auto run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) {
-            return entry.Id == _historyRun && MatchesHistoryFilters(entry);
-        });
-        if (run == _runs.end())
-            run = std::find_if(_runs.begin(), _runs.end(), [&](const Run& entry) { return MatchesHistoryFilters(entry); });
-        if (run != _runs.end())
+        const auto started = ResultsClock::now();
+        DrawRunList();
+        if (_historyDrawPending)
         {
-            _historyRun = run->Id;
-            selected = int(run - _runs.begin());
+            Log::Info("BistroResults", "view=history elapsed_ms=", _historyReadMs + MillisecondsSince(started),
+                " runs=", _runs.size(), " passes=", PassCount(), " frame_rows=0 summary_cache=cold");
+            _historyDrawPending = false;
         }
+        return;
     }
-    else if (compact)
-        selected = DrawRunList(true);
-    else
-    {
-        const float width = std::clamp(room.x * .29f, 15.f * em, 24.f * em);
-        if (ImGui::BeginChild("History browser", {width, 0}, ImGuiChildFlags_Borders))
-            selected = DrawRunList(false);
-        ImGui::EndChild();
-        ImGui::SameLine();
-    }
-    if (_showHistory && _historyDrawPending)
-    {
-        Log::Info("BistroResults", "view=history elapsed_ms=", _historyReadMs + MillisecondsSince(listStarted),
-            " runs=", _runs.size(), " passes=", PassCount(), " frame_rows=0 summary_cache=cold");
-        _historyDrawPending = false;
-    }
+
+    const int index = int(selected - _runs.begin());
+    const auto source = _passLocations.find(_historyPass);
+    if (source == _passLocations.end() || source->second.first != index) _historyPass = 0;
+    const bool firstDraw = _drawnCard != selected->Id;
+    if (firstDraw) ImGui::SetNextWindowScroll({0.f, 0.f});
     if (ImGui::BeginChild("Run summary", {}, ImGuiChildFlags_Borders))
     {
-        if (!_showHistory && !_notice.empty())
+        const auto started = ResultsClock::now();
+        const auto alreadyRead = _traceRowsRead;
+        const bool cached = selected->DetailsLoaded;
+        DrawRun(index, pendingPreset);
+        if (firstDraw && _historyRun == selected->Id)
         {
-            ImGui::TextWrapped("%s", _notice.c_str());
-            if (ImGui::Button("Retry history")) Refresh();
-        }
-        else if (selected >= 0)
-        {
-            if (ImGui::GetStateStorage()->GetInt(ImGui::GetID("run"), -1) != selected)
-            {
-                ImGui::SetScrollY(0);
-                ImGui::GetStateStorage()->SetInt(ImGui::GetID("run"), selected);
-            }
-            const auto started = ResultsClock::now();
-            const auto alreadyRead = _traceRowsRead;
-            const auto& run = _runs[selected];
-            const auto source = _passLocations.find(_historyPass);
-            if (source == _passLocations.end() || source->second.first != selected) _historyPass = 0;
-            const bool firstDraw = _drawnCard != run.Id;
-            const bool cached = run.DetailsLoaded;
-            DrawRun(selected, pendingPreset);
-            if (firstDraw)
-            {
-                Log::Info("BistroResults", "view=card elapsed_ms=", MillisecondsSince(started),
-                    " runs=", _runs.size(), " passes=", PassCount(), " pass_id=", _lastPass.PassId,
-                    " frames=", _lastPass.FrameCount, " fps=", _lastPass.Timing.Fps, " p95_ms=", _lastPass.Timing.P95,
-                    " frame_rows=", _traceRowsRead - alreadyRead, " detail_cache=", cached ? "warm" : "cold");
-                _drawnCard = run.Id;
-            }
-        }
-        else if (_runs.empty())
-        {
-            ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f);
-            ImGui::TextUnformatted("No benchmark results yet");
-            ImGui::PopFont();
-            ImGui::TextWrapped("Start a benchmark from Setup to record a run.");
-        }
-        else
-        {
-            ImGui::TextUnformatted("No runs match these filters.");
-            if (ImGui::Button("Clear filters")) _filters = {};
+            Log::Info("BistroResults", "view=card elapsed_ms=", MillisecondsSince(started),
+                " runs=", _runs.size(), " passes=", PassCount(), " pass_id=", _lastPass.PassId,
+                " frames=", _lastPass.FrameCount, " fps=", _lastPass.Timing.Fps, " p95_ms=", _lastPass.Timing.P95,
+                " frame_rows=", _traceRowsRead - alreadyRead, " detail_cache=", cached ? "warm" : "cold");
+            _drawnCard = selected->Id;
         }
     }
     ImGui::EndChild();

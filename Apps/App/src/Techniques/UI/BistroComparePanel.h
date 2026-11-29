@@ -18,8 +18,7 @@ class BistroComparePanel
 {
   public:
     void DrawHistory(const std::filesystem::path& latestCompleted, std::filesystem::path& pendingPreset, ImFont* headingFont);
-    bool CanToggleHistory() const { return !_runs.empty() && !_showComparison; }
-    void DrawHistoryToggle(float size);
+    void ShowRunList();
 
   private:
     struct Window
@@ -182,13 +181,13 @@ class BistroComparePanel
         const Winner* winner, const Selection& selected, const std::string& output, double target);
     void DrawReusedWindows(const Run& run);
     bool MatchesHistoryFilters(const Run& run) const;
-    int DrawRunList(bool compact);
+    void DrawRunList();
     void DrawComparison();
     Selection _lastPass;
     std::array<Selection, 2> _placementPasses;
     std::string _historyRun, _imageRun, _drawnCard;
     BistroBenchmarkData::PassId _historyPass = 0;
-    bool _showHistory = true, _showComparison = false, _runFps = false;
+    bool _showComparison = false, _runFps = false;
     bool _loadComparison = false, _comparisonBChosen = false;
     std::vector<Run> _runs;
     std::map<std::int64_t, std::pair<int, int>> _passLocations;
