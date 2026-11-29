@@ -2437,20 +2437,14 @@ void BistroComparePanel::DrawRunList()
         if (ImGui::Button("Clear filters")) _filters = {};
     }
 
-    const float em = ImGui::GetFontSize();
-    const bool compact = ImGui::GetContentRegionAvail().x < 48.f * em;
-    if (!ImGui::BeginTable("Recorded runs", compact ? 2 : 6,
-        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY))
-        return;
-    ImGui::TableSetupColumn("Run", ImGuiTableColumnFlags_WidthStretch, 1.f);
-    if (!compact)
-    {
-        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-        ImGui::TableSetupColumn("Output", ImGuiTableColumnFlags_WidthFixed, 6.f * em);
-        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.f);
-        ImGui::TableSetupColumn("Recorded", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000-00-00 00:00:00").x);
-    }
-    ImGui::TableSetupColumn("FPS", ImGuiTableColumnFlags_WidthFixed, 4.f * em);
+    ImGui::PushStyleVarX(ImGuiStyleVar_CellPadding, ImGui::GetStyle().FramePadding.x);
+    const bool showTable = ImGui::BeginTable("Recorded runs", 6,
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
+        ImGuiTableFlags_PadOuterX | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY);
+    ImGui::PopStyleVar();
+    if (!showTable) return;
+    for (const char* label : {"Run", "Mode", "Output", "Status", "Recorded", "FPS"})
+        ImGui::TableSetupColumn(label);
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
     auto padding = ImGui::GetStyle().CellPadding;
@@ -2467,22 +2461,19 @@ void BistroComparePanel::DrawRunList()
             ImGui::PushID(run.Id.c_str());
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            if (ImGui::Selectable(compact ? run.Label.c_str() : run.MapName.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
+            if (ImGui::Selectable(run.MapName.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
                 _historyRun = run.Id;
             ImGui::SetItemTooltip("%s", run.Label.c_str());
-            if (!compact)
-            {
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(run.DisplayMode.c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s", run.Output.c_str());
-                ImGui::TableNextColumn();
-                const auto color = status == "error" || status == "cancelled" || status == "invalid measurement"
-                    ? ImGui::ColorConvertU32ToFloat4(ComparisonColors[1]) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                ImGui::TextColored(color, "%s", status.c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s", run.Timestamp.c_str());
-            }
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(run.DisplayMode.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", run.Output.c_str());
+            ImGui::TableNextColumn();
+            const auto color = status == "error" || status == "cancelled" || status == "invalid measurement"
+                ? ImGui::ColorConvertU32ToFloat4(ComparisonColors[1]) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            ImGui::TextColored(color, "%s", status.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", run.Timestamp.c_str());
             ImGui::TableNextColumn();
             if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" ||
                 run.FinalStatus == "target reached" || run.FinalStatus == "reserve"))
