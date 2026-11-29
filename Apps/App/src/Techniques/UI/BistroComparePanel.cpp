@@ -2339,13 +2339,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         ImGui::SeparatorText(winner == &run.Winners[0] ? "Selected preset / Native" : "Selected preset / Upscaled");
         if (const auto image = ImageSummary(winner->Settings); !image.empty()) ImGui::TextWrapped("%s", image.c_str());
     }
-    if (placement)
-    {
-        if (placement == &run.Winners[1] && run.Winners[0].Confirmed() && placement->Confirmed())
-            DrawTechniques(run.Winners[0], *placement, "Techniques compared with Native", "Native", "Upscaled");
-        else if (!placement->Techniques.empty() && placement->Placements[1].Techniques.empty())
-            DrawTechniques({}, *placement, "Measured techniques and owners", nullptr, "Measured value");
-    }
+    if (placement && !placement->Techniques.empty() && placement->Placements[1].Techniques.empty())
+        DrawTechniques({}, *placement, "Measured techniques and owners", nullptr, "Measured value");
     if (winner)
         DrawSettings(winner->Settings, run.Before, "Preset settings", "Selected preset");
     else if (hasTrace)
