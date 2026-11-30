@@ -254,6 +254,64 @@ ComparedField CompareField(const std::string& key, const std::string& before, co
         row.Delta = before.empty() ? Change::Enabled : Change::Disabled;
     return row;
 }
+
+SettingGroups GroupSettings(const Settings& before, const Settings& after, bool compared, bool all)
+{
+    SettingGroups groups;
+    const auto custom = std::to_string(int(BistroRender::CloudPictureQuality::Custom));
+    const auto add = [&](const std::string& key) {
+        if (!compared && (key == "RouteSeconds" || key == "WarmupSeconds" || key == "PaintingHoldSeconds")) return;
+        if (key == "Render.CloudPicture.Width" || key == "Render.CloudPicture.Height")
+        {
+            const auto& a = Value(before, "Render.CloudPicture.Quality");
+            const auto& b = Value(after, "Render.CloudPicture.Quality");
+            if ((!a.empty() || !b.empty()) && a != custom && b != custom) return;
+        }
+        if (!all)
+        {
+            const auto& a = Value(before, key);
+            const auto& b = Value(after, key);
+            if (a.empty() || b.empty() || a == b) return;
+            if (const auto n = SettingNumber(a); n && n == SettingNumber(b)) return;
+        }
+        groups[SettingGroup(key)].push_back(&key);
+    };
+    for (const auto& [key, value] : after) add(key);
+    if (compared && all)
+        for (const auto& [key, value] : before) if (!after.count(key)) add(key);
+    return groups;
+}
+
+ComparedField SettingRow(const std::string& key, const Settings& before, const Settings& after)
+{
+    auto row = CompareField(key, Value(before, key), Value(after, key), FieldKind::Setting, true);
+    if (key.size() >= 10 && key.compare(key.size() - 10, 10, ".CrossSync") == 0)
+    {
+        const auto adapter = key.substr(0, key.size() - 10) + ".Adapter";
+        if (!row.Before.empty() && Value(before, adapter) == "-1") row.Before += " (unused locally)";
+        if (!row.After.empty() && Value(after, adapter) == "-1") row.After += " (unused locally)";
+    }
+    return row;
+}
+
+std::vector<ComparedField> TechniqueRows(const Settings& beforeOwners, const Settings& afterOwners,
+    const Settings& beforeLevels, const Settings& afterLevels, bool all)
+{
+    std::vector<ComparedField> rows;
+    const auto group = [&](const Settings& before, const Settings& after, FieldKind kind) {
+        const bool both = !before.empty() && !after.empty();
+        const auto add = [&](const std::string& key, const std::string& a, const std::string& b) {
+            auto field = CompareField(key, a, b, kind, both);
+            if (field.Delta != Change::None || (all && (kind != FieldKind::Placement || !IsPlacementDevice(key))))
+                rows.push_back(std::move(field));
+        };
+        for (const auto& [key, value] : before) add(key, value, Value(after, key));
+        for (const auto& [key, value] : after) if (!before.count(key)) add(key, {}, value);
+    };
+    group(beforeOwners, afterOwners, FieldKind::Placement);
+    group(beforeLevels, afterLevels, FieldKind::Technique);
+    return rows;
+}
 }
 
 using namespace BistroReport;
@@ -398,28 +456,7 @@ void DrawSettings(const Settings& values, const Settings& before, const char* ti
 {
     ImGui::PushID(title);
     const bool all = ShowAllSettings(title, leftColumn && !before.empty() && !values.empty());
-    std::map<std::string, std::vector<const std::string*>> groups;
-    const auto custom = std::to_string(int(BistroRender::CloudPictureQuality::Custom));
-    const auto add = [&](const std::string& key) {
-        if (!leftColumn && (key == "RouteSeconds" || key == "WarmupSeconds" || key == "PaintingHoldSeconds")) return;
-        if (key == "Render.CloudPicture.Width" || key == "Render.CloudPicture.Height")
-        {
-            const auto& quality = Value(values, "Render.CloudPicture.Quality");
-            const auto& previous = Value(before, "Render.CloudPicture.Quality");
-            if ((!quality.empty() || !previous.empty()) && quality != custom && previous != custom) return;
-        }
-        if (!all)
-        {
-            const auto& a = Value(before, key);
-            const auto& b = Value(values, key);
-            if (a.empty() || b.empty() || a == b) return;
-            if (const auto n = SettingNumber(a); n && n == SettingNumber(b)) return;
-        }
-        groups[SettingGroup(key)].push_back(&key);
-    };
-    for (const auto& [key, value] : values) add(key);
-    if (leftColumn && all)
-        for (const auto& [key, value] : before) if (!values.count(key)) add(key);
+    const auto groups = GroupSettings(before, values, leftColumn != nullptr, all);
     if (groups.empty()) ImGui::TextDisabled("%s", all ? "No settings recorded." : "No recorded differences.");
     else if (BeginComparisonTable(all ? "All" : "Changes", leftColumn, "Setting", resultColumn, leftColumn != nullptr))
     {
@@ -432,21 +469,10 @@ void DrawSettings(const Settings& values, const Settings& before, const char* ti
             if (!ImGui::TreeNodeEx(title.c_str(), ImGuiTreeNodeFlags_NoTreePushOnOpen |
                 ImGuiTreeNodeFlags_SpanAllColumns | (!all || group == "Display" ? ImGuiTreeNodeFlags_DefaultOpen : 0),
                 "%s (%zu)", title.c_str(), rows.size())) continue;
-            for (const std::string* name : rows)
+            for (const auto* key : rows)
             {
-                const auto& key = *name;
-                const auto& a = Value(before, key);
-                const auto& b = Value(values, key);
-                auto old = a.empty() ? "" : DisplayValue(key, a);
-                auto selected = b.empty() ? "" : DisplayValue(key, b);
-                const auto change = SettingChange(key, a, b, old, selected);
-                if (key.size() >= 10 && key.compare(key.size() - 10, 10, ".CrossSync") == 0)
-                {
-                    const auto adapter = key.substr(0, key.size() - 10) + ".Adapter";
-                    if (!old.empty() && Value(before, adapter) == "-1") old += " (unused locally)";
-                    if (!selected.empty() && Value(values, adapter) == "-1") selected += " (unused locally)";
-                }
-                ComparisonRow(SettingLabel(key), old, selected, change, key.c_str());
+                const auto row = SettingRow(*key, before, values);
+                ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
             }
         }
         ImGui::EndTable();
@@ -489,7 +515,9 @@ double MillisecondsSince(ResultsClock::time_point start)
     return std::chrono::duration<double, std::milli>(ResultsClock::now() - start).count();
 }
 
-std::string QueueAssignments(unsigned mask, const Settings& bits)
+}
+
+std::string BistroReport::QueueAssignments(unsigned mask, const Settings& bits)
 {
     std::string text;
     for (const auto& [index, key] : bits)
@@ -506,13 +534,23 @@ std::string QueueAssignments(unsigned mask, const Settings& bits)
     }
     return text;
 }
-}
 
 int BistroComparePanel::Run::DisplayPass() const
 {
     for (int index = int(Passes.size()) - 1; index >= 0; --index)
         if (Passes[index].Status == "completed" && Passes[index].Frames) return index;
     return int(Passes.size()) - 1;
+}
+
+BistroComparePanel::Values BistroComparePanel::Run::FinalQueueSettings() const
+{
+    Values queues;
+    unsigned mask{};
+    if (std::from_chars(FinalMask.data(), FinalMask.data() + FinalMask.size(), mask).ec == std::errc{})
+        for (unsigned bit = 0; bit < 32; ++bit)
+            if (const auto& name = Value(MaskBits, std::to_string(bit)); !name.empty())
+                queues[name] = mask & (1u << bit) ? "true" : "false";
+    return queues;
 }
 
 void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunSummary& data)
@@ -2008,6 +2046,14 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
     return rows;
 }
 
+std::string BistroComparePanel::PlacementComparison::EqualQualityConclusion() const
+{
+    if (!EqualQualityGain) return {};
+    char text[128];
+    std::snprintf(text, sizeof(text), "%+.1f%% Multi-GPU FPS at equal quality", *EqualQualityGain);
+    return text;
+}
+
 std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::PlacementStageRows(
     const Values& fields, const char* mode) const
 {
@@ -2083,12 +2129,10 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
             ImGui::TextDisabled("%s", criterion.c_str());
         }
     }
-    if (result.EqualQualityGain)
+    if (const auto delta = result.EqualQualityConclusion(); !delta.empty())
     {
-        char delta[64];
-        std::snprintf(delta, sizeof(delta), "%+.1f%% Multi-GPU FPS at equal quality", *result.EqualQualityGain);
-        if (!result.Winner.empty()) BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(delta).x);
-        ImGui::TextUnformatted(delta);
+        if (!result.Winner.empty()) BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(delta.c_str()).x);
+        ImGui::TextUnformatted(delta.c_str());
     }
     if (BeginComparisonTable("Placement results", left, "Result", right, true))
     {
@@ -2132,22 +2176,11 @@ void BistroComparePanel::DrawTechniques(const PlacementResult& single, const Pla
     const bool all = ShowAllSettings(title, bothHaveTechniques || bothHaveOwners);
     if (BeginComparisonTable("Placement details", left, "Technique or setting", right))
     {
-        unsigned rows = 0;
-        const auto group = [&](const Values& a, const Values& b, bool technique) {
-            const auto item = [&](const std::string& key, const std::string& before, const std::string& after) {
-                const auto row = CompareField(key, before, after, technique ? FieldKind::Technique : FieldKind::Placement,
-                    technique ? bothHaveTechniques : bothHaveOwners);
-                if (row.Delta == Change::None && (!all || (!technique && IsPlacementDevice(key)))) return;
-                ++rows;
-                ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
-            };
-            for (const auto& [key, value] : a) item(key, value, Value(b, key));
-            for (const auto& [key, value] : b) if (!a.count(key)) item(key, {}, value);
-        };
-        group(single.GpuSettings, multi.GpuSettings, false);
-        group(single.Techniques, multi.Techniques, true);
+        const auto rows = TechniqueRows(single.GpuSettings, multi.GpuSettings, single.Techniques, multi.Techniques, all);
+        for (const auto& row : rows)
+            ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
         ImGui::EndTable();
-        if (!rows) ImGui::TextDisabled("%s", all ? "No placement details recorded." : "No recorded placement or technique changes.");
+        if (rows.empty()) ImGui::TextDisabled("%s", all ? "No placement details recorded." : "No recorded placement or technique changes.");
     }
     ImGui::PopID();
 }
@@ -2205,58 +2238,67 @@ void BistroComparePanel::DrawReusedWindows(const Run& run)
     }
 }
 
+std::vector<std::string> BistroComparePanel::Run::SearchPhaseDetails() const
+{
+    std::vector<std::string> lines;
+    if (!BaseBudget) return lines;
+    const auto add = [&](const char* format, auto... values) {
+        const auto size = std::snprintf(nullptr, 0, format, values...);
+        if (size <= 0) return;
+        std::string line(size + 1, '\0');
+        std::snprintf(line.data(), line.size(), format, values...);
+        line.pop_back();
+        lines.push_back(std::move(line));
+    };
+    if (ReconstructionBudget && Budget)
+    {
+        add("Search budget %.1f s  /  base %.1f s  +  GPU comparisons %.1f s", *Budget, *BaseBudget, *ReconstructionBudget);
+        for (const auto& [owner, fields] : ReconstructionOwners)
+        {
+            const auto& provider = Value(fields, "ReferenceProvider");
+            const auto& status = Value(fields, "Status");
+            const auto& unused = Value(fields, "UnusedSeconds");
+            const auto& released = Value(fields, "ReleasedSeconds");
+            add("%s  /  %s s allocated  /  %s s spent  /  %s s %s", Value(fields, "Device").c_str(),
+                Value(fields, "AllocatedSeconds").c_str(), Value(fields, "SpentSeconds").c_str(),
+                released.empty() ? (unused.empty() ? "0" : unused.c_str()) : released.c_str(),
+                released.empty() ? "unused" : "released for placement");
+            if (!provider.empty()) add("Reference SDK %s", DisplayValue("Render.Upscaler.Provider", provider).c_str());
+            if (!status.empty()) lines.push_back(status);
+        }
+    }
+    else if (AddedRoutes && Budget)
+        add("Search budget %.1f s  /  base %.1f s  +  full reconstruction routes %.1f s", *Budget, *BaseBudget, *AddedRoutes);
+    for (const auto& [index, fields] : PlacementStages)
+    {
+        add("Stage %u / %s", index + 1, Value(fields, "AddedAdapter").c_str());
+        const auto seconds = [&](const char* key) { return Number(Value(fields, key)).value_or(0.); };
+        add("Base %.1f s, carry-in %.1f s, carry-out %.1f s", seconds("BaseSeconds"), seconds("CarryInSeconds"), seconds("CarryOutSeconds"));
+        add("Native %.1f s, Upscaled %.1f s, SDK comparison %.1f s",
+            Number(Value(fields, "Native.SpentSeconds")).value_or(seconds("NativeSpentSeconds")),
+            Number(Value(fields, "Upscaled.SpentSeconds")).value_or(seconds("UpscaledSpentSeconds")),
+            Number(Value(fields, "Upscaled.ComparisonSeconds")).value_or(seconds("UpscaledComparisonSeconds")));
+        const auto nativeExtra = Number(Value(fields, "Native.ExtraPlacementSpentSeconds")).value_or(seconds("NativeExtraPlacementSpentSeconds"));
+        const auto upscaledExtra = Number(Value(fields, "Upscaled.ExtraPlacementSpentSeconds")).value_or(seconds("UpscaledExtraPlacementSpentSeconds"));
+        if (nativeExtra > 0. || upscaledExtra > 0.)
+            add("Released reserve used: Native %.1f s, Upscaled %.1f s", nativeExtra, upscaledExtra);
+    }
+    for (size_t i = 0; i < Phases.size(); ++i)
+    {
+        const auto& phase = Phases[i];
+        if (phase.Base && ReconstructionBudget)
+            add("%s   %.1f s base allocation", SearchPhaseLabels[i], *phase.Base);
+        else if (phase.Base && phase.Total)
+            add("%s   %.1f s total  /  %.1f s base + %.1f s full routes", SearchPhaseLabels[i], *phase.Total, *phase.Base, phase.Added.value_or(0.));
+    }
+    return lines;
+}
+
 void BistroComparePanel::DrawSearchDetails(const Run& run)
 {
     if (run.BaseBudget && ImGui::TreeNode("Search phases"))
     {
-        if (run.ReconstructionBudget && run.Budget)
-        {
-            ImGui::TextWrapped("Search budget %.1f s  /  base %.1f s  +  GPU comparisons %.1f s",
-                *run.Budget, *run.BaseBudget, *run.ReconstructionBudget);
-            for (const auto& [owner, fields] : run.ReconstructionOwners)
-            {
-                const auto& provider = Value(fields, "ReferenceProvider");
-                const auto& status = Value(fields, "Status");
-                const auto& unused = Value(fields, "UnusedSeconds");
-                const auto& released = Value(fields, "ReleasedSeconds");
-                ImGui::TextWrapped("%s  /  %s s allocated  /  %s s spent  /  %s s %s",
-                    Value(fields, "Device").c_str(), Value(fields, "AllocatedSeconds").c_str(),
-                    Value(fields, "SpentSeconds").c_str(), released.empty() ? (unused.empty() ? "0" : unused.c_str()) : released.c_str(),
-                    released.empty() ? "unused" : "released for placement");
-                if (!provider.empty())
-                    ImGui::TextWrapped("Reference SDK %s", DisplayValue("Render.Upscaler.Provider", provider).c_str());
-                if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
-            }
-        }
-        else if (run.AddedRoutes && run.Budget)
-            ImGui::TextWrapped("Search budget %.1f s  /  base %.1f s  +  full reconstruction routes %.1f s",
-                *run.Budget, *run.BaseBudget, *run.AddedRoutes);
-        for (const auto& [index, fields] : run.PlacementStages)
-        {
-            ImGui::TextWrapped("Stage %u / %s", index + 1, Value(fields, "AddedAdapter").c_str());
-            const auto seconds = [&](const char* key) { return Number(Value(fields, key)).value_or(0.); };
-            ImGui::TextWrapped("Base %.1f s, carry-in %.1f s, carry-out %.1f s",
-                seconds("BaseSeconds"), seconds("CarryInSeconds"), seconds("CarryOutSeconds"));
-            ImGui::TextWrapped("Native %.1f s, Upscaled %.1f s, SDK comparison %.1f s",
-                Number(Value(fields, "Native.SpentSeconds")).value_or(seconds("NativeSpentSeconds")),
-                Number(Value(fields, "Upscaled.SpentSeconds")).value_or(seconds("UpscaledSpentSeconds")),
-                Number(Value(fields, "Upscaled.ComparisonSeconds")).value_or(seconds("UpscaledComparisonSeconds")));
-            const auto nativeExtra = Number(Value(fields, "Native.ExtraPlacementSpentSeconds")).value_or(
-                seconds("NativeExtraPlacementSpentSeconds"));
-            const auto upscaledExtra = Number(Value(fields, "Upscaled.ExtraPlacementSpentSeconds")).value_or(
-                seconds("UpscaledExtraPlacementSpentSeconds"));
-            if (nativeExtra > 0. || upscaledExtra > 0.)
-                ImGui::TextWrapped("Released reserve used: Native %.1f s, Upscaled %.1f s", nativeExtra, upscaledExtra);
-        }
-        for (size_t i = 0; i < run.Phases.size(); ++i)
-        {
-            const auto& phase = run.Phases[i];
-            if (phase.Base && run.ReconstructionBudget)
-                ImGui::TextWrapped("%s   %.1f s base allocation", SearchPhaseLabels[i], *phase.Base);
-            else if (phase.Base && phase.Total)
-                ImGui::TextWrapped("%s   %.1f s total  /  %.1f s base + %.1f s full routes",
-                    SearchPhaseLabels[i], *phase.Total, *phase.Base, phase.Added.value_or(0.));
-        }
+        for (const auto& line : run.SearchPhaseDetails()) ImGui::TextWrapped("%s", line.c_str());
         ImGui::TreePop();
     }
 
@@ -2391,6 +2433,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     int measuredRun = index;
     int pass = showingSource ? source->second.second : run.DisplayPass();
     const Winner* winner = nullptr;
+    std::string queueSummary;
+    bool lastCompleted = false;
     if (native && upscaled)
         _upscaled = BistroPlot::Choice("Image mode", "Native", "Upscaled", _upscaled, false, true);
     const Winner* placement = activePlacement();
@@ -2423,9 +2467,17 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
                 if (run.Passes[i].Status == "completed" && run.Passes[i].Range.Section == "Full route" && run.Passes[i].Mask == mask)
                     matching = i;
         if (matching >= 0) pass = matching;
-        else if (pass >= 0) ImGui::TextDisabled("Showing the last completed pass.");
+        else if (pass >= 0)
+        {
+            lastCompleted = true;
+            ImGui::TextDisabled("Showing the last completed pass.");
+        }
         const auto queues = QueueAssignments(mask, run.MaskBits);
-        if (!queues.empty()) ImGui::TextWrapped("%s   %s", applied ? "Final queues" : "Fastest measured queues", queues.c_str());
+        if (!queues.empty())
+        {
+            queueSummary = (applied ? "Final queues   " : "Fastest measured queues   ") + queues;
+            ImGui::TextWrapped("%s", queueSummary.c_str());
+        }
     }
     auto& selection = _lastPass;
     if (selection.RunIndex != measuredRun || selection.PassIndex != pass)
@@ -2444,7 +2496,8 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         try
         {
             // Results and the next launch run on the same thread, so export finishes before warmup.
-            _exportPath = ExportHtml(ResultsRoot() / "Exports", run, winner, selection, output, target);
+            _exportPath = ExportHtml(ResultsRoot() / "Exports", index, placement, selection, showingSource,
+                (lastCompleted ? "Showing the last completed pass.\n" : "") + queueSummary);
         }
         catch (const std::exception& e) { _exportError = e.what(); }
     }
@@ -2536,15 +2589,7 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
         DrawSettings(selection.Settings, {}, "Settings used for this pass");
     }
     else if (!showSearchResult && !run.FinalMask.empty())
-    {
-        Settings queues;
-        unsigned mask{};
-        if (std::from_chars(run.FinalMask.data(), run.FinalMask.data() + run.FinalMask.size(), mask).ec == std::errc{})
-            for (unsigned bit = 0; bit < 32; ++bit)
-                if (const auto& name = Value(run.MaskBits, std::to_string(bit)); !name.empty())
-                    queues[name] = mask & (1u << bit) ? "true" : "false";
-        DrawSettings(queues, {}, "Final queue settings", "Final queues");
-    }
+        DrawSettings(run.FinalQueueSettings(), {}, "Final queue settings", "Final queues");
     if (hasTrace && ImGui::TreeNode("Run details"))
     {
         const auto& measured = _runs[measuredRun].Passes[pass];

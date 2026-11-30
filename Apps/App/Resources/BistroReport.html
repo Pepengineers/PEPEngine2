@@ -8,7 +8,7 @@
 <style>
 :root {
   --ink:#101b19; --panel:#192b25; --border:#384d43; --paper:#f3f4ea;
-  --muted:#b2c4b9; --lime:#b9ef7b; --mint:#66dbb2; --button:#283e35;
+  --muted:#b2c4b9; --lime:#b9ef7b; --mint:#66dbb2; --amber:#f8c36e; --button:#283e35;
   font: 17px/1.5 "Segoe UI", system-ui, sans-serif; color:var(--paper); background:var(--ink);
 }
 * { box-sizing:border-box }
@@ -18,8 +18,7 @@ body { max-width:1120px; margin:0 auto; padding:0 24px 48px }
 main { background:var(--panel); border:1px solid var(--border); border-radius:7px; padding:clamp(18px,4vw,44px) }
 header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap }
 h1 { margin:0; font-size:clamp(2rem,4vw,3.25rem); font-weight:600; line-height:1.12; letter-spacing:-.035em }
-header p { margin:8px 0 0 }
-h2 { display:flex; align-items:center; gap:14px; font-weight:600; font-size:1.28rem; margin:1.7em 0 .7em }
+h2 { display:flex; align-items:center; gap:14px; font-weight:600; font-size:1.28rem; margin:1em 0 .45em }
 h2::after { content:""; height:1px; flex:1; background:var(--border) }
 h3 { font-size:1rem; font-weight:600 }
 p { margin:.55em 0; overflow-wrap:anywhere }
@@ -30,6 +29,14 @@ button:focus-visible, summary:focus-visible { outline:2px solid var(--lime); out
 .switch { display:inline-flex; gap:1px; background:var(--ink); border-radius:4px; overflow:hidden }
 .switch button { border-radius:0; background:#121f1b }
 .switch button[aria-pressed="true"] { background:#416853; box-shadow:inset 0 -3px var(--lime) }
+.report-card { margin-top:.9em }
+.card-meta, .conclusion { display:flex; flex-wrap:wrap; align-items:baseline; gap:.2em 1em; margin:.3em 0 }
+.card-meta.muted { font-size:.88rem; margin-bottom:.85em }
+.card-meta span { overflow-wrap:anywhere }
+.queue-summary { white-space:pre-line }
+.winner, .winning-trial td:last-child, a { color:var(--lime) }
+.winning-trial td, th.winner { background:#294238 }
+.winning-trial td:last-child, th.winner { font-weight:600 }
 .metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:0 0 .8em }
 .metric { border:1px solid var(--border); border-radius:5px; padding:clamp(12px,2vw,24px) }
 .metric dd { font-size:clamp(2.3rem,5.5vw,4rem); font-weight:600; margin:.24em 0 0; color:var(--lime); line-height:1.12; letter-spacing:-.04em }
@@ -38,14 +45,26 @@ strong { font-weight:600 }
 details { margin-top:8px; border:1px solid var(--border); border-radius:5px; overflow:hidden }
 summary { cursor:pointer; padding:.65em .9em; background:#20322b }
 summary small { margin-left:.55em; font-variant-numeric:tabular-nums }
-details > h3 { margin:1em }
+.card-view > details, .advanced { margin-top:12px }
+.card-view details > :is(p, h3, details, section), .advanced details > p, .advanced details > details, .advanced > details { margin-inline:.65em }
+.frame-timing > .timing-units { margin:.7em .65em 0 }
+.frame-timing > figure { margin:.65em }
+.settings-heading { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:.3em 1em; margin:.85em 0 .35em }
+.settings-heading h3 { margin:0 }
 .scroll { overflow-x:auto }
 .scroll:focus-visible { outline:2px solid var(--lime); outline-offset:-2px }
 table { border-collapse:collapse; width:100%; font-size:.92rem }
 th, td { text-align:left; vertical-align:top; padding:.48em 1em; border-top:1px solid var(--border); overflow-wrap:anywhere }
 th { font-weight:500 }
 thead { color:var(--muted); background:#16251f }
-.settings-table { min-width:31rem }
+.settings-table.compared { table-layout:fixed }
+.settings-table.compared :is(thead th:nth-child(2), tbody th) { text-align:center; background:#243931 }
+.settings-table.compared .single:not(.winner) { color:var(--mint) }
+.settings-table.compared .multi:not(.winner) { color:var(--amber) }
+.settings-table.compared td:first-child { color:var(--muted) }
+.change { display:inline-block; color:#b7d6ec; font-weight:600 }
+.change.raised { color:var(--mint) }
+.change.reduced { color:var(--amber) }
 .passes th:first-child { white-space:nowrap }
 .passes td:nth-child(2) { min-width:13em }
 .passes td:nth-child(3) { min-width:8em; overflow-wrap:normal }
@@ -58,7 +77,8 @@ figure { margin:1em 0; padding:16px; border:1px solid var(--border); border-radi
 .plot-tools, .plot-zoom, .plot-pan { display:flex; gap:6px; align-items:center }
 .plot-tools { flex-wrap:wrap }
 .plot-zoom[hidden], .plot-pan[hidden], .plot-title { display:none }
-.plot-controls .switch { flex:none }
+.plot-controls .timing-units { display:none; flex:none }
+.plot-dialog .timing-units { display:inline-flex }
 .plot-controls .switch button { height:var(--control-height); padding-block:0 }
 .chart-icon { position:relative; display:grid; place-items:center; height:var(--control-height);
   width:2.2rem; padding:0; color:var(--lime) }
@@ -147,6 +167,7 @@ figcaption { margin-top:.6em; font-size:.92rem }
   .metric { display:flex; align-items:baseline; justify-content:space-between; gap:8px }
   .metric dd { font-size:2.2rem; margin:0 }
   .brand { padding:14px 2px }
+  th, td { padding-inline:.55em }
   figure { padding:8px }
 }
 </style>
@@ -159,6 +180,53 @@ figcaption { margin-top:.6em; font-size:.92rem }
 <script>
 "use strict";
 document.title = document.querySelector("h1").textContent + " · Benchmark results · PEPEngine2";
+
+const modeButtons = document.querySelectorAll(".image-mode button");
+for (const button of modeButtons) button.onclick = () => {
+  const mode = button.dataset.mode;
+  for (const choice of modeButtons) choice.setAttribute("aria-pressed", String(choice === button));
+  const views = document.querySelectorAll("[data-card-view]");
+  let passId;
+  for (const view of views) {
+    view.hidden = view.dataset.cardView !== mode;
+    if (!view.hidden) passId = view.dataset.passId;
+  }
+  for (const row of document.querySelectorAll(".passes tbody tr")) {
+    const selected = row.id === "pass-" + passId;
+    row.classList.toggle("selected", selected);
+    for (const label of row.querySelectorAll("[data-selected]")) label.hidden = !selected;
+  }
+};
+
+for (const filter of document.querySelectorAll("[data-settings-filter]")) {
+  const buttons = filter.querySelectorAll(".switch button");
+  const changes = filter.querySelector("[data-changes]"), all = filter.querySelector("[data-all]");
+  buttons.forEach((button, i) => button.onclick = () => {
+    changes.hidden = Boolean(i);
+    all.hidden = !i;
+    buttons.forEach(choice => choice.setAttribute("aria-pressed", String(choice === button)));
+  });
+}
+
+for (const link of document.querySelectorAll("[data-pass-link]")) link.onclick = () => {
+  const row = document.getElementById(link.hash.slice(1));
+  for (let parent = row?.parentElement; parent; parent = parent.parentElement)
+    if (parent instanceof HTMLDetailsElement) parent.open = true;
+};
+
+let reportFps = document.querySelector(".report-card").dataset.fps === "true";
+const unitSwitches = document.querySelectorAll(".timing-units");
+function markUnits() {
+  for (const control of unitSwitches)
+    [...control.querySelectorAll("button")].forEach((button, i) => button.setAttribute("aria-pressed", String(reportFps === Boolean(i))));
+}
+markUnits();
+for (const control of unitSwitches) control.querySelectorAll("button").forEach((button, i) => button.onclick = () => {
+  if (reportFps === Boolean(i)) return;
+  reportFps = Boolean(i);
+  markUnits();
+  document.dispatchEvent(new Event("bistro-plot-units"));
+});
 
 for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-target]")].entries()) {
   const svg = chart.querySelector("svg");
@@ -177,7 +245,6 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   const start = Math.min(...lines.map(l => l.frames[0][0]));
   const duration = Math.max(.001, Math.max(...lines.map(l => l.frames.at(-1)[0])) - start);
   const limit = Number(chart.dataset.target);
-  const buttons = [...chart.querySelectorAll(".switch button")];
   const expand = chart.querySelector(".expand-chart");
   const toolbar = chart.querySelector(".plot-zoom");
   const pan = chart.querySelector(".plot-pan");
@@ -201,7 +268,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
   const xAxis = [0, 1], yAxis = [0, 1];
   const clipId = "plot-clip-" + chartIndex;
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
-  let fps = false, pinned = false, cursorTime = null, markers, selection, drag;
+  let fps = reportFps, pinned = false, cursorTime = null, markers, selection, drag;
   let inspected = [];
   let left, right, bottom, begin, end, low, range;
   const top = 12;
@@ -418,7 +485,6 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     markers = node("g", {}, bounds);
     selection = node("rect", {class:"zoom-box", width:0, height:0, visibility:"hidden"}, bounds);
     inspect(cursorTime ?? (begin + end) / 2);
-    buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(Boolean(i) === fps)));
     pan.firstElementChild.disabled = xAxis[0] <= 0;
     pan.lastElementChild.disabled = xAxis[1] >= 1 - 1e-9;
   }
@@ -531,9 +597,8 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     }
     inspect(clamp(next, begin, end));
   };
-  buttons.forEach((button, i) => button.onclick = () => {
-    if (fps === Boolean(i)) return;
-    fps = Boolean(i);
+  document.addEventListener("bistro-plot-units", () => {
+    fps = reportFps;
     drag = null;
     fitY();
     draw();

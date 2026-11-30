@@ -65,6 +65,7 @@ class BistroComparePanel
         std::string SingleStatus, MultiStatus, Winner;
         std::optional<double> EqualQualityGain;
         std::vector<std::array<std::string, 3>> Rows(double targetFps) const;
+        std::string EqualQualityConclusion() const;
     };
     struct ReconstructionComparison
     {
@@ -97,6 +98,8 @@ class BistroComparePanel
         double Target() const { return TargetFps.value_or(0.); }
         const char* TargetStatus(double fps, const Winner* winner) const;
         PlacementComparison ComparePlacement(const Winner& winner) const;
+        std::vector<std::string> SearchPhaseDetails() const;
+        Values FinalQueueSettings() const;
         bool DetailsLoaded = false;
         Values Settings, MaskBits;
         std::array<Winner, 2> Winners;
@@ -190,8 +193,8 @@ class BistroComparePanel
     static void DrawTechniques(const PlacementResult& before, const PlacementResult& after,
         const char* title, const char* left, const char* right);
     void DrawRun(int index, std::filesystem::path& pendingPreset);
-    std::filesystem::path ExportHtml(const std::filesystem::path& directory, const Run& run,
-        const Winner* winner, const Selection& selected, const std::string& output, double target);
+    std::filesystem::path ExportHtml(const std::filesystem::path& directory, int runIndex,
+        const Winner* placement, Selection& selected, bool showingSource, const std::string& queueSummary);
     void DrawReusedWindows(const Run& run);
     bool MatchesHistoryFilters(const Run& run) const;
     void DrawRunList();
