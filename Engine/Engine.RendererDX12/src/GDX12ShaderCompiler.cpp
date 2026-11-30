@@ -48,6 +48,16 @@ GDX12ShaderCompiler::GDX12ShaderCompiler()
     Initialize();
 }
 
+ComPtr<ID3DBlob> GDX12ShaderCompiler::CompileRayTracingLibrary(GDX12Device* device, const std::wstring& filename,
+    const D3D_SHADER_MACRO* defines)
+{
+    if (!device) { throw std::invalid_argument("ERROR: Ray tracing library compilation requires a device."); }
+    if (device->GetDeviceFeatures().Features.RaytracingTier() == D3D12_RAYTRACING_TIER_NOT_SUPPORTED
+        || device->GetDeviceFeatures().Features.HighestShaderModel() < D3D_SHADER_MODEL_6_3)
+    { throw UnsupportedDeviceFeatureError("ERROR: Ray tracing library requires DXR and Shader Model 6.3 or newer."); }
+    return CompileShaderDXC(filename, defines, "", GetShaderTargetForModel(device, "lib"));
+}
+
 void GDX12ShaderCompiler::Shutdown()
 {
     if (_instance == nullptr) return;
@@ -96,10 +106,22 @@ ComPtr<ID3DBlob> GDX12ShaderCompiler::CompileShaderDXC(const std::wstring& filen
 
     std::vector<LPCWSTR> arguments;
     std::vector<std::wstring> storage;
+    if (defines)
+    {
+        size_t count = 0;
+        while (defines[count].Name && defines[count].Definition) { ++count; }
+        storage.reserve(count);
+    }
+    const auto sourceDirectory = std::filesystem::path(filename).parent_path().wstring();
+    arguments.push_back(L"-I");
+    arguments.push_back(sourceDirectory.c_str());
 
-    arguments.push_back(L"-E");
     std::wstring entrypointW(entrypoint.begin(), entrypoint.end());
-    arguments.push_back(entrypointW.c_str());
+    if (!entrypoint.empty())
+    {
+        arguments.push_back(L"-E");
+        arguments.push_back(entrypointW.c_str());
+    }
 
     arguments.push_back(L"-T");
     std::wstring targetW(shaderType.begin(), shaderType.end());
@@ -175,7 +197,9 @@ ComPtr<ID3DBlob> GDX12ShaderCompiler::CompileShaderDXC(const std::wstring& filen
     ComPtr<IDxcBlobWide> pdbName;
     results->GetOutput(DXC_OUT_PDB, IID_PPV_ARGS(&pdbBlob), &pdbName);
     const wchar_t* pdbNameStr = pdbName->GetStringPointer();
-    std::wstring pdbFilePath = std::wstring(SHADERS_FOLDER) + L"/PDBs/" + pdbNameStr;
+    const auto pdbDirectory = std::filesystem::path(SOLUTION_DIR) / L"Build" / L"ShaderPDBs";
+    std::filesystem::create_directories(pdbDirectory);
+    const auto pdbFilePath = pdbDirectory / pdbNameStr;
     std::ofstream pdbFile(pdbFilePath, std::ios::binary);
     if (pdbFile.is_open())
     {

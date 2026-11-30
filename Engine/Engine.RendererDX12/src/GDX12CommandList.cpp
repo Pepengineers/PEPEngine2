@@ -7,21 +7,26 @@
 #include "Engine.RendererDX12/GDX12Descriptor.h"
 #include "Engine.RendererDX12/GDX12Texture.h"
 #include "Engine.RendererDX12/GDX12GeometryBuffer.h"
+#include "Engine.RendererDX12/GDX12RayTracingPipelineState.h"
+#include "Engine.RendererDX12/GDX12ShaderTable.h"
 
 #include <pix/pix3.h>
+#include <limits>
 
-GDX12CommandList::GDX12CommandList(GDX12Device* device) :
-	FenceValue(0),
+GDX12CommandList::GDX12CommandList(GDX12Device* device, D3D12_COMMAND_LIST_TYPE type) :
+	FenceValue((std::numeric_limits<UINT64>::max)()),
+	_device(device),
+	_type(type),
 	_currentTopology(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED),
 	_currentScissorRect({}),
 	_currentViewport({}),
 	_currentRootSignature(nullptr),
 	_currentGeometryBuffer(nullptr)
 {
-	device->GetDevice()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&_commandAllocator));
+	ThrowIfFailed(device->GetDevice()->CreateCommandAllocator(type, IID_PPV_ARGS(&_commandAllocator)));
 
-	device->GetDevice()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _commandAllocator.Get(),
-			nullptr, IID_PPV_ARGS(&_commandList));
+	ThrowIfFailed(device->GetDevice()->CreateCommandList(0, type, _commandAllocator.Get(),
+			nullptr, IID_PPV_ARGS(&_commandList)));
 }
 
 GDX12CommandList::~GDX12CommandList()
@@ -40,11 +45,43 @@ const ComPtr<ID3D12CommandAllocator>& GDX12CommandList::GetCommandAllocator()
 	return _commandAllocator;
 }
 
+D3D12_COMMAND_LIST_TYPE GDX12CommandList::GetType() const
+{
+	return _type;
+}
+
 void GDX12CommandList::Reset()
 {
-	_commandAllocator->Reset();
-	_commandList->Reset(_commandAllocator.Get(), nullptr);
+	ThrowIfFailed(_commandAllocator->Reset());
+	// Work around NVIDIA import crashes / incorrect resource-state validation observed when resetting COPY lists.
+	// Recreate the native list while reusing its completed allocator; queue selection and GPU waits stay unchanged.
+	// Cost: an extra ~2.5-3.2 us of CPU time per COPY list in our Release microbenchmark (hardware-dependent).
+	if (_type == D3D12_COMMAND_LIST_TYPE_COPY)
+	{
+		ComPtr<ID3D12Device> device;
+		ThrowIfFailed(_commandList->GetDevice(IID_PPV_ARGS(&device)));
+		_commandList.Reset();
+		ThrowIfFailed(device->CreateCommandList(0, _type, _commandAllocator.Get(),
+			nullptr, IID_PPV_ARGS(&_commandList)));
+	}
+	else { ThrowIfFailed(_commandList->Reset(_commandAllocator.Get(), nullptr)); }
+	ReleaseRetainedResources();
+	FenceValue = (std::numeric_limits<UINT64>::max)();
+	InvalidateCachedState();
+}
 
+void GDX12CommandList::KeepResourceAlive(ID3D12Resource* resource)
+{
+	if (resource) { _retainedResources.emplace_back(resource); }
+}
+
+void GDX12CommandList::ReleaseRetainedResources()
+{
+	_retainedResources.clear();
+}
+
+void GDX12CommandList::InvalidateCachedState()
+{
 	_currentRootSignature = nullptr;
 	_currentPSO = nullptr;
 	_currentTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -64,6 +101,14 @@ void GDX12CommandList::SetPipelineState(ComPtr<ID3D12PipelineState> pso)
 void GDX12CommandList::SetPipelineState1(ComPtr<ID3D12StateObject> stateObject)
 {
 	_commandList->SetPipelineState1(stateObject.Get());
+	_currentPSO.Reset();
+}
+
+void GDX12CommandList::SetRayTracingPipeline(const GDX12RayTracingPipelineState& pipeline)
+{
+	if (pipeline.GetDevice() != _device)
+	{ throw std::invalid_argument("ERROR: Ray tracing pipeline and command list must belong to the same GPU."); }
+	SetPipelineState1(pipeline.GetStateObject());
 }
 
 void GDX12CommandList::SetGraphicsRootSignature(GDX12RootSignature* rootSignature)
@@ -158,8 +203,15 @@ void GDX12CommandList::ClearRenderTargetView(GDX12Texture* texture)
 
 void GDX12CommandList::ClearDepthStencilView(GDX12Texture* texture)
 {
+	D3D12_CLEAR_FLAGS flags = D3D12_CLEAR_FLAG_DEPTH;
+	const auto format = texture->GetFormat();
+	if (format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+		format == DXGI_FORMAT_R24G8_TYPELESS || format == DXGI_FORMAT_R32G8X24_TYPELESS)
+	{
+		flags |= D3D12_CLEAR_FLAG_STENCIL;
+	}
 	_commandList->ClearDepthStencilView(texture->GetDSV()->CPUHandle, 
-		D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, texture->GetClearValue().DepthStencil.Depth, texture->GetClearValue().DepthStencil.Stencil, 0, nullptr);
+		flags, texture->GetClearValue().DepthStencil.Depth, texture->GetClearValue().DepthStencil.Stencil, 0, nullptr);
 }
 
 void GDX12CommandList::ClearUnorderedAccessViewFloat(const D3D12_GPU_DESCRIPTOR_HANDLE& gpuHandle, const D3D12_CPU_DESCRIPTOR_HANDLE& cpuHandle, ID3D12Resource* resource, const float values[4])
@@ -267,6 +319,16 @@ void GDX12CommandList::DispatchRays(const D3D12_DISPATCH_RAYS_DESC* pDesc)
 	_commandList->DispatchRays(pDesc);
 }
 
+void GDX12CommandList::DispatchRays(const GDX12ShaderTable& table, UINT width, UINT height, UINT depth)
+{
+	if (table.GetDevice() != _device || (_type != D3D12_COMMAND_LIST_TYPE_DIRECT && _type != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+		|| FenceValue != (std::numeric_limits<UINT64>::max)())
+	{ throw std::invalid_argument("ERROR: Ray dispatch requires a recording DIRECT or COMPUTE list on the shader table's GPU."); }
+	const auto description = table.GetDispatchDescription(width, height, depth);
+	KeepResourceAlive(table.GetResource().D3DResource.Get());
+	DispatchRays(&description);
+}
+
 void GDX12CommandList::ExecuteIndirect(ID3D12CommandSignature* pCommandSignature, UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer, UINT64 CountBufferOffset)
 {
 	_commandList->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
@@ -279,7 +341,8 @@ void GDX12CommandList::ResourceBarrier(std::initializer_list<CD3DX12_RESOURCE_BA
 	{
 		//skip transition with equal before and after states
 		const D3D12_RESOURCE_BARRIER& baseBarrier = barrier;
-		if (baseBarrier.Transition.StateBefore != baseBarrier.Transition.StateAfter)
+		if (baseBarrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+			baseBarrier.Transition.StateBefore != baseBarrier.Transition.StateAfter)
 		{
 			filteredBarriers.push_back(barrier);
 		}
@@ -303,10 +366,10 @@ void GDX12CommandList::EnhancedTextureBarrier(std::initializer_list<D3D12_TEXTUR
 
 void GDX12CommandList::BeginPixEvent(const std::string& name, XMVECTOR color)
 {
-	UINT64 pixColor = (static_cast<UINT64>(XMVectorGetW(color) * 255.0f) << 24) |
-		(static_cast<UINT64>(XMVectorGetZ(color) * 255.0f) << 16) |
-		(static_cast<UINT64>(XMVectorGetY(color) * 255.0f) << 8) |
-		(static_cast<UINT64>(XMVectorGetX(color) * 255.0f));
+	const UINT64 pixColor = PIX_COLOR(
+		static_cast<UINT8>(XMVectorGetX(color) * 255.0f),
+		static_cast<UINT8>(XMVectorGetY(color) * 255.0f),
+		static_cast<UINT8>(XMVectorGetZ(color) * 255.0f));
 
 	PIXBeginEvent(_commandList.Get(), pixColor, name.c_str());
 }
@@ -324,6 +387,19 @@ void GDX12CommandList::CopyResource(ID3D12Resource* destResource, ID3D12Resource
 void GDX12CommandList::BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* pDesc)
 {
 	_commandList->BuildRaytracingAccelerationStructure(pDesc, 0, nullptr);
+}
+
+void GDX12CommandList::EmitRaytracingAccelerationStructurePostbuildInfo(
+	const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* description,
+	UINT count, const D3D12_GPU_VIRTUAL_ADDRESS* structures)
+{
+	_commandList->EmitRaytracingAccelerationStructurePostbuildInfo(description, count, structures);
+}
+
+void GDX12CommandList::CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS destination,
+	D3D12_GPU_VIRTUAL_ADDRESS source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+{
+	_commandList->CopyRaytracingAccelerationStructure(destination, source, mode);
 }
 
 

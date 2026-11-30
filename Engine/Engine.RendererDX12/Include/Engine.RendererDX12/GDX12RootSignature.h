@@ -16,12 +16,26 @@ struct GDX12RootSignatureDesc
 {
 	UINT NumSingleCBVSlots = 0;
 	UINT NumSingleSRVSlots = 0;
+	D3D12_SHADER_VISIBILITY SingleSRVVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	UINT NumSingleUAVSlots = 0;
 	std::vector<CD3DX12_STATIC_SAMPLER_DESC> StaticSamplers;
 	std::vector<GDX12RootSignatureRange> SRVRanges;
 	std::vector<GDX12RootSignatureRange> UAVRanges;
 	std::vector<GDX12RootSignatureRange> CBVRanges;
 	std::vector<UINT> Constants;
+	// Registers advance within each resource type, spaces are independent between types.
+	UINT CBVBaseRegister = 0;
+	UINT CBVRegisterSpace = 0;
+	UINT SRVBaseRegister = 0;
+	UINT SRVRegisterSpace = 0;
+	UINT UAVBaseRegister = 0;
+	UINT UAVRegisterSpace = 0;
+	D3D12_DESCRIPTOR_RANGE_FLAGS SingleSRVRangeFlags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+	D3D12_DESCRIPTOR_RANGE_FLAGS SingleUAVRangeFlags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+	D3D12_DESCRIPTOR_RANGE_FLAGS CBVRangeFlags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+	D3D12_DESCRIPTOR_RANGE_FLAGS SRVRangeFlags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+	D3D12_DESCRIPTOR_RANGE_FLAGS UAVRangeFlags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+	D3D12_ROOT_SIGNATURE_FLAGS Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 };
 
 class GDX12RootSignature

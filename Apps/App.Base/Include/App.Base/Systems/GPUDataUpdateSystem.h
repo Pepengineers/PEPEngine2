@@ -16,15 +16,22 @@ public:
 
         WorldECS& ecs = world.GetECS();
         auto renderModule = BenchmarkEngine::GetLocator().GetModule<RenderModule>();
-        auto consoleModule = BenchmarkEngine::GetLocator().GetModule<ConsoleModule>();
+        int numFrames = static_cast<int>(renderModule->GetFrameSlotCount());
+        const auto primaryFlags = renderModule->GetDevicePassFlags(DEVICE_ROLE_PRIMARY);
+        const auto secondaryFlags = renderModule->GetDevicePassFlags(DEVICE_ROLE_SECONDARY);
+        const auto devices = {
+            std::pair{DEVICE_ROLE_PRIMARY, primaryFlags},
+            std::pair{DEVICE_ROLE_SECONDARY, secondaryFlags}};
+        const auto pipelineFlags = primaryFlags | secondaryFlags;
+        auto& shadows = renderModule->GetShadowSystem();
 
-        IConsoleVariable* ICVNumframes;
-        consoleModule->TryFindConsoleVariable(L"Render.NumFrames", ICVNumframes);
-        int numFrames = ICVNumframes->GetInt();
-
-        ecs.ForEach<TransformComponent, CameraComponent>(
-            [&ecs, &renderModule, &numFrames](Entity entity, TransformComponent& transform, CameraComponent& camera)
+        const CameraComponent* lightingCamera = nullptr;
+        Matrix lightingView, lightingProjection;
+        ecs.ForEach<CameraComponent>(
+            [&](Entity entity, CameraComponent& camera)
             {
+                const auto& transform = ecs.Has<TransformComponent>(entity)
+                    ? ecs.Get<TransformComponent>(entity) : DefaultTransform;
                 // Active camera requires constant update due to jittering
                 auto pipelineCommonData = renderModule->GetRenderPipelineCommonData();
                 bool isActiveCamera = pipelineCommonData->ActiveCameraCBufferIndex == camera._CBufferIndex;
@@ -70,6 +77,9 @@ public:
                     if (isActiveCamera)
                     {
                         pipelineCommonData->CameraViewToClip = proj;
+                        pipelineCommonData->WorldToCameraView = view;
+                        pipelineCommonData->ActiveCameraJitterOffsetX = 0;
+                        pipelineCommonData->ActiveCameraJitterOffsetY = 0;
                         pipelineCommonData->ClipToCameraView = proj.Invert();
 
                         // Streamline uses row-major matrices.
@@ -80,9 +90,7 @@ public:
                     XMStoreFloat4x4(&camera.PrevViewProjNoJitter, XMMatrixTranspose(unjitteredViewProj));
 
                     // Jitter current camera proj matrix if it is needed
-                    if (isActiveCamera &&
-                        (renderModule->PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_JITTER) ||
-                            renderModule->SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_JITTER)))
+                    if (isActiveCamera && (pipelineFlags & RENDER_PASS_FLAG_USE_JITTER))
                     {
                         static uint32_t frameIndex = 0;
                         frameIndex++;
@@ -98,22 +106,24 @@ public:
                     }
 
                     camera.ViewProj = view * proj;
+                    if (isActiveCamera && (pipelineFlags & RENDER_PASS_FLAG_USE_LIGHTING))
+                    {
+                        lightingCamera = &camera;
+                        lightingView = view;
+                        lightingProjection = proj;
+                    }
 
                     XMStoreFloat4x4(&objConstants.ViewProj, XMMatrixTranspose(view * proj));
+                    XMStoreFloat4x4(&objConstants.InvViewProj, XMMatrixTranspose(camera.ViewProj.Invert()));
                     XMStoreFloat4x4(&objConstants.View, XMMatrixTranspose(view));
                     objConstants.CameraLocation = transform.Location;
                     objConstants.NearPlane = camera.NearPlane;
                     objConstants.FarPlane = camera.FarPlane;
 
-                    if (renderModule->PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_CAMERAS))
+                    for (const auto& [role, flags] : devices)
                     {
-                        auto& CBuffer = renderModule->GetCurrentPrimaryFrameConstants()->CameraCB;
-                        CBuffer->CopyData(camera._CBufferIndex, objConstants);
-                    }
-
-                    if (renderModule->SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_CAMERAS))
-                    {
-                        auto& CBuffer = renderModule->GetCurrentSecondaryFrameConstants()->CameraCB;
+                        if (!(flags & RENDER_PASS_FLAG_USE_CAMERAS)) { continue; }
+                        auto& CBuffer = renderModule->GetCurrentFrameConstants(role)->CameraCB;
                         CBuffer->CopyData(camera._CBufferIndex, objConstants);
                     }
 
@@ -122,13 +132,19 @@ public:
             });
 
         ecs.ForEach<TransformComponent>(
-            [&ecs, &renderModule, &numFrames](Entity entity, TransformComponent& transform)
+            [&ecs, &world, &renderModule, &numFrames, &devices](Entity entity, TransformComponent& transform)
             {
-                auto& GPUData = renderModule->GetTransformGPUData(entity);
+                auto& GPUData = renderModule->GetTransformGPUData(world, entity);
+                const bool transformUpdated = transform.DirtyFlag;
                 if (transform.DirtyFlag)
                 {
+                    if (ecs.Has<LightComponent>(entity))
+                        ecs.Get<LightComponent>(entity).DirtyFlag = true;
+                    if (ecs.Has<StaticMeshRenderComponent>(entity))
+                        ecs.Get<StaticMeshRenderComponent>(entity).DirtyFlag = true;
                     transform.DirtyFlag = false;
-                    GPUData.NumFramesDirty = numFrames;
+                    // Revisit the last moving frame's slot to clear its motion history after stopping.
+                    GPUData.NumFramesDirty = numFrames + 1;
                 }
 
 				if (GPUData.NumFramesDirty > 0)
@@ -140,6 +156,11 @@ public:
                             XMConvertToRadians(transform.Rotation.z)) *
                         Matrix::CreateTranslation(transform.Location);
 
+                    if (transformUpdated && world != GPUData.World && ecs.Has<StaticMeshRenderComponent>(entity))
+                    {
+                        auto& mesh = ecs.Get<StaticMeshRenderComponent>(entity);
+                        if (mesh._shadowCasterInitialized) mesh._shadowCasterDynamic = true;
+                    }
                     GPUData.World = world;
 
 					GDX12TransformConstants objConstants;
@@ -148,14 +169,10 @@ public:
 
                     XMStoreFloat4x4(&GPUData.PrevWorld, world);
 
-                    if (renderModule->PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
+                    for (const auto& [role, flags] : devices)
                     {
-                        auto& CBuffer = renderModule->GetCurrentPrimaryFrameConstants()->TransformCache;
-                        CBuffer->CopyData(GPUData.CBufferIndex, objConstants);
-                    }
-                    if (renderModule->SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-                    {
-                        auto& CBuffer = renderModule->GetCurrentSecondaryFrameConstants()->TransformCache;
+                        if (!(flags & RENDER_PASS_FLAG_USE_INSTANCES)) { continue; }
+                        auto& CBuffer = renderModule->GetCurrentFrameConstants(role)->TransformCache;
                         CBuffer->CopyData(GPUData.CBufferIndex, objConstants);
                     }
 
@@ -163,108 +180,140 @@ public:
 				}
             });
 
-        ecs.ForEach<TransformComponent, StaticMeshRenderComponent>(
-            [&ecs, &renderModule, &numFrames](Entity entity, TransformComponent& transform, StaticMeshRenderComponent& renderer)
+        ecs.ForEach<StaticMeshRenderComponent>(
+            [&ecs, &world, &renderModule, &numFrames, &devices, &shadows, pipelineFlags, primaryFlags](Entity entity, StaticMeshRenderComponent& renderer)
             {
-                auto& transformGPUData = renderModule->GetTransformGPUData(entity);
-
-                if (renderer.DirtyFlag || transform.DirtyFlag)
+                if (renderer.DirtyFlag)
                 {
-                    renderer.DirtyFlag = false;
                     renderer._numFramesDirty = numFrames;
-
-                    if (renderModule->GetPrimaryPipelineFlags() & RENDER_PASS_FLAG_USE_INSTANCES)
-                    {
-                        auto gpuMesh = renderModule->GetPrimaryGPUMesh(renderer.MeshHandler);
-                        gpuMesh->CPUMesh->GetBounds().Transform(renderer.Bounds, XMLoadFloat4x4(&transformGPUData.World));
-                        auto indirectCommandsCache = renderModule->GetPrimaryIndirectCommandsCache();
-                        for (int i = 0; i < gpuMesh->SubMeshes.size(); i++)
-                        {
-                            const auto& subMesh = gpuMesh->SubMeshes[i];
-
-                            GDX12IndirectDrawArgs drawCommand;
-                            drawCommand.IndexCountPerInstance = subMesh.IndexCount;
-                            drawCommand.InstanceCount = 1;
-                            drawCommand.StartIndexLocation = subMesh.StartIndexLocation;
-                            drawCommand.BaseVertexLocation = subMesh.StartVertexLocation;
-                            drawCommand.StartInstanceLocation = renderer._CBufferIndices[i];
-                            drawCommand.InstanceID = renderer._CBufferIndices[i];
-
-                            indirectCommandsCache->CopyData(renderer._CBufferIndices[i], drawCommand);
-                        }
-                    }
-
-                    if (renderModule->SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-                    {
-                        auto gpuMesh = renderModule->GetSecondaryGPUMesh(renderer.MeshHandler);
-                        gpuMesh->CPUMesh->GetBounds().Transform(renderer.Bounds, XMLoadFloat4x4(&transformGPUData.World));
-                        auto indirectCommandsCache = renderModule->GetSecondaryIndirectCommandsCache();
-                        for (int i = 0; i < gpuMesh->SubMeshes.size(); i++)
-                        {
-                            const auto& subMesh = gpuMesh->SubMeshes[i];
-
-                            GDX12IndirectDrawArgs drawCommand;
-                            drawCommand.IndexCountPerInstance = subMesh.IndexCount;
-                            drawCommand.InstanceCount = 1;
-                            drawCommand.StartIndexLocation = subMesh.StartIndexLocation;
-                            drawCommand.BaseVertexLocation = subMesh.StartVertexLocation;
-                            drawCommand.StartInstanceLocation = renderer._CBufferIndices[i];
-                            drawCommand.InstanceID = renderer._CBufferIndices[i];
-
-                            indirectCommandsCache->CopyData(renderer._CBufferIndices[i], drawCommand);
-                        }
-                    }
                 }
-
-                if (renderer._numFramesDirty > 0)
+                if (!renderer._numFramesDirty) return;
+                const auto* transform = ecs.Has<TransformComponent>(entity)
+                    ? &renderModule->GetTransformGPUData(world, entity) : nullptr;
+                const Matrix worldMatrix = transform ? transform->World :
+                    Matrix::CreateScale(DefaultTransform.Scale) *
+                    Matrix::CreateFromYawPitchRoll(XMConvertToRadians(DefaultTransform.Rotation.y),
+                        XMConvertToRadians(DefaultTransform.Rotation.x), XMConvertToRadians(DefaultTransform.Rotation.z)) *
+                    Matrix::CreateTranslation(DefaultTransform.Location);
+                const UINT transformIndex = transform ? transform->CBufferIndex : 0;
+                if (renderer.DirtyFlag) { renderModule->UpdateRayTracingInstance(renderer, worldMatrix); }
+                if (renderer.DirtyFlag && (pipelineFlags & RENDER_PASS_FLAG_USE_GEOMETRY))
                 {
-                    if (renderModule->PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
+                    const auto role = (primaryFlags & RENDER_PASS_FLAG_USE_GEOMETRY) ? DEVICE_ROLE_PRIMARY : DEVICE_ROLE_SECONDARY;
+                    const auto* mesh = renderModule->GetGPUMesh(role, renderer._boundMeshHandler);
+                    for (size_t i = 0; i < mesh->SubMeshes.size(); ++i)
                     {
-                        auto& instanceCache = renderModule->GetCurrentPrimaryFrameConstants()->InstanceCache;
-                        auto gpuMesh = renderModule->GetPrimaryGPUMesh(renderer.MeshHandler);
-                        for (int i = 0; i < gpuMesh->SubMeshes.size(); i++)
+                        const auto& subMesh = mesh->SubMeshes[i];
+                        const auto instance = renderer._CBufferIndices[i];
+                        if (!renderer.CastShadows || renderer.Materials[subMesh.MaterialIndex]->Type == MaterialType::Transparent)
                         {
-                            const auto& subMesh = gpuMesh->SubMeshes[i];
-                            const auto& subMeshBounds = gpuMesh->CPUMesh->GetSubMesh(i).Bounds;
-
-                            BoundingBox bounds;
-                            subMeshBounds.Transform(bounds, XMLoadFloat4x4(&transformGPUData.World));
-
-                            GDX12InstanceData instanceData;
-                            instanceData.TransformIndex = transformGPUData.CBufferIndex;
-                            instanceData.MaterialIndex = renderer.Materials[subMesh.MaterialIndex]->_CBufferIndex;
-                            instanceData.BoundingBoxCenter = bounds.Center;
-                            instanceData.BoundingBoxExtents = bounds.Extents;
-
-                            instanceCache->CopyData(renderer._CBufferIndices[i], instanceData);
+                            shadows.RemoveCaster(instance);
+                            continue;
                         }
+                        BoundingBox bounds;
+                        mesh->CPUMesh->GetSubMesh(i).Bounds.Transform(bounds, worldMatrix);
+                        shadows.UpdateCaster(instance, bounds, renderer._shadowCasterDynamic);
                     }
-                    if (renderModule->SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-                    {
-                        auto& instanceCache = renderModule->GetCurrentSecondaryFrameConstants()->InstanceCache;
-                        auto gpuMesh = renderModule->GetSecondaryGPUMesh(renderer.MeshHandler);
-                        for (int i = 0; i < gpuMesh->SubMeshes.size(); i++)
-                        {
-                            const auto& subMesh = gpuMesh->SubMeshes[i];
-                            const auto& subMeshBounds = gpuMesh->CPUMesh->GetSubMesh(i).Bounds;
-
-                            BoundingBox bounds;
-                            subMeshBounds.Transform(bounds, XMLoadFloat4x4(&transformGPUData.World));
-
-                            GDX12InstanceData instanceData;
-                            instanceData.TransformIndex = transformGPUData.CBufferIndex;
-                            instanceData.MaterialIndex = renderer.Materials[subMesh.MaterialIndex]->_CBufferIndex;
-                            instanceData.BoundingBoxCenter = bounds.Center;
-                            instanceData.BoundingBoxExtents = bounds.Extents;
-
-                            instanceCache->CopyData(renderer._CBufferIndices[i], instanceData);
-                        }
-                    }
-
-                    renderer._numFramesDirty--;
                 }
+                renderer.DirtyFlag = false;
+                renderer._shadowCasterInitialized = true;
+                for (const auto& [role, flags] : devices)
+                {
+                    if (!(flags & RENDER_PASS_FLAG_USE_INSTANCES)) { continue; }
+                    auto& instanceCache = renderModule->GetCurrentFrameConstants(role)->InstanceCache;
+                    auto gpuMesh = renderModule->GetGPUMesh(role, renderer._boundMeshHandler);
+                    gpuMesh->CPUMesh->GetBounds().Transform(renderer.Bounds, worldMatrix);
+                    for (int i = 0; i < gpuMesh->SubMeshes.size(); i++)
+                    {
+                        const auto& subMesh = gpuMesh->SubMeshes[i];
+                        const auto& subMeshBounds = gpuMesh->CPUMesh->GetSubMesh(i).Bounds;
+
+                        BoundingBox bounds;
+                        subMeshBounds.Transform(bounds, worldMatrix);
+
+                        GDX12InstanceData instanceData{};
+                        instanceData.TransformIndex = transformIndex;
+                        instanceData.MaterialIndex = renderer.Materials[subMesh.MaterialIndex]->_CBufferIndex;
+                        instanceData.CastShadows = renderer.CastShadows;
+                        instanceData.DynamicShadowCaster = renderer._shadowCasterDynamic;
+                        instanceData.BoundingBoxCenter = bounds.Center;
+                        instanceData.BoundingBoxExtents = bounds.Extents;
+
+                        instanceCache->CopyData(renderer._CBufferIndices[i], instanceData);
+                    }
+                }
+
+                renderer._numFramesDirty--;
             });
 
+        if (!lightingCamera) { return; }
+
+        shadows.SetCamera(lightingView, lightingProjection, lightingCamera->NearPlane, lightingCamera->FarPlane);
+        auto& grid = renderModule->GetLightingGrid();
+        const auto& lights = ecs.GetPool<LightComponent>();
+        grid.Lights.resize(lights.Size());
+
+        for (const auto& [role, flags] : devices)
+        {
+            if (flags & RENDER_PASS_FLAG_USE_LIGHTING)
+                renderModule->GetCurrentFrameConstants(role)->LightsCache->Resize(static_cast<UINT>(lights.Size()));
+        }
+
+        UINT nextShadowView = 0;
+        UINT nextLightIndex = 0;
+        ecs.ForEach<LightComponent>([&](Entity entity, LightComponent& light)
+        {
+            const UINT index = nextLightIndex++;
+
+            auto& data = grid.Lights[index];
+            // Removing a light can move the last component into its buffer slot.
+            bool updateProjection = light.DirtyFlag || light._CBufferIndex != index;
+            if (updateProjection)
+            {
+                data = {};
+                data.Type = light.Type;
+                data.Color = light.Color;
+                data.Intensity = light.Enabled ? light.Intensity : 0.0f;
+                data.Range = light.Range;
+                const float outer = std::clamp(light.OuterAngle, 1.0f, 89.0f);
+                data.OuterConeCos = std::cos(XMConvertToRadians(outer));
+                data.InnerConeCos = std::cos(XMConvertToRadians(std::clamp(light.InnerAngle, 0.0f, outer)));
+                const auto& transform = ecs.Has<TransformComponent>(entity) ? ecs.Get<TransformComponent>(entity) : DefaultTransform;
+                data.Position = transform.Location;
+                const auto rotation = Matrix::CreateFromYawPitchRoll(XMConvertToRadians(transform.Rotation.y),
+                    XMConvertToRadians(transform.Rotation.x), XMConvertToRadians(transform.Rotation.z));
+                data.Direction = -rotation.Forward();
+                light._CBufferIndex = index;
+                light._numFramesDirty = numFrames;
+                light.DirtyFlag = false;
+            }
+
+            const bool casts = light.Enabled && light.CastShadows &&
+                (data.Type == LightType::Directional || data.Range > 0);
+            const UINT first = casts ? nextShadowView : UINT_MAX;
+            if (casts) nextShadowView += data.Type == LightType::Directional ? 4 : data.Type == LightType::Point ? 6 : 1;
+            if (data.FirstShadowViewIndex != first)
+            {
+                data.FirstShadowViewIndex = first;
+                light._numFramesDirty = numFrames;
+                updateProjection = true;
+            }
+            if (updateProjection && casts && data.Type != LightType::Directional)
+                shadows.UpdatePointSpotViews(data);
+            if (light._numFramesDirty > 0)
+            {
+                for (const auto& [role, flags] : devices)
+                {
+                    if (flags & RENDER_PASS_FLAG_USE_LIGHTING)
+                        renderModule->GetCurrentFrameConstants(role)->LightsCache->CopyData(index, data);
+                }
+                --light._numFramesDirty;
+            }
+        });
+
+        const auto* pipelineCommonData = renderModule->GetRenderPipelineCommonData();
+        grid.BuildClusterLightMasks(lightingView, lightingProjection, lightingCamera->NearPlane, lightingCamera->FarPlane,
+                                   pipelineCommonData->DownscaledWidth, pipelineCommonData->DownscaledHeight);
     }
 
 private:

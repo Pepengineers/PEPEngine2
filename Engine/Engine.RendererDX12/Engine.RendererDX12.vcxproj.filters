@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source Files">
@@ -18,6 +18,28 @@
     <ClInclude Include="Include\Engine.RendererDX12\D3DHelpers.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\GDX12AccelerationStructure.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\GDX12RayTracingPipelineState.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\GDX12ShaderTable.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\GDX12RayTracingScene.h"><Filter>Header Files</Filter></ClInclude>
+    <ClCompile Include="src\GDX12AccelerationStructure.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\GDX12RayTracingPipelineState.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\GDX12ShaderTable.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\GDX12RayTracingScene.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\FrameGraph.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\FrameGraph\FrameGraphDiagnostics.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\FrameGraphResources.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\ComputeCopyResources.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\PassContext.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\PassDescription.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\FrameGraph\FrameGraphCompiler.h"><Filter>Header Files</Filter></ClInclude>
+    <ClCompile Include="src\GDX12RenderPass.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\FrameGraph.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\FrameGraphDiagnostics.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\FrameGraphResources.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\ComputeCopyResources.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\PassDescription.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\FrameGraph\FrameGraphCompiler.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClInclude Include="Include\Engine.RendererDX12\GDX12DeviceFactory.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -54,6 +76,12 @@
     <ClInclude Include="Include\Engine.RendererDX12\GDX12FrameConstants.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\ShadowMapSystem.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\ClusteredLightingGrid.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\GDX12GPUTimer.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -81,7 +109,19 @@
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12RenderPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12GPUCullingPass.h">
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\RenderPassIncludes.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12FrustumCullingPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12OcclusionCullingPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12ShadowMapCullingPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12ShadowMapPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12WBOITCompositionPass.h">
@@ -90,22 +130,49 @@
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12WBOITTransparencyPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12OpaquePass.h">
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12DeferredGeometryPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\IRenderPassLink.h">
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12DeferredLightingPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12TextureCopyToSharedMemoryPass.h">
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12SSAOPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\GDX12SharedTexture.h">
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12RTAOPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12RTReflectionsPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12FFXSSSRPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12HBAOPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12XeGTAOPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12FFXCACAOPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12HBAOPlusPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12SkyBoxPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12TemporalAntiAliasingPass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12IBLPrecomputePass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.RendererDX12\GDX12SharedAllocation.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\GDX12StreamlineSDK.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12TextureCopyFromSharedMemoryPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12FSRUpscalePass.h">
@@ -115,9 +182,6 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12OutputToScreenPass.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12SyncPass.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Include\Engine.RendererDX12\RenderPasses\GDX12XeSSUpscalePass.h">
@@ -170,6 +234,87 @@
     <ClCompile Include="src\GDX12FrameConstants.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\ShadowMapSystem.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ClusteredLightingGrid.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12DLSSUpscalePass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12DeferredGeometryPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12DeferredLightingPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12SSAOPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12RTAOPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12RTReflectionsPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12FFXSSSRPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12HBAOPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12XeGTAOPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12FFXCACAOPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12HBAOPlusPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12SkyBoxPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12TemporalAntiAliasingPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12IBLPrecomputePass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12FSRUpscalePass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12FrustumCullingPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12OcclusionCullingPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12ShadowMapCullingPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12ShadowMapPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12NISUpscalePass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12OutputToScreenPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12TextureClearPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12WBOITCompositionPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12WBOITTransparencyPass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GDX12XeSSUpscalePass.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\GDX12TextureResource.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -188,11 +333,30 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="Shaders\BufferClear.hlsl" />
-    <None Include="Shaders\CBufferStructures.hlsl" />
+    <None Include="Shaders\CBufferStructures.hlsli" />
+    <None Include="Shaders\RayTracing.hlsli" />
     <None Include="Shaders\CompositionPass.hlsl" />
-    <None Include="Shaders\Culling.hlsl" />
+    <None Include="Shaders\FrustumCullingPass.hlsl" />
+    <None Include="Shaders\ShadowMapCullingPass.hlsl" />
+    <None Include="Shaders\ShadowOcclusionCullingPass.hlsl" />
+    <None Include="Shaders\OcclusionCullingPass.hlsl" />
+    <None Include="Shaders\ShadowMapPass.hlsl" />
+    <None Include="Shaders\ComputeCopy.hlsl" />
     <None Include="Shaders\FullScreenVS.hlsl" />
-    <None Include="Shaders\OpaquePass.hlsl" />
+    <None Include="Shaders\DeferredGeometryPass.hlsl" />
+    <None Include="Shaders\DeferredLightingPass.hlsl" />
+    <None Include="Shaders\SSAOPass.hlsl" />
+    <None Include="Shaders\RTAOPass.hlsl" />
+    <None Include="Shaders\RTReflectionsPass.hlsl" />
+    <None Include="Shaders\SSSRPass.hlsl" />
+    <None Include="Shaders\HBAOPass.hlsl" />
+    <None Include="Shaders\XeGTAOPass.hlsl" />
+    <None Include="Shaders\SkyBoxPass.hlsl" />
+    <None Include="Shaders\TemporalAntiAliasingPass.hlsl" />
+    <None Include="Shaders\OutputToScreenPass.hlsl" />
+    <None Include="Shaders\IBLPrecomputePass.hlsl" />
+    <None Include="Shaders\PBRMath.hlsli" />
+    <None Include="Shaders\ShadowSampling.hlsli" />
     <None Include="Shaders\TransparentPass.hlsl" />
   </ItemGroup>
 </Project>

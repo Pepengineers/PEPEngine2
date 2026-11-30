@@ -4,6 +4,7 @@
 #include "Engine.RendererDX12/GDX12Device.h"
 
 #include "Common/GameTimer.h"
+#include "Engine.RendererDX12/GDX12CommandQueue.h"
 
 static UINT _numFrameConstants = 3;
 
@@ -35,19 +36,74 @@ void GDX12DeviceResources::Initialize(GDX12Device* device)
         D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1000,
         D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
 
+    InitNullDescriptors();
+
     GeometryBuffer = std::make_unique<GDX12GeometryBuffer>(device);
 
     for (int i = 0; i < NumFrameConstantVariable.GetValue(); i++)
     {
         FrameConstants.push_back(std::make_unique<GDX12FrameConstants>(device));
 
-        FrameConstants[i]->MaterialCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-        FrameConstants[i]->TransformCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-        FrameConstants[i]->InstanceCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
+        FrameConstants[i]->ShadowViews->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->ShadowCacheUpdateFlags->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->LightsCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->ClusterLightMaskBuffer->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->MaterialCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->TransformCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+        FrameConstants[i]->InstanceCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
     }
 
     IndirectCommandsCache = std::make_unique<GDX12UploadBuffer<GDX12IndirectDrawArgs>>(device, 0, EBufferType::Upload, false);
-    IndirectCommandsCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
+    IndirectCommandsCache->CreateSRV(SRV_UAV_Heap.get(), SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+}
+
+void GDX12DeviceResources::InitNullDescriptors()
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullView = {};
+    nullView.Format = DXGI_FORMAT_R32_FLOAT;
+    nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullView.Texture2D.MipLevels = 1;
+    NullViews.Texture2DSRV.InitAsSRV(nullptr, &nullView, SRV_UAV_Heap.get(),
+        SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+
+    nullView = {};
+    nullView.Format = DXGI_FORMAT_R32_FLOAT;
+    nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    nullView.Texture2DArray.ArraySize = 1;
+    nullView.Texture2DArray.MipLevels = 1;
+    NullViews.Texture2DArraySRV.InitAsSRV(nullptr, &nullView, SRV_UAV_Heap.get(),
+        SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+
+    nullView = {};
+    nullView.Format = DXGI_FORMAT_R32_FLOAT;
+    nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+    nullView.TextureCube.MipLevels = 1;
+    NullViews.TextureCubeSRV.InitAsSRV(nullptr, &nullView, SRV_UAV_Heap.get(),
+        SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex));
+}
+
+void GDX12DeviceResources::SetMeshDrawCommands(const std::vector<UINT>& instances, const GPUMesh* mesh)
+{
+    if (instances.empty() || !IndirectCommandsCache || !IndirectCommandsCache->GetElementCount()) return;
+    GDX12CommandQueue::CPUwait(Device->GetCommandQueue()->GetCompletionPoint());
+    for (size_t i = 0; i < instances.size(); ++i)
+    {
+        GDX12IndirectDrawArgs command{};
+        if (mesh)
+        {
+            const auto& subMesh = mesh->SubMeshes[i];
+            command.InstanceID = instances[i];
+            command.IndexCountPerInstance = subMesh.IndexCount;
+            command.InstanceCount = 1;
+            command.StartIndexLocation = subMesh.StartIndexLocation;
+            command.BaseVertexLocation = subMesh.StartVertexLocation;
+            command.StartInstanceLocation = instances[i];
+        }
+        IndirectCommandsCache->CopyData(instances[i], command);
+    }
 }
 
 void GDX12DeviceResources::UpdateMainCB(UINT width, UINT height, GameTimer* timer)
@@ -63,47 +119,28 @@ void GDX12DeviceResources::UpdateMainCB(UINT width, UINT height, GameTimer* time
     frameRes->MainCB->CopyData(0, mainConstants);
 }
 
-void GDX12DeviceResources::UpdateMaterialCB(std::unordered_map<std::string, std::unique_ptr<GDX12Material>>& materials)
+void GDX12DeviceResources::UpdateMaterialCB(const GDX12Material& material)
 {
-    auto currMaterialCB = FrameConstants[CurrFrameConstantsIndex]->MaterialCache.get();
-    for (auto& i : materials)
+    GDX12MaterialConstants materialConstants;
+    materialConstants.Roughness = material.Roughness;
+    materialConstants.Metallic = material.Metallic;
+    materialConstants.Opacity = material.Opacity;
+    materialConstants.RenderLayer = UINT(material.Type);
+
+    const auto textureIndex = [this](const GPUTexture* texture, UINT fallback = UINT_MAX)
     {
-        GDX12Material* material = i.second.get();
-
-        if (material->DirtyFlag)
-        {
-            material->DirtyFlag = false;
-            material->_numPrimaryFramesDirty = _numFrameConstants;
-            material->_numSecondaryFramesDirty = _numFrameConstants;
-        }
-
-        auto& numFramesDirty = Device->Role == DEVICE_ROLE_PRIMARY
-            ? material->_numPrimaryFramesDirty
-            : material->_numSecondaryFramesDirty;
-
-        if (numFramesDirty > 0)
-        {
-            GDX12MaterialConstants materialConstants;
-            materialConstants.Roughness = material->Roughness;
-            materialConstants.Metallic = material->Metallic;
-            materialConstants.Opacity = material->Opacity;
-            materialConstants.RenderLayer = UINT(material->Type);
-
-            if (Device->Role == DEVICE_ROLE_PRIMARY)
-            {
-                if (material->Diffuse && material->Diffuse->PrimaryDeviceTexture) { materialConstants.DiffuseIndex = material->Diffuse->PrimaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                if (material->Normal && material->Normal->PrimaryDeviceTexture) { materialConstants.NormalIndex = material->Normal->PrimaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                if (material->Displacement && material->Displacement->PrimaryDeviceTexture) { materialConstants.DisplacementIndex = material->Displacement->PrimaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                currMaterialCB->CopyData(material->_CBufferIndex, materialConstants);
-            }
-            else
-            {
-                if (material->Diffuse && material->Diffuse->SecondaryDeviceTexture) { materialConstants.DiffuseIndex = material->Diffuse->SecondaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                if (material->Normal && material->Normal->SecondaryDeviceTexture) { materialConstants.NormalIndex = material->Normal->SecondaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                if (material->Displacement && material->Displacement->SecondaryDeviceTexture) { materialConstants.DisplacementIndex = material->Displacement->SecondaryDeviceTexture->GetSRV()->HeapIndex - Texture2D_StartIndex; }
-                currMaterialCB->CopyData(material->_CBufferIndex, materialConstants);
-            }
-            numFramesDirty--;
-        }
-    }
+        if (!texture) { return fallback; }
+        auto* local = Device->Role == DEVICE_ROLE_PRIMARY ? texture->PrimaryDeviceTexture : texture->SecondaryDeviceTexture;
+        return local ? local->GetSRV()->HeapIndex - Texture2D_StartIndex : fallback;
+    };
+    materialConstants.DiffuseMapIndex = textureIndex(material.Diffuse, 0);
+    materialConstants.DisplacementMapIndex = textureIndex(material.Displacement, 0);
+    materialConstants.NormalMapIndex = textureIndex(material.HasNormalMap ? material.Normal : nullptr);
+    materialConstants.RoughnessMapIndex = textureIndex(material.HasRoughnessMap ? material.RoughnessMap : nullptr);
+    materialConstants.SpecularMapIndex = textureIndex(material.HasSpecularMap ? material.Specular : nullptr);
+    materialConstants.EmissiveMapIndex = textureIndex(material.HasEmissiveMap ? material.Emissive : nullptr);
+    materialConstants.SpecularColor = material.SpecularColor;
+    materialConstants.EmissiveColor = material.EmissiveColor;
+    materialConstants.UseBakedLighting = material.UseBakedLighting;
+    FrameConstants[CurrFrameConstantsIndex]->MaterialCache->CopyData(material._CBufferIndex, materialConstants);
 }

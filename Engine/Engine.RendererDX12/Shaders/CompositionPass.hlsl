@@ -1,27 +1,31 @@
-#include "CBufferStructures.hlsl"
 #include "FullScreenVS.hlsl"
 
-SamplerState samPointWrap : register(s0);
 SamplerState samPointClamp : register(s1);
-SamplerState samLinearWrap : register(s2);
-SamplerState samLinearClamp : register(s3);
-SamplerState samAnisotropicWrap : register(s4);
-SamplerState samAnisotropicClamp : register(s5);
 
 Texture2D<float4> OpaqueTexture : register(t0);
 Texture2D<float4> AccumTexture : register(t1);
 Texture2D<float> RevealageTexture : register(t2);
 
-float4 PS(VSOutput input) : SV_TARGET
+struct PS_OUTPUT
+{
+    float4 Color : SV_TARGET0;
+    float TransparencyMask : SV_TARGET1;
+};
+
+PS_OUTPUT PS(VSOutput input)
 {
     float2 uv = input.TexCoord;
     
-    float4 opaqueColor = OpaqueTexture.Sample(samPointClamp, uv);
+    float3 opaqueColor = OpaqueTexture.Sample(samPointClamp, uv).rgb;
     float4 accumColor = AccumTexture.Sample(samPointClamp, uv);
     float revealage = saturate(RevealageTexture.Sample(samPointClamp, uv));
     
-    float3 finalColor = opaqueColor.rgb * (1.0 - revealage) + accumColor.rgb;
-    float finalAlpha = max(opaqueColor.a, revealage);
+    float3 transparentColor = accumColor.rgb / max(accumColor.a, 1e-5f);
+    float3 finalColor = lerp(transparentColor, opaqueColor, revealage);
     
-    return float4(finalColor, finalAlpha);
+    PS_OUTPUT output;
+    output.Color = float4(finalColor, 1.0f);
+    // WBOIT revealage is the fraction of the background that remains visible.
+    output.TransparencyMask = 1.0f - revealage;
+    return output;
 }

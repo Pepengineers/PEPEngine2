@@ -1,41 +1,102 @@
-﻿#include "App.Base/Modules/RenderModule.h"
+#include "App.Base/Modules/RenderModule.h"
 
 #include "App.Base/Window.h"
 #include "App.Base/App.h"
 
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "Common/ConsoleVariables.h"
+#include "Common/Logger.h"
+#include "Engine.Core/AssetManager.h"
 
 #include "Engine.RendererDX12/GDX12SwapChain.h"
-#include "Engine.RendererDX12/GDX12GPUTimer.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12TextureClearPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12GPUCullingPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12OpaquePass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12WBOITTransparencyPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12WBOITCompositionPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12TextureCopyFromSharedMemoryPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12TextureCopyToSharedMemoryPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12OutputToScreenPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12FSRUpscalePass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12NISUpscalePass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12SyncPass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12XeSSUpscalePass.h"
-#include "Engine.RendererDX12/RenderPasses/GDX12DLSSUpscalePass.h"
+#include "Engine.RendererDX12/GDX12StreamlineSDK.h"
+#include "Engine.RendererDX12/GDX12RayTracingScene.h"
+#include <algorithm>
+
+namespace
+{
+    void ConfigureDefaultPipeline(FrameGraph& graph, const FrameGraphInputs& inputs)
+    {
+        auto culling = graph.AddPrimaryGPUPass<GDX12OcclusionCullingPass>("Occlusion Culling");
+        auto shadowCulling = graph.AddPrimaryGPUPass<GDX12ShadowMapCullingPass>("Shadow Map Culling");
+        auto shadows = graph.AddPrimaryGPUPass<GDX12ShadowMapPass>("Shadow Maps");
+        auto opaque = graph.AddPrimaryGPUPass<GDX12DeferredGeometryPass>("Opaque");
+        auto ibl = graph.AddPrimaryGPUPass<GDX12IBLPrecomputePass>("IBL Precompute");
+        auto cacao = graph.AddPrimaryGPUPass<GDX12FFXCACAOPass>("FidelityFX CACAO");
+        auto lighting = graph.AddPrimaryGPUPass<GDX12DeferredLightingPass>("Deferred Lighting");
+        auto reflections = graph.AddPrimaryGPUPass<GDX12FFXSSSRPass>("FidelityFX SSSR");
+        auto skyBox = graph.AddPrimaryGPUPass<GDX12SkyBoxPass>("SkyBox");
+        auto transparency = graph.AddPrimaryGPUPass<GDX12WBOITTransparencyPass>("Transparency");
+        auto composition = graph.AddPrimaryGPUPass<GDX12WBOITCompositionPass>("Composition");
+        auto taa = graph.AddPrimaryGPUPass<GDX12TemporalAntiAliasingPass>("Temporal Anti-Aliasing");
+        auto clear = graph.AddPrimaryGPUPass<GDX12TextureClearPass>("Back Buffer Clear");
+        auto output = graph.AddPrimaryGPUPass<GDX12OutputToScreenPass>("Output To Screen");
+
+        graph.ConnectNodes(shadowCulling.GetOutput("OutDirectionalDrawStream"), shadows.GetInput("InDirectionalDrawStream"));
+        graph.ConnectNodes(shadowCulling.GetOutput("OutPointSpotStaticDrawStream"), shadows.GetInput("InPointSpotStaticDrawStream"));
+        graph.ConnectNodes(shadowCulling.GetOutput("OutPointSpotDynamicDrawStream"), shadows.GetInput("InPointSpotDynamicDrawStream"));
+        graph.ConnectNodes(inputs.BackBuffer, clear.GetInput("InTexture"));
+        graph.ConnectNodes(inputs.DepthStencil, clear.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(clear.GetOutput("OutClearedTexture"), output.GetInput("InBackBuffer"));
+        graph.ConnectNodes(culling.GetOutput("OutOpaqueDrawStream"), opaque.GetInput("InDrawStream"));
+        graph.ConnectNodes(culling.GetOutput("OutTransparentDrawStream"), transparency.GetInput("InDrawStream"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), transparency.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(inputs.SkyBoxMap, ibl.GetInput("InSkyBoxMap"));
+        graph.ConnectNodes(inputs.SkyBoxMap, skyBox.GetInput("InSkyBoxMap"));
+        graph.ConnectNodes(lighting.GetOutput("OutColorTexture"), reflections.GetInput("InColorTexture"));
+        graph.ConnectNodes(reflections.GetOutput("OutColorTexture"), skyBox.GetInput("InColorTexture"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), reflections.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(opaque.GetOutput("OutNormalRoughness"), reflections.GetInput("InNormalRoughness"));
+        graph.ConnectNodes(opaque.GetOutput("OutF0Baked"), reflections.GetInput("InF0Baked"));
+        graph.ConnectNodes(ibl.GetOutput("OutPrefilteredEnvironment"), reflections.GetInput("InPrefilteredEnvironment"));
+        graph.ConnectNodes(ibl.GetOutput("OutBRDFLut"), reflections.GetInput("InBRDFLut"));
+        graph.ConnectNodes(cacao.GetOutput("OutAmbientOcclusion"), reflections.GetInput("InAmbientOcclusion"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), skyBox.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(opaque.GetOutput("OutVelocityBuffer"), skyBox.GetInput("InVelocityBuffer"));
+        graph.ConnectNodes(opaque.GetOutput("OutVelocityBuffer"), reflections.GetInput("InVelocityBuffer"));
+        graph.ConnectNodes(ibl.GetOutput("OutIrradiance"), lighting.GetInput("InIrradiance"));
+        graph.ConnectNodes(ibl.GetOutput("OutPrefilteredEnvironment"), lighting.GetInput("InPrefilteredEnvironment"));
+        graph.ConnectNodes(ibl.GetOutput("OutBRDFLut"), lighting.GetInput("InBRDFLut"));
+        graph.ConnectNodes(ibl.GetOutput("OutIrradiance"), transparency.GetInput("InIrradiance"));
+        graph.ConnectNodes(ibl.GetOutput("OutPrefilteredEnvironment"), transparency.GetInput("InPrefilteredEnvironment"));
+        graph.ConnectNodes(ibl.GetOutput("OutBRDFLut"), transparency.GetInput("InBRDFLut"));
+        graph.ConnectNodes(opaque.GetOutput("OutAlbedoMetallic"), lighting.GetInput("InAlbedoMetallic"));
+        graph.ConnectNodes(opaque.GetOutput("OutNormalRoughness"), lighting.GetInput("InNormalRoughness"));
+        graph.ConnectNodes(opaque.GetOutput("OutF0Baked"), lighting.GetInput("InF0Baked"));
+        graph.ConnectNodes(opaque.GetOutput("OutEmissive"), lighting.GetInput("InEmissive"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), lighting.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), cacao.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(opaque.GetOutput("OutNormalRoughness"), cacao.GetInput("InNormalRoughness"));
+        graph.ConnectNodes(cacao.GetOutput("OutAmbientOcclusion"), lighting.GetInput("InAmbientOcclusion"));
+        graph.ConnectNodes(shadows.GetOutput("OutDirectionalMaps"), lighting.GetInput("InDirectionalMaps"));
+        graph.ConnectNodes(shadows.GetOutput("OutPointSpotMaps"), lighting.GetInput("InPointSpotMaps"));
+        graph.ConnectNodes(shadows.GetOutput("OutDirectionalMaps"), transparency.GetInput("InDirectionalMaps"));
+        graph.ConnectNodes(shadows.GetOutput("OutPointSpotMaps"), transparency.GetInput("InPointSpotMaps"));
+        graph.ConnectNodes(skyBox.GetOutput("OutColorTexture"), composition.GetInput("InOpaqueTexture"));
+        graph.ConnectNodes(transparency.GetOutput("OutAccumulationTexture"), composition.GetInput("InAccumulationTexture"));
+        graph.ConnectNodes(transparency.GetOutput("OutRevealageTexture"), composition.GetInput("InRevealageTexture"));
+        graph.ConnectNodes(composition.GetOutput("OutColorTexture"), taa.GetInput("InColorTexture"));
+        graph.ConnectNodes(opaque.GetOutput("OutDepthBuffer"), taa.GetInput("InDepthBuffer"));
+        graph.ConnectNodes(skyBox.GetOutput("OutVelocityBuffer"), taa.GetInput("InVelocityBuffer"));
+        graph.ConnectNodes(composition.GetOutput("OutTransparencyMask"), taa.GetInput("InTransparencyMask"));
+        graph.ConnectNodes(taa.GetOutput("OutColorTexture"), output.GetInput("InColorTexture"));
+    }
+}
 
 RenderModule::RenderModule(Window* window, GameTimer* timer) :
-    _dualGPUMode(false), _window(window), _timer(timer),
-    _primaryPipelineFlags(0), _secondaryPipelineFlags(0)
+    _timer(timer), _window(window)
 {
     _RPcommonData.GameTimer = _timer;
+    _RPcommonData.ShadowSystem = &_shadowSystem;
 }
 
 RenderModule::~RenderModule()
 {
-    _primaryDevice->GetCommandQueue()->Flush();
-    if (_dualGPUMode) { _secondaryDevice->GetCommandQueue()->Flush(); }
-
-    for (auto& renderpass : _primaryRenderPassExecutionList) { renderpass->ClearDenendencies(); }
-    for (auto& renderpass : _secondaryRenderPassExecutionList) { renderpass->ClearDenendencies(); }
+    _frameGraph.reset();
+    if (_primaryDevice && FAILED(_primaryDevice->TryFlush()))
+    { OutputDebugStringA("ERROR: Primary GPU synchronization failed during RenderModule destruction. Check the device removal reason.\n"); }
+    if (_secondaryDevice && FAILED(_secondaryDevice->TryFlush()))
+    { OutputDebugStringA("ERROR: Secondary GPU synchronization failed during RenderModule destruction. Check the device removal reason.\n"); }
 
     GDX12ShaderCompiler::Shutdown();
     GDX12DeviceFactory::Reset();
@@ -43,39 +104,109 @@ RenderModule::~RenderModule()
 
 void RenderModule::Initialize()
 {
-    // This value will be later provided by external pipeline config
-    bool useStreamlineSDK = false;
-    // Streamline is initialized on the primary device only
-    if (useStreamlineSDK) { GDX12StreamlineSDK::Get().Initialize(); }
-
 #if defined(DEBUG) || defined(_DEBUG)
-    // Enable the D3D12 debug layer.
     ComPtr<ID3D12Debug> debugController;
     ThrowIfFailed(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)));
     debugController->EnableDebugLayer();
 #endif
 
     _primaryDevice = std::make_unique<GDX12Device>();
-    _primaryDevice->Role = DEVICE_ROLE_PRIMARY;
-    _primaryDevice->Initialize(GDX12DeviceFactory::GetMostPerformantAdapter().Get());
-    _primaryResources.Initialize(_primaryDevice.get());
-    _primaryGPUTimer = std::make_unique<GDX12GPUTimer>(_primaryDevice.get());
+    _secondaryDevice = std::make_unique<GDX12Device>();
+    if (SetFrameGraphConfiguration(ConfigureDefaultPipeline) != FrameGraphConfigurationResult::SUCCESS)
+    { throw std::runtime_error("Unable to initialize the default FrameGraph configuration."); }
+    _metrics.Initialize();
+    SubscribeToSceneManager();
+}
 
-    if (false)
+FrameGraphConfigurationResult RenderModule::SetFrameGraphConfiguration(PipelineConfiguration configure)
+{
+    FrameGraph graph(_primaryDevice.get(), _secondaryDevice.get());
+    try
     {
-        _secondaryDevice = std::make_unique<GDX12Device>();
-        _secondaryDevice->Role = DEVICE_ROLE_SECONDARY;
-        _secondaryDevice->Initialize(GDX12DeviceFactory::GetDeviceDescriptors()[1].Adapter.Get());
-        _secondaryResources.Initialize(_secondaryDevice.get());
-        _secondaryGPUTimer = std::make_unique<GDX12GPUTimer>(_secondaryDevice.get());
-        _dualGPUMode = true;
+        ConfigureFrameGraph(graph, configure);
+        ValidateFrameGraphTopology(graph.GetDefinition());
+    }
+    catch (const std::bad_alloc&) { throw; }
+    catch (const UnsupportedDeviceFeatureError& error)
+    {
+        Logger::Error("FrameGraph requires unsupported adapter features: {}", error.what());
+        return FrameGraphConfigurationResult::UNSUPPORTED_DEVICE;
+    }
+    catch (const std::exception& error)
+    {
+        Logger::Error("Unable to configure FrameGraph: {}", error.what());
+        return FrameGraphConfigurationResult::INVALID_CONFIGURATION;
     }
 
-    BuildBackBuffer();
-    if (_dualGPUMode) { ShareFences(); }
-    ConfigureRenderPipeline();
+    bool resourcesChanged = false;
+    auto result = FrameGraphConfigurationResult::INITIALIZATION_FAILED;
+    try
+    {
+        const bool useSecondaryGPU = graph.UsesDevice(DEVICE_ROLE_SECONDARY);
+        const auto flags = graph.GetDevicePassFlags(DEVICE_ROLE_PRIMARY) | graph.GetDevicePassFlags(DEVICE_ROLE_SECONDARY);
+        const bool useStreamline = (flags & RENDER_PASS_FLAG_USE_STREAMLINE) != 0;
+        if (!InitializeDevices(useSecondaryGPU, useStreamline))
+        {
+            Logger::Error("Unable to configure FrameGraph: passes use the secondary GPU, but no second adapter is available.");
+            return FrameGraphConfigurationResult::SECONDARY_GPU_UNAVAILABLE;
+        }
+        CompileFrameGraph(graph, resourcesChanged);
+        _frameGraphConfiguration = configure;
+        return FrameGraphConfigurationResult::SUCCESS;
+    }
+    catch (const DxException& error)
+    {
+        if (error.ErrorCode == DXGI_ERROR_DEVICE_REMOVED || error.ErrorCode == DXGI_ERROR_DEVICE_RESET ||
+            error.ErrorCode == DXGI_ERROR_DEVICE_HUNG || error.ErrorCode == DXGI_ERROR_DRIVER_INTERNAL_ERROR) { throw; }
+        Logger::Error("Unable to initialize FrameGraph: {}", WStringToString(error.ToString()));
+        if (error.ErrorCode == DXGI_ERROR_UNSUPPORTED)
+        { result = FrameGraphConfigurationResult::UNSUPPORTED_DEVICE; }
+    }
+    catch (const std::bad_alloc&) { throw; }
+    catch (const UnsupportedDeviceFeatureError& error)
+    {
+        Logger::Error("FrameGraph requires unsupported adapter features: {}", error.what());
+        result = FrameGraphConfigurationResult::UNSUPPORTED_DEVICE;
+    }
+    catch (const std::logic_error& error)
+    {
+        Logger::Error("Invalid FrameGraph configuration: {}", error.what());
+        result = FrameGraphConfigurationResult::INVALID_CONFIGURATION;
+    }
+    catch (const std::exception& error)
+    {
+        Logger::Error("Unable to initialize FrameGraph: {}", error.what());
+    }
 
-    SubscribeToSceneManager();
+    for (auto* device : {_primaryDevice.get(), _secondaryDevice.get()})
+    {
+        if (device->IsInitialized()) { ThrowIfFailed(device->GetDevice()->GetDeviceRemovedReason()); }
+    }
+    if (resourcesChanged && _frameGraphConfiguration)
+    {
+        // Restore shared scene state and the swap chain from the last successful configuration.
+        _frameGraph.reset();
+        FrameGraph previousGraph(_primaryDevice.get(), _secondaryDevice.get());
+        ConfigureFrameGraph(previousGraph, _frameGraphConfiguration);
+        CompileFrameGraph(previousGraph, resourcesChanged);
+    }
+    return result;
+}
+
+void RenderModule::ConfigureFrameGraph(FrameGraph& graph, PipelineConfiguration configure)
+{
+    if (!configure) { throw std::invalid_argument("FrameGraph configuration callback is null."); }
+    const FrameGraphInputs inputs{
+        graph.ImportTexture("back-buffer", [this]() { return _backBuffer->GetCurrentBuffer(); }),
+        graph.ImportTexture("depth-stencil", [this]() { return _depthStencil.get(); }),
+        graph.ImportTexturePerDevice("sky-box-map", [this](EDeviceRole role) { return GetSkyBoxMap(role); })
+    };
+    configure(graph, inputs);
+}
+
+void RenderModule::StartBenchmarkRun(const char* name, std::chrono::seconds duration)
+{
+    _metrics.BeginRun(name, duration);
 }
 
 void RenderModule::Uninitialize()
@@ -85,21 +216,25 @@ void RenderModule::Uninitialize()
 
 void RenderModule::OnResize()
 {
-    _primaryDevice->GetCommandQueue()->Flush();
-    if (_dualGPUMode) { _secondaryDevice->GetCommandQueue()->Flush(); }
-
+    if (!_frameGraph) { return; }
+    ResetMetricsInterval();
     uint16_t width, height;
     _window->GetWindowSize(width, height);
 
+    _renderingSuspended = !width || !height;
+    if (_renderingSuspended)
+    {
+        _frameGraph->WaitForGPUCompletion();
+        return;
+    }
+
+    _frameGraph->ReleaseFrameSlotResourcesForResize();
     _backBuffer->Resize(width, height);
     _depthStencil->Resize(width, height);
 
     _RPcommonData.WindowWidth = width;
     _RPcommonData.WindowHeight = height;
-    if (_RPcommonData.Upscaler) { _RPcommonData.Upscaler->QueryRenderTargetResolution(); }
-
-    for (auto& renderPass : _primaryRenderPassExecutionList) { renderPass->Resize(); }
-    for (auto& renderPass : _secondaryRenderPassExecutionList) { renderPass->Resize(); }
+    _frameGraph->ResizeFrameSlotResources({width, height});
 }
 
 GDX12Material* RenderModule::GetMaterialByName(const std::string& name)
@@ -121,30 +256,14 @@ GDX12Material* RenderModule::CreateMaterial(const std::string& name)
         return nullptr;
     }
 
-    _materials[name] = std::unique_ptr<GDX12Material>(new GDX12Material());
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
 
-    _materials[name]->Name = name;
-    
-    if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    {
-        _materials[name]->_CBufferIndex = _primaryResources.FrameConstants[0]->MaterialCache->GetElementCount();
-
-        for (auto& constants : _primaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->MaterialCache;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-        }
-    }
-    if (_secondaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    {
-        _materials[name]->_CBufferIndex = _secondaryResources.FrameConstants[0]->MaterialCache->GetElementCount();
-
-        for (auto& constants : _secondaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->MaterialCache;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-        }
-    }
+    auto material = std::unique_ptr<GDX12Material>(new GDX12Material());
+    material->Name = name;
+    material->_CBufferIndex = static_cast<uint32_t>(_materials.size());
+    _materials[name] = std::move(material);
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
 
     return _materials[name].get();
 }
@@ -172,20 +291,37 @@ GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* 
 
     _textures[name] = std::make_unique<GPUTexture>();
     _textures[name]->Name = name;
-    if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture); }
-    if (_secondaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->SecondaryDeviceTexture = CreateDX12Texture(name, &_secondaryResources, texture); }
+    _textures[name]->Source = *texture;
+    if (GetDevicePassFlags(DEVICE_ROLE_PRIMARY) & RENDER_PASS_FLAG_USE_MATERIALS)
+    { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, _primaryResources.get(), texture, texture->GetType()); }
+    if (GetDevicePassFlags(DEVICE_ROLE_SECONDARY) & RENDER_PASS_FLAG_USE_MATERIALS)
+    { _textures[name]->SecondaryDeviceTexture = CreateDX12Texture(name, _secondaryResources.get(), texture, texture->GetType()); }
 
     return _textures[name].get();
 }
 
-GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture)
+GDX12Texture* RenderModule::GetSkyBoxMap(EDeviceRole role)
+{
+    auto& resources = GetDeviceResources(role);
+    const std::string name = "Environment/kloofendal_48d_partly_cloudy_puresky_4096.dds";
+    auto found = resources.Textures.find(name);
+    if (found != resources.Textures.end()) { return found->second.get(); }
+
+    const auto* asset = AssetManager::GetInstance().LoadTexture(std::filesystem::path(TEXTURES_FOLDER) / name);
+    if (!asset || !asset->IsCubeMap() || asset->GetArraySize() != 6 || asset->GetSubresourceCount() != 6 * asset->GetMipLevels())
+    { throw std::runtime_error("Expected a complete environment cubemap: " + name); }
+    return CreateDX12Texture(name, &resources, asset, ETextureType::Color);
+}
+
+GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture, ETextureType type)
 {
     GDX12TextureDesc desc;
     desc.SRV_UAV_Heap = resources->SRV_UAV_Heap.get();
-    desc.Format = desc.SRVDesc.Format = texture->GetFormat();
-    desc.Semantic = ConvertTextureSemantic(texture->GetType());
+    desc.Format = texture->GetFormat();
+    if (type == ETextureType::Color) { desc.Format = DirectX::MakeSRGB(desc.Format); }
+    if (type == ETextureType::Data) { desc.Format = DirectX::MakeLinear(desc.Format); }
+    desc.SRVDesc.Format = desc.Format;
+    desc.Semantic = ConvertTextureSemantic(type);
     desc.Width = texture->GetWidth();
     desc.Height = texture->GetHeight();
 
@@ -193,14 +329,13 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
 
     uint32_t numMipLevels = texture->GetMipLevels();
     uint32_t numArraySlices = texture->GetArraySize();
+    desc.MipLevels = numMipLevels;
+    desc.ArraySize = numArraySlices;
+    desc.IsCube = texture->IsCubeMap() && numArraySlices == 6;
 
     ComPtr<ID3D12Resource> textureResource = nullptr;
     CD3DX12_HEAP_PROPERTIES defaultHeap(D3D12_HEAP_TYPE_DEFAULT);
     CD3DX12_HEAP_PROPERTIES uploadHeap(D3D12_HEAP_TYPE_UPLOAD);
-
-    // TODO: add IsDiffuseTexture/useSRGB flag to Texture
-    bool convertToSRGB = false;
-    if (convertToSRGB) { desc.Format = desc.SRVDesc.Format = FormatToSRGB(texture->GetFormat()); }
 
     if (texture->IsCubeMap())
     {
@@ -211,20 +346,6 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         desc.SRVDesc.TextureCube.ResourceMinLODClamp = 0.0f;
         desc.SRVHeapIndex = resources->SRV_UAV_Heap->GetAvailableIndex(TextureCube_StartIndex, TextureCube_RangeLength);
 
-        auto texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
-            desc.Format, desc.Width, desc.Height,
-            numArraySlices, numMipLevels, 1, 0,
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D);
-
-        resources->Device->GetDevice()->CreateCommittedResource(
-            &defaultHeap,
-            D3D12_HEAP_FLAG_NONE,
-            &texDesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(&textureResource));
     }
     else
     {
@@ -236,20 +357,13 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         desc.SRVDesc.Texture2D.ResourceMinLODClamp = 0.0f;
         desc.SRVHeapIndex = resources->SRV_UAV_Heap->GetAvailableIndex(Texture2D_StartIndex, Texture2D_RangeLength);
 
-        auto texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
-            desc.Format, desc.Width, desc.Height,
-            numArraySlices, numMipLevels);
-
-        resources->Device->GetDevice()->CreateCommittedResource(
-            &defaultHeap,
-            D3D12_HEAP_FLAG_NONE,
-            &texDesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(&textureResource));
     }
 
-    auto& subresources = texture->GetSubresources();
+    auto texDesc = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format, desc.Width, desc.Height, numArraySlices, numMipLevels);
+    ThrowIfFailed(resources->Device->GetDevice()->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+        nullptr, IID_PPV_ARGS(&textureResource)));
+
     UINT totalSubresources = numMipLevels * numArraySlices;
 
     UINT64 totalSize = 0;
@@ -257,7 +371,6 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
     std::vector<UINT> rowCounts(totalSubresources);
     std::vector<UINT64> rowSizes(totalSubresources);
 
-    auto texDesc = textureResource->GetDesc();
     resources->Device->GetDevice()->GetCopyableFootprints(
         &texDesc, 0, totalSubresources,
         0, footprints.data(), rowCounts.data(), rowSizes.data(), &totalSize);
@@ -321,10 +434,11 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         }
     }
 
+    constexpr auto shaderReadState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     auto Barrier = CD3DX12_RESOURCE_BARRIER::Transition(
         textureResource.Get(),
         D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        shaderReadState);
 
     cmdList->GetCommandList()->ResourceBarrier(1, &Barrier);
 
@@ -335,16 +449,19 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
 
     resources->Textures[name] = std::make_unique<GDX12Texture>();
     resources->Textures[name]->Initialize(desc);
+    resources->Textures[name]->GetResource()->SetCurrentState(shaderReadState);
 
     return resources->Textures[name].get();
 }
 
 void RenderModule::SubmitMesh(const Mesh* mesh, MeshHandle handle)
 {
-    if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_GEOMETRY) 
-    { _primaryResources.GeometryBuffer->AddMesh(mesh, handle); }
-    if (_secondaryPipelineFlags & RENDER_PASS_FLAG_USE_GEOMETRY)
-    { _secondaryResources.GeometryBuffer->AddMesh(mesh, handle); }
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    if (_meshes.insert_or_assign(handle.GetValue(), mesh).second) { _meshUploadOrder.push_back(handle); }
+    if (GetDevicePassFlags(DEVICE_ROLE_PRIMARY) & RENDER_PASS_FLAG_USE_GEOMETRY)
+    { _primaryResources->GeometryBuffer->AddMesh(mesh, handle); }
+    if (GetDevicePassFlags(DEVICE_ROLE_SECONDARY) & RENDER_PASS_FLAG_USE_GEOMETRY)
+    { _secondaryResources->GeometryBuffer->AddMesh(mesh, handle); }
 }
 
 void RenderModule::SetActiveCamera(CameraComponent* camera)
@@ -358,55 +475,74 @@ void RenderModule::SetActiveCamera(CameraComponent* camera)
 void RenderModule::RenderLoadingScreen(float progress)
 {
     progress = (std::max)(0.0f, (std::min)(progress, 1.0f));
-    
-    auto* commandQueue = _primaryDevice->GetCommandQueue();
-    auto cmdList = commandQueue->GetCommandList();
+
     auto* backBuffer = _backBuffer->GetCurrentBuffer();
-    
+    auto* commandQueue = backBuffer->GetDevice()->GetCommandQueue();
+    auto cmdList = commandQueue->GetCommandList();
+
     cmdList->EnhancedTextureBarrier({backBuffer->GetResource()->GetRenderTargetEnhBarrier()});
-    
+
     ID3D12GraphicsCommandList* nativeList = cmdList->GetCommandList().Get();
-    
+
     const float bgColor[4] = {0.025f, 0.035f, 0.055f, 1.0f};
     const float trackColor[4] = {0.1f, 0.12f, 0.16f, 1.0f};
     const float fillColor[4] = {0.15f, 0.72f, 0.85f, 1.0f};
-    
+
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer->GetRTV()->CPUHandle;
-    
     nativeList->ClearRenderTargetView(rtv, bgColor, 0, nullptr);
-    
+
     //make progress bar rect
     uint16_t width = 0;
     uint16_t height = 0;
     _window->GetWindowSize(width, height);
-    
+
     const long horizontalMargin = (std::max)(32L, static_cast<long>(width / 8));
     const long barTop = static_cast<long>(height / 2) - 10;
     const long barBottom = barTop + 20;
     const long barRight = (std::max)(horizontalMargin + 1, static_cast<long>(width - horizontalMargin));
-    
     const D3D12_RECT trackRect = {horizontalMargin, barTop, barRight, barBottom};
-    
     nativeList->ClearRenderTargetView(rtv, trackColor, 1, &trackRect);
-    
+
     //fill progress
     D3D12_RECT fillRect = trackRect;
     fillRect.right = fillRect.left + static_cast<long>(static_cast<float>(fillRect.right - fillRect.left) * progress);
-    
     if (fillRect.right > fillRect.left)
     {
         nativeList->ClearRenderTargetView(rtv, fillColor, 1, &fillRect);
     }
-    
+
     cmdList->EnhancedTextureBarrier({backBuffer->GetResource()->GetPresentEnhBarrier()});
-    
     commandQueue->ExecuteCommandList(cmdList);
     _backBuffer->Present();
 }
 
-TransformCompGPUData& RenderModule::GetTransformGPUData(Entity entity)
+TransformCompGPUData& RenderModule::GetTransformGPUData(World& world, Entity entity)
 {
-    return _transformGPUData.at(entity);
+    return _transformGPUData.at(&world).at(entity);
+}
+
+GDX12RayTracingScene& RenderModule::GetRayTracingScene(EDeviceRole role)
+{
+    auto& resources = GetDeviceResources(role);
+    if (!resources.RayTracingScene)
+    { throw std::logic_error("ERROR: The pipeline must declare RENDER_PASS_FLAG_USE_RAYTRACING on this GPU."); }
+    return *resources.RayTracingScene;
+}
+
+void RenderModule::UpdateRayTracingInstance(const StaticMeshRenderComponent& component, const Matrix& transform)
+{
+    if (component._CBufferIndices.empty()) { return; }
+    for (const auto role : {DEVICE_ROLE_PRIMARY, DEVICE_ROLE_SECONDARY})
+        if (PipelineHasFlag(role, RENDER_PASS_FLAG_USE_RAYTRACING))
+            GetRayTracingScene(role).SetInstance(component._CBufferIndices.front(), component._boundMeshHandler, transform);
+}
+
+void RenderModule::RemoveRayTracingInstance(const StaticMeshRenderComponent& component)
+{
+    if (component._CBufferIndices.empty()) { return; }
+    for (auto* resources : {_primaryResources.get(), _secondaryResources.get()})
+        if (resources->RayTracingScene)
+            resources->RayTracingScene->RemoveInstance(component._CBufferIndices.front());
 }
 
 void RenderModule::SubscribeToWorld(World& world)
@@ -423,6 +559,10 @@ void RenderModule::SubscribeToWorld(World& world)
     auto& renderCompPool = ecs.GetPool<StaticMeshRenderComponent>();
 
     WorldRenderSubscriptions subscriptions;
+    auto& lightPool = ecs.GetPool<LightComponent>();
+    auto markLightDirty = [](Entity, LightComponent& light) { light.DirtyFlag = true; };
+    subscriptions.LightCreated = lightPool.OnComponentCreated.AddListener(markLightDirty);
+    subscriptions.LightUpdated = lightPool.OnComponentUpdated.AddListener(markLightDirty);
 
     subscriptions.TransformCreated =
         transformPool.OnComponentCreated.AddListener(
@@ -488,22 +628,33 @@ void RenderModule::SubscribeToWorld(World& world)
             });
 
     _worldSubscriptions[&world] = subscriptions;
-    
-    //a world can already contain components before subscription, so we should make GPU resources for that too
-    ecs.ForEach<TransformComponent>([this, &world](Entity entity, TransformComponent& component)
+    ecs.ForEach<TransformComponent>([this, &world](Entity entity, TransformComponent& transform)
     {
-        OnTransformComponentCreated(world, entity, component);
-    });
-    ecs.ForEach<CameraComponent>([this, &world](Entity entity, CameraComponent& component)
-    {
-        OnCameraComponentCreated(world, entity, component);
-    });
-    ecs.ForEach<StaticMeshRenderComponent>([this, &world](Entity entity, StaticMeshRenderComponent& component)
-    {
-        OnRenderComponentCreated(world, entity, component);
+        if (!_transformGPUData[&world].count(entity))
+        {
+            OnTransformComponentCreated(world, entity, transform);
+        }
     });
 
-    if (ecs.Has<CameraComponent>(world.ActiveCamera))
+    ecs.ForEach<CameraComponent>([this, &world](Entity entity, CameraComponent& camera)
+    {
+        OnCameraComponentCreated(world, entity, camera);
+    });
+
+    ecs.ForEach<StaticMeshRenderComponent>([this, &world](Entity entity, StaticMeshRenderComponent& mesh)
+    {
+        if (mesh._CBufferIndices.empty())
+        {
+            OnRenderComponentCreated(world, entity, mesh);
+        }
+        else
+        {
+            mesh.DirtyFlag = true;
+            WriteMeshDrawCommands(mesh);
+        }
+    });
+
+    if (world.ActiveCamera != InvalidEntity && ecs.Has<CameraComponent>(world.ActiveCamera))
     {
         SetActiveCamera(&ecs.Get<CameraComponent>(world.ActiveCamera));
     }
@@ -523,7 +674,20 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     auto& ecs = world.GetECS();
     auto& transformPool = ecs.GetPool<TransformComponent>();
     auto& cameraPool = ecs.GetPool<CameraComponent>();
-    auto& renderCompPool = ecs.GetPool<StaticMeshRenderComponent>();
+
+    auto& meshes = ecs.GetPool<StaticMeshRenderComponent>();
+    meshes.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
+    meshes.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
+    meshes.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
+    // This world's components are still alive. Disable all of its commands in one queue wait per adapter.
+    std::vector<UINT> instances;
+    ecs.ForEach<StaticMeshRenderComponent>([&](Entity, const StaticMeshRenderComponent& mesh)
+    {
+        RemoveRayTracingInstance(mesh);
+        instances.insert(instances.end(), mesh._CBufferIndices.begin(), mesh._CBufferIndices.end());
+    });
+    DisableMeshInstanceDrawCommands(instances);
+
 
     transformPool.OnComponentCreated.RemoveListener(subscriptions.TransformCreated);
     transformPool.OnComponentDestroyed.RemoveListener(subscriptions.TransformDestroyed);
@@ -533,51 +697,40 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     cameraPool.OnComponentDestroyed.RemoveListener(subscriptions.CameraDestroyed);
     cameraPool.OnComponentUpdated.RemoveListener(subscriptions.CameraUpdated);
     
-    renderCompPool.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
-    renderCompPool.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
-    renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
+    auto& lightPool = ecs.GetPool<LightComponent>();
+    lightPool.OnComponentCreated.RemoveListener(subscriptions.LightCreated);
+    lightPool.OnComponentUpdated.RemoveListener(subscriptions.LightUpdated);
 
+    _transformGPUData.erase(&world);
     _worldSubscriptions.erase(it);
 }
 
-GDX12FrameConstants* RenderModule::GetCurrentPrimaryFrameConstants()
+GDX12DeviceResources& RenderModule::GetDeviceResources(EDeviceRole role)
 {
-    return _primaryResources.FrameConstants[_primaryResources.CurrFrameConstantsIndex].get();
+    if (role == DEVICE_ROLE_PRIMARY) { return *_primaryResources; }
+    if (role == DEVICE_ROLE_SECONDARY) { return *_secondaryResources; }
+    throw std::invalid_argument("ERROR: Given render device role is unsupported. Use DEVICE_ROLE_PRIMARY or DEVICE_ROLE_SECONDARY.");
 }
 
-GDX12FrameConstants* RenderModule::GetCurrentSecondaryFrameConstants()
+GDX12FrameConstants* RenderModule::GetCurrentFrameConstants(EDeviceRole role)
 {
-    return _secondaryResources.FrameConstants[_secondaryResources.CurrFrameConstantsIndex].get();
+    auto& resources = GetDeviceResources(role);
+    return resources.FrameConstants.at(resources.CurrFrameConstantsIndex).get();
 }
 
-const GPUMesh* RenderModule::GetPrimaryGPUMesh(MeshHandle handle)
+const GPUMesh* RenderModule::GetGPUMesh(EDeviceRole role, MeshHandle handle)
 {
-    return _primaryResources.GeometryBuffer->GetGPUMeshByHandle(handle);
+    return GetDeviceResources(role).GeometryBuffer->GetGPUMeshByHandle(handle);
 }
 
-const GPUMesh* RenderModule::GetSecondaryGPUMesh(MeshHandle handle)
+uint32_t RenderModule::GetDevicePassFlags(EDeviceRole role) const
 {
-    return _secondaryResources.GeometryBuffer->GetGPUMeshByHandle(handle);
+    return _frameGraph ? _frameGraph->GetDevicePassFlags(role) : RENDER_PASS_FLAG_NONE;
 }
 
-GDX12UploadBuffer<GDX12IndirectDrawArgs>* RenderModule::GetPrimaryIndirectCommandsCache()
+bool RenderModule::PipelineHasFlag(EDeviceRole role, uint32_t flag) const
 {
-    return _primaryResources.IndirectCommandsCache.get();
-}
-
-GDX12UploadBuffer<GDX12IndirectDrawArgs>* RenderModule::GetSecondaryIndirectCommandsCache()
-{
-    return _secondaryResources.IndirectCommandsCache.get();
-}
-
-uint32_t RenderModule::GetPrimaryPipelineFlags()
-{
-    return _primaryPipelineFlags;
-}
-
-uint32_t RenderModule::GetSecondaryPipelineFlags()
-{
-    return _secondaryPipelineFlags;
+    return (GetDevicePassFlags(role) & flag) != 0;
 }
 
 RenderPipelineCommonData* RenderModule::GetRenderPipelineCommonData()
@@ -585,101 +738,51 @@ RenderPipelineCommonData* RenderModule::GetRenderPipelineCommonData()
     return &_RPcommonData;
 }
 
-bool RenderModule::PrimaryPipelineHasFlag(uint32_t flag)
-{
-    return _primaryPipelineFlags & flag;
-}
-
-bool RenderModule::SecondaryPipelineHasFlag(uint32_t flag)
-{
-    return _secondaryPipelineFlags & flag;
-}
-
 void RenderModule::OnTransformComponentCreated(World& world, Entity entity, TransformComponent& component)
 {
-    TransformCompGPUData gpuData;
-    _transformGPUData[entity] = gpuData;
-
-    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-    {
-        _transformGPUData[entity].CBufferIndex = _primaryResources.FrameConstants[0]->TransformCache->GetElementCount();
-        for (auto& constants : _primaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->TransformCache;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-        }
-    }
-
-    if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-    {
-        _transformGPUData[entity].CBufferIndex = _secondaryResources.FrameConstants[0]->TransformCache->GetElementCount();
-        for (auto& constants : _secondaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->TransformCache;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-        }
-    }
+    component.DirtyFlag = true;
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    auto& data = _transformGPUData[&world][entity];
+    data.CBufferIndex = _transformCount++;
+    data.NumFramesDirty = GetFrameSlotCount();
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    if (world.GetECS().Has<StaticMeshRenderComponent>(entity))
+        world.GetECS().Get<StaticMeshRenderComponent>(entity).DirtyFlag = true;
+    if (world.GetECS().Has<CameraComponent>(entity))
+        world.GetECS().Get<CameraComponent>(entity).DirtyFlag = true;
+    if (world.GetECS().Has<LightComponent>(entity))
+        world.GetECS().Get<LightComponent>(entity).DirtyFlag = true;
 }
 
 void RenderModule::OnTransformComponentDestroyed(World& world, Entity entity, TransformComponent& component)
 {
-    _transformGPUData.erase(entity);
+    if (world.GetECS().Has<StaticMeshRenderComponent>(entity))
+    {
+        auto& mesh = world.GetECS().Get<StaticMeshRenderComponent>(entity);
+        if (mesh._shadowCasterInitialized && GetTransformGPUData(world, entity).World != Matrix::Identity)
+            mesh._shadowCasterDynamic = true;
+        mesh.DirtyFlag = true;
+    }
+    _transformGPUData.at(&world).erase(entity);
+    if (world.GetECS().Has<CameraComponent>(entity))
+        world.GetECS().Get<CameraComponent>(entity).DirtyFlag = true;
+    if (world.GetECS().Has<LightComponent>(entity))
+        world.GetECS().Get<LightComponent>(entity).DirtyFlag = true;
 }
 
 void RenderModule::OnTransformComponentUpdated(World& world, Entity entity, TransformComponent& component)
 {
+    component.DirtyFlag = true;
 }
 
 void RenderModule::OnCameraComponentCreated(World& world, Entity entity, CameraComponent& component)
 {
-    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_CAMERAS))
-    {
-        component._CBufferIndex = _primaryResources.FrameConstants[0]->CameraCB->GetElementCount();
-
-        for (auto& constants : _primaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->CameraCB;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-            constants->CameraVisibilityCommands.push_back(GDX12VisibilityBuffers());
-
-            auto& buffers = constants->CameraVisibilityCommands[component._CBufferIndex];
-            buffers.VisibleOpaqueCommandsCache = std::make_unique<GDX12UploadBuffer<GDX12IndirectDrawArgs>>(_primaryDevice.get(), GetPrimaryIndirectCommandsCache()->GetElementCount(), EBufferType::Default, false);
-            buffers.OpaqueDrawCounter = std::make_unique<GDX12UploadBuffer<UINT>>(_primaryDevice.get(), 1, EBufferType::Default, false);
-            buffers.VisibleTransparentCommandsCache = std::make_unique<GDX12UploadBuffer<GDX12IndirectDrawArgs>>(_primaryDevice.get(), GetPrimaryIndirectCommandsCache()->GetElementCount(), EBufferType::Default, false);
-            buffers.TransparentDrawCounter = std::make_unique<GDX12UploadBuffer<UINT>>(_primaryDevice.get(), 1, EBufferType::Default, false);
-
-            buffers.VisibleOpaqueCommandsCache->CreateUAV(_primaryResources.SRV_UAV_Heap.get(), _primaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.OpaqueDrawCounter->CreateUAV(_primaryResources.SRV_UAV_Heap.get(), _primaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.VisibleTransparentCommandsCache->CreateUAV(_primaryResources.SRV_UAV_Heap.get(), _primaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.TransparentDrawCounter->CreateUAV(_primaryResources.SRV_UAV_Heap.get(), _primaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-        }
-    }
-
-    if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_CAMERAS))
-    {
-        component._CBufferIndex = _secondaryResources.FrameConstants[0]->CameraCB->GetElementCount();
-
-        for (auto& constants : _secondaryResources.FrameConstants)
-        {
-            auto& CBuffer = constants->CameraCB;
-            CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-            constants->CameraVisibilityCommands.push_back(GDX12VisibilityBuffers());
-
-            auto& buffers = constants->CameraVisibilityCommands[component._CBufferIndex];
-            buffers.VisibleOpaqueCommandsCache = std::make_unique<GDX12UploadBuffer<GDX12IndirectDrawArgs>>(_secondaryDevice.get(), GetSecondaryIndirectCommandsCache()->GetElementCount(), EBufferType::Default, false);
-            buffers.OpaqueDrawCounter = std::make_unique<GDX12UploadBuffer<UINT>>(_secondaryDevice.get(), 1, EBufferType::Default, false);
-            buffers.VisibleTransparentCommandsCache = std::make_unique<GDX12UploadBuffer<GDX12IndirectDrawArgs>>(_secondaryDevice.get(), GetSecondaryIndirectCommandsCache()->GetElementCount(), EBufferType::Default, false);
-            buffers.TransparentDrawCounter = std::make_unique<GDX12UploadBuffer<UINT>>(_secondaryDevice.get(), 1, EBufferType::Default, false);
-
-            buffers.VisibleOpaqueCommandsCache->CreateUAV(_secondaryResources.SRV_UAV_Heap.get(), _secondaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.OpaqueDrawCounter->CreateUAV(_secondaryResources.SRV_UAV_Heap.get(), _secondaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.VisibleTransparentCommandsCache->CreateUAV(_secondaryResources.SRV_UAV_Heap.get(), _secondaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-            buffers.TransparentDrawCounter->CreateUAV(_secondaryResources.SRV_UAV_Heap.get(), _secondaryResources.SRV_UAV_Heap->GetAvailableIndex(ConstantsResources));
-        }
-    }
-    
+    component.DirtyFlag = true;
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    component._CBufferIndex = _cameraCount++;
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
 }
 
 void RenderModule::OnCameraComponentDestroyed(World& world, Entity entity, CameraComponent& component)
@@ -688,61 +791,74 @@ void RenderModule::OnCameraComponentDestroyed(World& world, Entity entity, Camer
 
 void RenderModule::OnCameraComponentUpdated(World& world, Entity entity, CameraComponent& component)
 {
+    component.DirtyFlag = true;
 }
 
 void RenderModule::OnRenderComponentCreated(World& world, Entity entity, StaticMeshRenderComponent& component)
 {
-    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-    {
-        auto& MeshGPUData = _primaryResources.GeometryBuffer->_meshCache[component.MeshHandler.GetValue()];
-        for (int i = 0; i < MeshGPUData->SubMeshes.size(); i++)
-        {
-            component._CBufferIndices.push_back(_primaryResources.FrameConstants[0]->InstanceCache->GetElementCount());
-            _primaryResources.IndirectCommandsCache->Resize(_primaryResources.IndirectCommandsCache->GetElementCount() + 1);
-
-            for (auto& constants : _primaryResources.FrameConstants)
-            {
-                auto& CBuffer = constants->InstanceCache;
-                CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-                for (auto& buffers : constants->CameraVisibilityCommands)
-                {
-                    buffers.VisibleOpaqueCommandsCache->Resize(buffers.VisibleOpaqueCommandsCache->GetElementCount() + 1);
-                    buffers.VisibleTransparentCommandsCache->Resize(buffers.VisibleTransparentCommandsCache->GetElementCount() + 1);
-                }
-            }
-        }
-    }
-
-    if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-    {
-        auto& MeshGPUData = _secondaryResources.GeometryBuffer->_meshCache[component.MeshHandler.GetValue()];
-        for (int i = 0; i < MeshGPUData->SubMeshes.size(); i++)
-        {
-            component._CBufferIndices.push_back(_secondaryResources.FrameConstants[0]->InstanceCache->GetElementCount());
-            _secondaryResources.IndirectCommandsCache->Resize(_secondaryResources.IndirectCommandsCache->GetElementCount() + 1);
-
-            for (auto& constants : _secondaryResources.FrameConstants)
-            {
-                auto& CBuffer = constants->InstanceCache;
-                CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-                for (auto& buffers : constants->CameraVisibilityCommands)
-                {
-                    buffers.VisibleOpaqueCommandsCache->Resize(buffers.VisibleOpaqueCommandsCache->GetElementCount() + 1);
-                    buffers.VisibleTransparentCommandsCache->Resize(buffers.VisibleTransparentCommandsCache->GetElementCount() + 1);
-                }
-            }
-        }
-    }
+    // A copied component belongs to a new entity and receives its own draw slots.
+    component._CBufferIndices.clear();
+    component._boundMeshHandler = {};
+    component._shadowCasterInitialized = false;
+    component._shadowCasterDynamic = false;
+    BindMesh(component);
 }
 
 void RenderModule::OnRenderComponentDestroyed(World& world, Entity entity, StaticMeshRenderComponent& component)
 {
+    RemoveRayTracingInstance(component);
+    DisableMeshInstanceDrawCommands(component._CBufferIndices);
 }
 
 void RenderModule::OnRenderComponentUpdated(World& world, Entity entity, StaticMeshRenderComponent& component)
 {
+    if (component.MeshHandler != component._boundMeshHandler)
+    {
+        RemoveRayTracingInstance(component);
+        BindMesh(component);
+    }
+    component.DirtyFlag = true;
+}
+
+void RenderModule::BindMesh(StaticMeshRenderComponent& component)
+{
+    const auto* mesh = _meshes.at(component.MeshHandler.GetValue());
+    for (const auto& subMesh : mesh->GetSubMeshes())
+    {
+        if (subMesh.MaterialIndex >= component.Materials.size() || !component.Materials[subMesh.MaterialIndex])
+            throw std::invalid_argument("Missing material slot for the mesh. Set Materials before notifying the component update.");
+    }
+
+    // Growing the shared command and instance buffers requires all previous users to finish.
+    component._CBufferIndices.reserve(mesh->GetSubMeshCount());
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    DisableMeshInstanceDrawCommands(component._CBufferIndices);
+    component._CBufferIndices.clear();
+    // Keep submesh indices contiguous and in mesh order for DXR InstanceID + GeometryIndex lookup.
+    for (size_t i = 0; i < mesh->GetSubMeshCount(); ++i)
+        component._CBufferIndices.push_back(_instanceCount++);
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    component._boundMeshHandler = component.MeshHandler;
+    component.DirtyFlag = true;
+    WriteMeshDrawCommands(component);
+}
+
+void RenderModule::WriteMeshDrawCommands(const StaticMeshRenderComponent& component)
+{
+    for (const auto role : {DEVICE_ROLE_PRIMARY, DEVICE_ROLE_SECONDARY})
+    {
+        if (!PipelineHasFlag(role, RENDER_PASS_FLAG_USE_INSTANCES)) continue;
+        auto& resources = GetDeviceResources(role);
+        resources.SetMeshDrawCommands(component._CBufferIndices, resources.GeometryBuffer->GetGPUMeshByHandle(component._boundMeshHandler));
+    }
+}
+
+void RenderModule::DisableMeshInstanceDrawCommands(const std::vector<UINT>& instances)
+{
+    for (UINT instance : instances) _shadowSystem.RemoveCaster(instance);
+    for (auto* resources : {_primaryResources.get(), _secondaryResources.get()})
+        resources->SetMeshDrawCommands(instances, nullptr);
 }
 
 const float RenderModule::GetAspectRatio()
@@ -752,111 +868,109 @@ const float RenderModule::GetAspectRatio()
 
 void RenderModule::OnUpdate()
 {
-    uint16_t width, height;
-    _window->GetWindowSize(width, height);
+    if (!_frameGraph || _renderingSuspended) { return; }
+    _frameGraph->WaitForCurrentFrameSlotResources();
+    const auto frameSlotIndex = _frameGraph->GetCurrentFrameSlotResourcesIndex();
+    _primaryResources->CurrFrameConstantsIndex = frameSlotIndex;
+    _primaryResources->UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
 
-    auto consoleModule = BenchmarkEngine::GetLocator().GetModule<ConsoleModule>();
-    IConsoleVariable* ICVNumframes;
-    consoleModule->TryFindConsoleVariable(L"Render.NumFrames", ICVNumframes);
-    int numFrames = ICVNumframes->GetInt();
-
-    //sync & update Primary Device
-    _primaryResources.CurrFrameConstantsIndex = (_primaryResources.CurrFrameConstantsIndex + 1) % numFrames;
-
-    auto cmdQueue = _primaryDevice->GetCommandQueue();
-    auto& frameConsts = _primaryResources.FrameConstants[_primaryResources.CurrFrameConstantsIndex];
-
-    if (frameConsts->FenceValue > cmdQueue->GetFence()->GetCompletedValue())
+    if (_frameGraph->UsesDevice(DEVICE_ROLE_SECONDARY))
     {
-        cmdQueue->CPUWaitForFenceValue(frameConsts->FenceValue);
+        _secondaryResources->CurrFrameConstantsIndex = frameSlotIndex;
+        _secondaryResources->UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
     }
+    UpdateMaterials();
+}
 
-    _primaryResources.UpdateMainCB(width, height, _timer);
-    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_MATERIALS))
-    { _primaryResources.UpdateMaterialCB(_materials); }
+void RenderModule::UpdateMaterials()
+{
+    const bool primary = PipelineHasFlag(DEVICE_ROLE_PRIMARY, RENDER_PASS_FLAG_USE_MATERIALS);
+    const bool secondary = PipelineHasFlag(DEVICE_ROLE_SECONDARY, RENDER_PASS_FLAG_USE_MATERIALS);
+    if (!primary && !secondary) return;
 
-    // same for SecondaryDevice
-    if (_dualGPUMode)
+    for (auto& [name, material] : _materials)
     {
-        _secondaryResources.CurrFrameConstantsIndex = (_secondaryResources.CurrFrameConstantsIndex + 1) % numFrames;
-
-        auto cmdQueue = _secondaryDevice->GetCommandQueue();
-        auto& frameConsts = _secondaryResources.FrameConstants[_secondaryResources.CurrFrameConstantsIndex];
-
-        if (frameConsts->FenceValue > cmdQueue->GetFence()->GetCompletedValue())
+        if (material->DirtyFlag)
         {
-            cmdQueue->CPUWaitForFenceValue(frameConsts->FenceValue);
+            // Material type changes can add or remove shadow casters without changing the mesh.
+            for (const auto& [world, subscriptions] : _worldSubscriptions)
+            {
+                world->GetECS().ForEach<StaticMeshRenderComponent>([&](Entity, StaticMeshRenderComponent& mesh)
+                {
+                    if (std::find(mesh.Materials.begin(), mesh.Materials.end(), material.get()) != mesh.Materials.end())
+                        mesh.DirtyFlag = true;
+                });
+            }
+            material->_numFramesDirty = GetFrameSlotCount();
+            material->DirtyFlag = false;
         }
+        if (!material->_numFramesDirty) continue;
+        if (primary) _primaryResources->UpdateMaterialCB(*material);
+        if (secondary) _secondaryResources->UpdateMaterialCB(*material);
+        --material->_numFramesDirty;
+    }
+}
 
-        _secondaryResources.UpdateMainCB(width, height, _timer);
-        if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_MATERIALS))
-        { _secondaryResources.UpdateMaterialCB(_materials); }
+void RenderModule::PreRender()
+{
+    _RPcommonData.LightCount = static_cast<UINT>(_lightingGrid.Lights.size());
+    auto& shadows = _shadowSystem;
+    const auto directionalArraySize = shadows.DirectionalArraySize;
+    const auto pointSpotArraySize = shadows.PointSpotArraySize;
+    shadows.BuildViews(_lightingGrid.Lights);
+    if (shadows.DirectionalArraySize != directionalArraySize || shadows.PointSpotArraySize != pointSpotArraySize)
+        _frameGraph->RequestFrameSlotResourcesRebuild();
+    for (const auto role : {DEVICE_ROLE_PRIMARY, DEVICE_ROLE_SECONDARY})
+    {
+        if (!PipelineHasFlag(role, RENDER_PASS_FLAG_USE_LIGHTING)) continue;
+        auto* frame = GetCurrentFrameConstants(role);
+        frame->UploadLightingClusters(_lightingGrid);
+        if (!shadows.Views.empty())
+        {
+            const auto count = static_cast<UINT>(shadows.Views.size());
+            frame->ShadowViews->Resize(count);
+            frame->ShadowViews->CopyData(0, shadows.Views.data(), count);
+        }
+        if (!shadows.LightUpdateFlags.empty())
+        {
+            const auto count = static_cast<UINT>(shadows.LightUpdateFlags.size());
+            frame->ShadowCacheUpdateFlags->Resize(count);
+            frame->ShadowCacheUpdateFlags->CopyData(0, shadows.LightUpdateFlags.data(), count);
+        }
     }
 }
 
 void RenderModule::OnRender()
 {
-    auto primarycmdQueue = _primaryDevice->GetCommandQueue();
-    auto primarycmdList = primarycmdQueue->GetCommandList();
-    _primaryGPUTimer->Start(primarycmdList);
-
-    auto primaryCurrentFrameConsts = GetCurrentPrimaryFrameConstants();
-    for (auto& renderPass : _primaryRenderPassExecutionList) 
-    { 
-        if (renderPass->GetFlagValue(RENDER_PASS_FLAG_SYNC_DEVICES) && _dualGPUMode)
-        {
-            primarycmdQueue->ExecuteCommandList(primarycmdList);
-                primarycmdQueue->WaitForOtherFence(primarycmdList->FenceValue);
-                primarycmdList = primarycmdQueue->GetCommandList();
-            }
-        else { renderPass->Execute(primarycmdList); }
-    }
-
-    _primaryGPUTimer->Stop(primarycmdList);
-    primarycmdQueue->ExecuteCommandList(primarycmdList);
-    primaryCurrentFrameConsts->FenceValue = primarycmdList->FenceValue;
-    _primaryGPUTimer->OnCommandListExecuted(primarycmdList->FenceValue);
-
-    if (_dualGPUMode)
-    {
-        auto secondarycmdQueue = _secondaryDevice->GetCommandQueue();
-        auto secondarycmdList = secondarycmdQueue->GetCommandList();
-        _secondaryGPUTimer->Start(secondarycmdList);
-
-        auto secondaryCurrentFrameConsts = GetCurrentSecondaryFrameConstants();
-        for (auto& renderPass : _secondaryRenderPassExecutionList)
-        {
-            if (renderPass->GetFlagValue(RENDER_PASS_FLAG_SYNC_DEVICES))
-            {
-                secondarycmdQueue->ExecuteCommandList(secondarycmdList);
-                secondarycmdQueue->WaitForOtherFence(secondarycmdList->FenceValue);
-                secondarycmdList = secondarycmdQueue->GetCommandList();
-            }
-            else { renderPass->Execute(secondarycmdList); }
-        }
-        _secondaryGPUTimer->Stop(secondarycmdList);
-        secondarycmdQueue->ExecuteCommandList(secondarycmdList);
-        secondaryCurrentFrameConsts->FenceValue = secondarycmdList->FenceValue;
-        _secondaryGPUTimer->OnCommandListExecuted(secondarycmdList->FenceValue);
-    }
-
+    if (!_frameGraph || _renderingSuspended) { return; }
+    PreRender();
+    _frameGraph->ExecuteFrame();
     _backBuffer->Present();
+    _metrics.RecordPresentedFrame(*_frameGraph);
 }
 
-void RenderModule::BuildBackBuffer()
+void RenderModule::DumpFrameGraphDebugReport() const
+{
+    if (_frameGraph) { OutputDebugStringA(_frameGraph->GetDebugReport().c_str()); }
+}
+
+void RenderModule::BuildBackBuffer(GDX12DeviceResources& presentResources)
 {
     uint16_t width, height;
     _window->GetWindowSize(width, height);
+    _renderingSuspended = !width || !height;
+    width = (std::max)(uint16_t(1), width);
+    height = (std::max)(uint16_t(1), height);
 
-    _backBuffer = std::make_unique<GDX12SwapChain>(_primaryDevice.get(), _window->GetWindowHandle(),
-        DXGI_FORMAT_R8G8B8A8_UNORM, 2, width, height, _primaryResources.RTVHeap.get());
+    _backBuffer = std::make_unique<GDX12SwapChain>(presentResources.Device, _window->GetWindowHandle(),
+        DXGI_FORMAT_R8G8B8A8_UNORM, 2, width, height, presentResources.RTVHeap.get());
 
     GDX12TextureDesc desc;
     desc.CreateSRV = false;
-    desc.DSVHeap = _primaryResources.DSVHeap.get();
+    desc.DSVHeap = presentResources.DSVHeap.get();
 
     desc.CreateDSV = true;
-    desc.DSVHeapIndex = _primaryResources.DSVHeap->GetAvailableIndex();
+    desc.DSVHeapIndex = presentResources.DSVHeap->GetAvailableIndex();
     desc.Format = desc.DSVDesc.Format = DXGI_FORMAT_D32_FLOAT;
     desc.Width = width;
     desc.Height = height;
@@ -872,107 +986,198 @@ void RenderModule::BuildBackBuffer()
     _RPcommonData.WindowHeight = height;
 }
 
-void RenderModule::ShareFences()
+bool RenderModule::InitializeDevices(bool useSecondaryGPU, bool useStreamline)
 {
-    HANDLE primaryhandle;
-    ThrowIfFailed(_primaryDevice->GetDevice()->CreateSharedHandle(
-        _primaryDevice->GetCommandQueue()->GetFence().Get(),
-        nullptr, GENERIC_ALL, nullptr, &primaryhandle));
-
-    ThrowIfFailed(_secondaryDevice->GetDevice()->OpenSharedHandle(
-        primaryhandle,
-        IID_PPV_ARGS(&_secondaryDevice->GetCommandQueue()->GetOtherFence())));
-
-    HANDLE secondaryhandle;
-    ThrowIfFailed(_secondaryDevice->GetDevice()->CreateSharedHandle(
-        _secondaryDevice->GetCommandQueue()->GetFence().Get(),
-        nullptr, GENERIC_ALL, nullptr, &secondaryhandle));
-
-    ThrowIfFailed(_primaryDevice->GetDevice()->OpenSharedHandle(
-        secondaryhandle,
-        IID_PPV_ARGS(&_primaryDevice->GetCommandQueue()->GetOtherFence())));
-}
-
-void RenderModule::ConfigureRenderPipeline()
-{
-    // Setup render passes you would like to execute
-    // Add in execution order
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12TextureClearPass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12GPUCullingPass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12OpaquePass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12WBOITTransparencyPass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12WBOITCompositionPass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12XeSSUpscalePass>());
-    _primaryRenderPassExecutionList.push_back(std::make_unique<GDX12OutputToScreenPass>());
-
-    SetupRenderPasses();
-
-    // Link inputs & outputs for each pass that needs it
-    GDX12RenderPass* clearPass = _primaryRenderPassExecutionList[0].get();
-    GDX12RenderPass* cullingPass = _primaryRenderPassExecutionList[1].get();
-    GDX12RenderPass* opaquePass = _primaryRenderPassExecutionList[2].get();
-    GDX12RenderPass* transparencyPass = _primaryRenderPassExecutionList[3].get();
-    GDX12RenderPass* compositionPass = _primaryRenderPassExecutionList[4].get();
-    GDX12RenderPass* upscalePass = _primaryRenderPassExecutionList[5].get();
-    GDX12RenderPass* outputPass = _primaryRenderPassExecutionList[6].get();
-
-    clearPass->SetInputs({ _backBuffer.get(), _depthStencil.get() });
-    cullingPass->SetInputs({});
-    opaquePass->SetInputs({});
-    transparencyPass->SetInputs({ opaquePass->GetOutput(2) });
-    compositionPass->SetInputs({ opaquePass->GetOutput(0), transparencyPass->GetOutput(0), transparencyPass->GetOutput(1) });
-    upscalePass->SetInputs({ opaquePass->GetOutput(2), opaquePass->GetOutput(1), compositionPass->GetOutput(0) });
-    outputPass->SetInputs({ upscalePass->GetOutput(0), _backBuffer.get()});
-
-    opaquePass->SetFlag(RENDER_PASS_FLAG_USE_DOWNSCALED_RESOLUTION, true);
-    transparencyPass->SetFlag(RENDER_PASS_FLAG_USE_DOWNSCALED_RESOLUTION, true);
-    compositionPass->SetFlag(RENDER_PASS_FLAG_USE_DOWNSCALED_RESOLUTION, true);
-
-    InitializeRenderPasses();
-}
-
-void RenderModule::SetupRenderPasses()
-{
-    for (auto& pass : _primaryRenderPassExecutionList)
+    ComPtr<IDXGIAdapter4> primaryAdapter;
+    ComPtr<IDXGIAdapter4> secondaryAdapter;
+    if (!_primaryDevice->IsInitialized() || (useSecondaryGPU && !_secondaryDevice->IsInitialized()))
     {
-        pass->Setup(&_primaryResources, &_secondaryResources, &_RPcommonData);
-        _primaryPipelineFlags |= pass->GetFlags();
-    }
-
-    for (auto& pass : _secondaryRenderPassExecutionList)
-    {
-        pass->Setup(&_secondaryResources, &_primaryResources, &_RPcommonData);
-        _secondaryPipelineFlags |= pass->GetFlags();
-    }
-}
-
-void RenderModule::InitializeRenderPasses()
-{
-    std::vector<GDX12RenderPass*> allRenderPasses;
-    for (auto& pass : _primaryRenderPassExecutionList)
-        allRenderPasses.push_back(pass.get());
-    for (auto& pass : _secondaryRenderPassExecutionList)
-        allRenderPasses.push_back(pass.get());
-    const int MAX_ITERATIONS = 100;
-    int iteration = 0;
-    while (!allRenderPasses.empty())
-    {
-        if (iteration > MAX_ITERATIONS)
+        const auto adapters = GDX12DeviceFactory::GetDeviceDescriptors();
+        if (adapters.empty()) { throw std::runtime_error("No compatible GPU is available."); }
+        primaryAdapter = adapters.front().Adapter;
+        DXGI_ADAPTER_DESC3 primaryDescription{};
+        ThrowIfFailed(primaryAdapter->GetDesc3(&primaryDescription));
+        const auto primaryLuid = _primaryDevice->IsInitialized() ? _primaryDevice->GetAdapterLuid() : primaryDescription.AdapterLuid;
+        if (useSecondaryGPU)
         {
-            OutputDebugStringA("ERROR: RenderPass linking failed after 100 attempts. This can be caused by wrong render pass inputs\n");
-            break;
-        }
-        for (auto it = allRenderPasses.begin(); it != allRenderPasses.end();)
-        {
-            GDX12RenderPass* renderPass = *it;
-            if (renderPass->ValidateInputs())
+            for (const auto& adapter : adapters)
             {
-                renderPass->Initialize();
-                it = allRenderPasses.erase(it);
+                DXGI_ADAPTER_DESC3 description{};
+                ThrowIfFailed(adapter.Adapter->GetDesc3(&description));
+                if (description.AdapterLuid.LowPart != primaryLuid.LowPart || description.AdapterLuid.HighPart != primaryLuid.HighPart)
+                {
+                    secondaryAdapter = adapter.Adapter;
+                    break;
+                }
             }
-            else { ++it; }
+            if (!secondaryAdapter) { return false; }
         }
-        iteration++;
+    }
+
+    if (useStreamline)
+    {
+        auto& sdk = GDX12StreamlineSDK::Get();
+        if (!sdk.Initialize()) { throw std::runtime_error("Unable to initialize Streamline."); }
+        if (_primaryDevice->IsInitialized()) { sdk.CreateProxyDevice(_primaryDevice->GetDevice(), true); }
+    }
+
+    InitializeDevice(DEVICE_ROLE_PRIMARY, primaryAdapter);
+    if (useSecondaryGPU) { InitializeDevice(DEVICE_ROLE_SECONDARY, secondaryAdapter); }
+    return true;
+}
+
+void RenderModule::InitializeDevice(EDeviceRole role, ComPtr<IDXGIAdapter4> adapter)
+{
+    auto& device = role == DEVICE_ROLE_PRIMARY ? _primaryDevice : _secondaryDevice;
+    auto& resources = role == DEVICE_ROLE_PRIMARY ? _primaryResources : _secondaryResources;
+    if (device->IsInitialized()) { return; }
+    try
+    {
+        auto newResources = std::make_unique<GDX12DeviceResources>();
+        device->Role = role;
+        ThrowIfFailed(device->Initialize(adapter));
+        newResources->Initialize(device.get());
+        resources = std::move(newResources);
+    }
+    catch (...)
+    {
+        device = std::make_unique<GDX12Device>();
+        throw;
+    }
+}
+
+void RenderModule::CompileFrameGraph(FrameGraph& graph, bool& resourcesChanged)
+{
+    std::optional<EDeviceRole> presentRole;
+    for (const auto& [id, node] : graph.GetDefinition().Nodes)
+    {
+        for (const auto& [pin, port] : node.Description.Outputs)
+        {
+            if (!HasUsage(port.Usages, ResourceUsage::Present)) { continue; }
+            if (presentRole && *presentRole != node.DeviceRole)
+            { throw std::invalid_argument("ERROR: All presentation passes must use the same GPU as the swap chain."); }
+            presentRole = node.DeviceRole;
+        }
+    }
+    if (!presentRole) { throw std::invalid_argument("ERROR: Given Render pipeline has no presentation pass. Add GDX12OutputToScreenPass to the pipeline."); }
+
+    const auto shadowPasses = graph.GetPassNodes<GDX12ShadowMapPass>();
+    UINT directionalResolution = ShadowMapSystem::DefaultDirectionalLightShadowMapResolution;
+    UINT pointSpotResolution = ShadowMapSystem::DefaultPointSpotLightShadowMapResolution;
+    if (!shadowPasses.empty())
+    {
+        directionalResolution = shadowPasses.front().GetParameter<UINT>("DirectionalLightShadowMapResolution");
+        pointSpotResolution = shadowPasses.front().GetParameter<UINT>("PointSpotLightShadowMapResolution");
+        GDX12ShadowMapPass::ValidateShadowMapResolutions(directionalResolution, pointSpotResolution);
+        for (const auto& pass : shadowPasses)
+        {
+            if (pass.GetParameter<UINT>("DirectionalLightShadowMapResolution") != directionalResolution ||
+                pass.GetParameter<UINT>("PointSpotLightShadowMapResolution") != pointSpotResolution)
+                throw std::invalid_argument("ERROR: All Shadow Map passes must use the same resolutions because they share ShadowMapSystem projections.");
+        }
+    }
+
+    graph.ValidateDeviceRequirements();
+    if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    resourcesChanged = true;
+    const auto primaryFlags = graph.GetDevicePassFlags(DEVICE_ROLE_PRIMARY);
+    const auto secondaryFlags = graph.GetDevicePassFlags(DEVICE_ROLE_SECONDARY);
+    const bool dualGPUMode = graph.UsesDevice(DEVICE_ROLE_SECONDARY);
+
+    auto& presentResources = GetDeviceResources(*presentRole);
+    if (!_backBuffer || _backBuffer->GetCurrentBuffer()->GetDevice() != presentResources.Device)
+    {
+        _frameGraph.reset();
+        _backBuffer.reset();
+        BuildBackBuffer(presentResources);
+    }
+
+    UploadSceneResources(*_primaryResources, primaryFlags);
+    if (dualGPUMode) { UploadSceneResources(*_secondaryResources, secondaryFlags); }
+    graph.SetDeviceResources(_primaryResources.get(), dualGPUMode ? _secondaryResources.get() : nullptr, &_RPcommonData);
+
+    _shadowSystem.DirectionalLightShadowMapResolution = directionalResolution;
+    _shadowSystem.PointSpotLightShadowMapResolution = pointSpotResolution;
+    _frameGraph = graph.Compile();
+    if (!(primaryFlags & RENDER_PASS_FLAG_USE_RAYTRACING)) { _primaryResources->RayTracingScene.reset(); }
+    if (!(secondaryFlags & RENDER_PASS_FLAG_USE_RAYTRACING)) { _secondaryResources->RayTracingScene.reset(); }
+    MarkSceneDataDirty();
+}
+
+void RenderModule::ResizeSceneBuffers(GDX12DeviceResources& resources, uint32_t flags)
+{
+    auto grow = [](auto& buffer, uint32_t count)
+    {
+        if (buffer->GetElementCount() >= count) { return false; }
+        buffer->Resize(count);
+        return true;
+    };
+    for (auto& frame : resources.FrameConstants)
+    {
+        if (flags & RENDER_PASS_FLAG_USE_MATERIALS)
+        { grow(frame->MaterialCache, static_cast<uint32_t>(_materials.size())); }
+        if (flags & RENDER_PASS_FLAG_USE_CAMERAS) { grow(frame->CameraCB, _cameraCount); }
+        if (flags & RENDER_PASS_FLAG_USE_INSTANCES)
+        {
+            grow(frame->TransformCache, _transformCount);
+            grow(frame->InstanceCache, _instanceCount);
+        }
+    }
+    if (flags & RENDER_PASS_FLAG_USE_INSTANCES)
+    {
+        const UINT oldCount = resources.IndirectCommandsCache->GetElementCount();
+        const bool commandsResized = grow(resources.IndirectCommandsCache, _instanceCount);
+        for (UINT i = oldCount; i < _instanceCount; ++i)
+            resources.IndirectCommandsCache->CopyData(i, GDX12IndirectDrawArgs{});
+        if (commandsResized && _frameGraph) { _frameGraph->RequestFrameSlotResourcesRebuild(); }
+    }
+}
+
+void RenderModule::UploadSceneResources(GDX12DeviceResources& resources, uint32_t flags)
+{
+    ResizeSceneBuffers(resources, flags);
+    if (flags & RENDER_PASS_FLAG_USE_GEOMETRY)
+    {
+        for (const auto handle : _meshUploadOrder)
+        {
+            if (!resources.GeometryBuffer->_meshCache.count(handle.GetValue()))
+            { resources.GeometryBuffer->AddMesh(_meshes.at(handle.GetValue()), handle); }
+        }
+    }
+    // Populate existing meshes when this adapter becomes an instance consumer.
+    if ((flags & RENDER_PASS_FLAG_USE_INSTANCES) && !PipelineHasFlag(resources.Device->Role, RENDER_PASS_FLAG_USE_INSTANCES))
+    {
+        for (const auto& [world, subscriptions] : _worldSubscriptions)
+        {
+            world->GetECS().ForEach<StaticMeshRenderComponent>([&](Entity, const StaticMeshRenderComponent& mesh)
+            {
+                resources.SetMeshDrawCommands(mesh._CBufferIndices, resources.GeometryBuffer->GetGPUMeshByHandle(mesh._boundMeshHandler));
+            });
+        }
+    }
+    if (flags & RENDER_PASS_FLAG_USE_MATERIALS)
+    {
+        for (auto& entry : _textures)
+        {
+            auto& texture = *entry.second;
+            auto*& gpuTexture = resources.Device == _primaryDevice.get()
+                ? texture.PrimaryDeviceTexture : texture.SecondaryDeviceTexture;
+            if (!gpuTexture) { gpuTexture = CreateDX12Texture(entry.first, &resources, &texture.Source, texture.Source.GetType()); }
+        }
+    }
+}
+
+void RenderModule::MarkSceneDataDirty()
+{
+    for (auto& material : _materials) { material.second->DirtyFlag = true; }
+    for (auto& [world, transforms] : _transformGPUData)
+        for (auto& [entity, transform] : transforms) { transform.NumFramesDirty = GetFrameSlotCount(); }
+    for (const auto& subscription : _worldSubscriptions)
+    {
+        auto& ecs = subscription.first->GetECS();
+        ecs.ForEach<CameraComponent>([](Entity, CameraComponent& camera) { camera.DirtyFlag = true; });
+        ecs.ForEach<LightComponent>([](Entity, LightComponent& light) { light.DirtyFlag = true; });
+        ecs.ForEach<StaticMeshRenderComponent>([](Entity, StaticMeshRenderComponent& renderer) { renderer.DirtyFlag = true; });
     }
 }
 
@@ -1063,5 +1268,5 @@ bool RenderModule::ShouldTick()
 
 bool RenderModule::ShouldRender()
 {
-    return true;
+    return _frameGraph && !_renderingSuspended && _RPcommonData.ActiveCameraCBufferIndex != UINT(-1);
 }
