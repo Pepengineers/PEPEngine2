@@ -88,7 +88,7 @@ class BistroBenchmark
     static constexpr std::array Techniques{
         L"Render.AO.AsyncCompute", L"Render.Sky.AsyncCompute", L"Render.LightGrid.AsyncCompute", L"Render.Particles.AsyncCompute",
         L"Render.Water.AsyncCompute", L"Render.CloudPicture.AsyncCompute"};
-    static constexpr double Budget = 600, FinishReserve = 4;
+    static constexpr double FinishReserve = 4;
     static constexpr unsigned Cases = 1u << Techniques.size();
     inline static AutoConsoleVariable<float> FlightSeconds{L"App.Benchmark.FlightSeconds", 100.f,
         L"Flight duration excluding warmup, including the painting stops.",
@@ -142,6 +142,22 @@ public:
         L"Skip automatic Bistro queue tuning at Release startup.", EConsoleVariableFlags::IniOnly};
     inline static AutoConsoleVariable<float> PlacementBudgetSeconds{L"App.Benchmark.PlacementBudgetSeconds", 600.f,
         L"Profile search budget in seconds per eligible physical GPU, including the scene GPU.",
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
+
+    inline static AutoConsoleVariable<float> ComparisonBudgetSeconds{L"App.Benchmark.ComparisonBudgetSeconds", 300.f,
+        L"Upscaler comparison budget in seconds per eligible physical GPU.",
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
+
+    inline static AutoConsoleVariable<float> AsyncSearchBudgetSeconds{L"App.Benchmark.AsyncSearchBudgetSeconds", 600.f,
+        L"Total time budget in seconds for timed async queue search.",
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
+
+    inline static AutoConsoleVariable<float> PrimaryProbeSeconds{L"App.Benchmark.PrimaryProbeSeconds", 1.5f,
+        L"Measured seconds in each primary route window, limited to its route section.",
+        EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
+
+    inline static AutoConsoleVariable<float> SupplementalProbeSeconds{L"App.Benchmark.SupplementalProbeSeconds", 2.f,
+        L"Measured seconds in each supplemental route window, limited to its route section.",
         EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
 
     inline static AutoConsoleVariable<float> WarmupSeconds{L"App.Benchmark.WarmupSeconds", 3.f,
@@ -210,7 +226,7 @@ private:
 
     static double Seconds(Clock::time_point begin, Clock::time_point end);
     static double SecondsSince(Clock::time_point begin) { return Seconds(begin, Clock::now()); }
-    double Remaining() const { return Budget - SecondsSince(_started); }
+    double Remaining() const { return _asyncSearchBudget - SecondsSince(_started); }
     bool TimedSearch() const { return _search && _stage != Stage::Exhaustive; }
     double LegWarmup() const { return _warmup + _window.AdditionalWarmup; }
     bool Measuring() const { return _elapsed >= LegWarmup() + _window.Begin - _preroll; }
@@ -267,7 +283,7 @@ private:
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
-    double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + 2) + 3 + _placementSetupReserve; }
+    double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
     static constexpr double SdkCheckCost = 2.;
 
@@ -384,7 +400,7 @@ private:
     std::vector<BistroBenchmarkData::Frame> _frames;
     std::string _message;
     BistroBenchmarkData::RunMode _runMode = BistroBenchmarkData::RunMode::Manual;
-    double _warmup = 3;
+    double _warmup = 3, _asyncSearchBudget = 0;
     float _paintingHold = 5;
     bool _multiGPU = false;
     bool _inspectorWasVisible = false;
@@ -401,7 +417,7 @@ private:
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     double _remoteModeBudget = 0, _remoteBudget = 0;
     double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
-    static constexpr double ComparisonBudgetPerGpu = 300;
+    double _comparisonBudgetPerGpu = 0, _maxProbeSeconds = 0;
     struct ComparisonBudget
     {
         Clock::time_point Started{};

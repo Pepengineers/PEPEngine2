@@ -145,7 +145,8 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             else existing->second = value;
         }
         _stageBaseSeconds = PlacementBudgetSeconds.GetValue();
-        const double total = _stageBaseSeconds * _placementStages.size() + ComparisonBudgetPerGpu * _comparisonBudgets.size();
+        _comparisonBudgetPerGpu = ComparisonBudgetSeconds.GetValue();
+        const double total = _stageBaseSeconds * _placementStages.size() + _comparisonBudgetPerGpu * _comparisonBudgets.size();
         _placementDeadline = _started + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(total - FinishReserve));
         _phaseStarted = _started;
         _phaseDeadline = std::min(_placementDeadline, _started + std::chrono::ceil<Clock::duration>(
@@ -1221,12 +1222,12 @@ void BistroBenchmark::WritePlacementBudget()
 {
     const auto base = _stageBaseSeconds * _placementStages.size();
     _journal.Config("BaseBudgetSeconds", RunJournal::Number(base));
-    const auto extra = ComparisonBudgetPerGpu * _comparisonBudgets.size();
-    _journal.Config("ReconstructionBudgetPerGpuSeconds", RunJournal::Number(ComparisonBudgetPerGpu));
+    const auto extra = _comparisonBudgetPerGpu * _comparisonBudgets.size();
+    _journal.Config("ReconstructionBudgetPerGpuSeconds", RunJournal::Number(_comparisonBudgetPerGpu));
     _journal.Config("ReconstructionBudgetSeconds", RunJournal::Number(extra));
     _journal.Config("BudgetSeconds", RunJournal::Number(base + extra));
     for (const auto& [owner, entry] : _comparisonBudgets)
-        _journal.Config("ReconstructionOwner." + std::to_string(owner) + ".AllocatedSeconds", RunJournal::Number(ComparisonBudgetPerGpu));
+        _journal.Config("ReconstructionOwner." + std::to_string(owner) + ".AllocatedSeconds", RunJournal::Number(_comparisonBudgetPerGpu));
 }
 
 void BistroBenchmark::ReleaseComparisonBudget(int owner)
@@ -1234,7 +1235,7 @@ void BistroBenchmark::ReleaseComparisonBudget(int owner)
     auto& entry = _comparisonBudgets.at(owner);
     if (std::exchange(entry.Released, true)) return;
     const auto prefix = "ReconstructionOwner." + std::to_string(owner) + ".";
-    const double remaining = std::clamp(ComparisonBudgetPerGpu - entry.Spent, 0., ComparisonBudgetPerGpu);
+    const double remaining = std::clamp(_comparisonBudgetPerGpu - entry.Spent, 0., _comparisonBudgetPerGpu);
     _releasedComparisonSeconds += remaining;
     _journal.Config(prefix + "SpentSeconds", RunJournal::Number(entry.Spent));
     _journal.Config(prefix + "UnusedSeconds", RunJournal::Number(remaining));
@@ -1296,7 +1297,7 @@ void BistroBenchmark::SettlePlacementComparison(bool interrupted)
         {
             const auto prefix = "ReconstructionOwner." + std::to_string(owner) + ".";
             _journal.Config(prefix + "SpentSeconds", RunJournal::Number(entry.Spent));
-            _journal.Config(prefix + "UnusedSeconds", RunJournal::Number((std::max)(0., ComparisonBudgetPerGpu - entry.Spent)));
+            _journal.Config(prefix + "UnusedSeconds", RunJournal::Number((std::max)(0., _comparisonBudgetPerGpu - entry.Spent)));
         }
 }
 
@@ -1343,7 +1344,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         {
             _comparisonBudgets.at(_placementSearch.ImageOwner()).Started = now;
             _comparisonDeadline = std::min(_placementDeadline,
-                now + std::chrono::seconds(int(ComparisonBudgetPerGpu)));
+                now + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(_comparisonBudgetPerGpu)));
         }
         const auto remaining = Seconds(now, _comparisonDeadline);
         if (auto trial = _placementSearch.NextComparisonTrial(_journal, remaining >= probeAndFull, remaining >= fullCost))

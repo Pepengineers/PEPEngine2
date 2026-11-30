@@ -648,22 +648,26 @@ void BistroBenchmark::SetWindows()
         begin = std::clamp(anchor, begin, std::max(begin, end - length));
         return Window{begin, begin + length, weight};
     };
+    const double primarySeconds = PrimaryProbeSeconds.GetValue();
+    const double supplementalSeconds = SupplementalProbeSeconds.GetValue();
+    _maxProbeSeconds = 0;
     _windows = {{
-        window(blue, green, blue + _route->Blue.At(3), 1.5, green),
-        window(green, yellow, green + _route->Green.At(4), 1.5, entry - green),
-        window(entry, clouds, yellow + _route->Yellow.At(7), 1.5, clouds - entry),
-        window(clouds, std::min(returnFlight, std::max(paintingEnd, clouds + 1.5)), clouds + .5, 1.5, Duration() - clouds),
+        window(blue, green, blue + _route->Blue.At(3), primarySeconds, green),
+        window(green, yellow, green + _route->Green.At(4), primarySeconds, entry - green),
+        window(entry, clouds, yellow + _route->Yellow.At(7), primarySeconds, clouds - entry),
+        window(clouds, std::min(returnFlight, std::max(paintingEnd, clouds + primarySeconds)), clouds + .5, primarySeconds, Duration() - clouds),
     }};
     _extraWindows = {{
-        window(blue, green, blue + _route->Blue.At(10), 2., _windows[0].Weight),
-        window(green, yellow, green + _route->Green.At(13), 2., _windows[1].Weight),
-        window(entry, clouds, entry, 2., _windows[2].Weight),
-        window(paintingEnd, returnFlight, yellow + _route->Yellow.At(16) + 1., 2., _windows[3].Weight),
+        window(blue, green, blue + _route->Blue.At(10), supplementalSeconds, _windows[0].Weight),
+        window(green, yellow, green + _route->Green.At(13), supplementalSeconds, _windows[1].Weight),
+        window(entry, clouds, entry, supplementalSeconds, _windows[2].Weight),
+        window(paintingEnd, returnFlight, yellow + _route->Yellow.At(16) + 1., supplementalSeconds, _windows[3].Weight),
     }};
     for (size_t i = 0; i < _placementWindows.size(); ++i)
     {
         const bool primary = i < _windows.size();
         auto& range = primary ? _windows[i] : _extraWindows[i - _windows.size()];
+        _maxProbeSeconds = std::max(_maxProbeSeconds, range.End - range.Begin);
         range.Role = primary ? WindowRole::Primary : WindowRole::Supplemental;
         range.Id = i;
         _placementWindows[i] = {range, {}};
@@ -796,6 +800,7 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     _trialPending = false;
     _userMask = CurrentMask(console);
     _mask = _search ? 0 : _userMask;
+    _asyncSearchBudget = AsyncSearchBudgetSeconds.GetValue();
     _warmup = WarmupSeconds.GetValue();
     _paintingHold = PaintingHoldSeconds.GetValue();
     SetFlightDuration(FlightSeconds.GetValue());
@@ -846,7 +851,7 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     _journal.Config("Mode", action == Action::Exhaustive ? "exhaustive_search" :
         action == Action::Automatic ? "automatic_search" : _search ? "manual_search" :
         action == Action::PlacementRun ? "manual_placement" : _multiGPU ? "multi_gpu_profiles" : "single_gpu_profiles");
-    if (TimedSearch()) Report("BudgetSeconds", Budget);
+    if (TimedSearch()) Report("BudgetSeconds", _asyncSearchBudget);
     _journal.Config("RouteVersion", "1");
     _journal.Config("RouteSeconds", RunJournal::Number(Duration()));
     _journal.Config("WarmupSeconds", RunJournal::Number(_warmup));
