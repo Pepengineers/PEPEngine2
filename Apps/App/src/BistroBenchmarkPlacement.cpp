@@ -1318,6 +1318,13 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
     {
         BeginPlacementTrial(world, console, pipeline, std::move(trial));
     };
+    const auto stageRemaining = Seconds(now, _phaseDeadline);
+    if (!_imageOwnerActive && !_placementSearch.Comparing() && stageRemaining >= fullCost)
+        if (auto restored = _placementSearch.RestorePerformanceTechnique(stageRemaining >= probeAndFull))
+        {
+            start(std::move(*restored));
+            return;
+        }
     if (_placementStage != 0 && _placementStage + 1 < _placementStages.size() && _placementSearch.StageWon())
     {
         if (_comparisonDeadline != Clock::time_point{}) SettlePlacementComparison();

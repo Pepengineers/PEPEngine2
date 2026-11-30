@@ -20,6 +20,10 @@ constexpr Provider NativeProviders[]{Provider::TAA, Provider::DLSS, Provider::FS
 constexpr Preset ImageOrder[]{Preset::UltraPerformance, Preset::Performance, Preset::Balanced,
     Preset::Quality, Preset::UltraQuality, Preset::UltraQualityPlus};
 
+constexpr std::pair<size_t, size_t> TechniqueOwners[]{
+    {0, AO}, {2, Wind}, {3, 2}, {WaterQuality, Water}, {5, Clouds}, {10, 6}, {10, 7},
+    {13, HUD}, {16, 5}, {SunShadowQuality, SunShadow}};
+
 template<size_t Field = 0, class... Values>
 const char* RankCriterion(const std::tuple<Values...>& a, const std::tuple<Values...>& b,
     const std::array<const char*, sizeof...(Values)>& names)
@@ -412,6 +416,54 @@ bool Search::StageWon() const
 {
     const auto selection = SelectStage();
     return selection.Transfer && selection.Leader == selection.Transfer;
+}
+
+std::optional<Trial> Search::RestorePerformanceTechnique(bool canProbe)
+{
+    if (_profile != Performance || !_stageAnchor || !MatchingControl(*_stageAnchor)) return {};
+    const auto& leader = *SelectStage().Leader;
+    if (leader.Fps < Threshold[Performance]) return {};
+
+    for (size_t i = 0; i < leader.Settings.Levels.size(); ++i)
+    {
+        if (leader.Settings.Levels[i] != Off) continue;
+        auto restored = leader.Settings;
+        restored.Levels[i] = _minimum.Levels[i];
+        const auto tryLayout = [&](Config candidate) -> std::optional<Trial>
+        {
+            candidate = Canonical(std::move(candidate));
+            if (!UsesStagePeer(candidate) || !PreservesStageAssignments(candidate) || !SupportsImage(candidate)) return {};
+            if (const auto* probe = QualityShort(candidate); probe && !probe->Reused)
+            {
+                if (probe->Activity[i] && probe->CommonPlacementsConsumed &&
+                    GateFps(*probe) >= Threshold[Performance] && !FullRouteCovered(*probe))
+                    return Confirm(*probe);
+                return {};
+            }
+            if (!canProbe || _failedProbes.count(candidate) || !_dispatched.insert(candidate).second) return {};
+            _scheduled.insert(candidate);
+            auto trial = Make(candidate, "restore " + std::string(_techniques[i].Pass) + " / trial " +
+                std::to_string(leader.Id), false);
+            trial.RequireLive = true;
+            trial.SourceTrial = leader.Id;
+            trial.SourcePass = leader.PassId;
+            EstimateTransfers(trial);
+            if (!trial.TransferDeferred) return trial;
+            _deferredTransfers.push_back(std::move(trial));
+            return {};
+        };
+        auto onPeer = restored;
+        for (const auto [technique, owner] : TechniqueOwners)
+            if (technique == i) onPeer.Owners[owner] = _stagePeer;
+        if (i == ProbeQuality)
+            std::fill_n(onPeer.Owners.begin() + FirstProbe, restored.Levels[i], _stagePeer);
+        if (i == LocalShadowQuality)
+            std::fill(onPeer.Owners.begin() + _firstLocalShadow, onPeer.Owners.end(), _stagePeer);
+        if (!(onPeer == restored))
+            if (auto trial = tryLayout(std::move(onPeer))) return trial;
+        if (auto trial = tryLayout(std::move(restored))) return trial;
+    }
+    return {};
 }
 
 const Result* Search::MatchingControl(const Result& full) const
@@ -2169,9 +2221,10 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
         }
         case PerformanceStage::RemovalResults:
         {
+            const auto* base = PerformanceMeasure(progress.Anchor, true);
             const Result* best = nullptr;
             for (const auto& candidate : progress.Alternatives)
-                if (const auto* result = PerformanceMeasure(candidate); result &&
+                if (const auto* result = PerformanceMeasure(candidate); base && result && result->Fps > base->Fps &&
                     (!best || Better(*result, *best, false, true))) best = result;
             if (!best) { progress.Stage = PerformanceStage::Done; break; }
             progress.Anchor = best->Settings;
@@ -2274,6 +2327,7 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
                     journal.TrialField(result->Id, "QualityTrade.ComparedTrial", std::to_string(base.Id));
                     journal.TrialField(result->Id, "QualityTrade.DeficitMs", BistroBenchmarkData::RunJournal::Number(deficit));
                     journal.TrialField(result->Id, "QualityTrade.SavedMeanMs", BistroBenchmarkData::RunJournal::Number(gain));
+                    if (gain <= 0) continue;
                     const bool covers = passes(result) && gain >= progress.RemainingDeficit;
                     if (covers ? (!covered || Better(*result, *best, false, true)) :
                         (!covered && (!best || gain > bestSaving)))
@@ -2283,7 +2337,7 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
                         covered = covers;
                     }
                 }
-            if (best && !covered && !progress.DeepReduction)
+            if (!covered && !progress.DeepReduction)
             {
                 progress.DeepReduction = true;
                 progress.Stage = PerformanceStage::Reduce;
@@ -2298,7 +2352,10 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
             }
             else
             {
-                progress.Quality = best ? best->Settings : progress.Anchor;
+                if (best) progress.Quality = best->Settings;
+                else if (const auto* anchor = PerformanceMeasure(progress.Anchor, true);
+                    passes(anchor) && anchor->Fps > base.Fps)
+                    progress.Quality = progress.Anchor;
                 progress.Stage = PerformanceStage::NeighborHigh;
             }
             break;
@@ -2319,8 +2376,30 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
         }
         case PerformanceStage::Improve:
             ImprovePerformance(progress.Quality);
-            progress.Stage = PerformanceStage::Done;
+            progress.Stage = PerformanceStage::ImprovementResults;
             break;
+        case PerformanceStage::ImprovementResults:
+        {
+            const auto* best = PerformanceMeasure(progress.Quality, true);
+            for (const auto& candidate : progress.Alternatives)
+                if (const auto* result = PerformanceMeasure(candidate); passes(result) && best &&
+                    Better(*result, *best, false, true))
+                {
+                    const auto* full = QualityFull(candidate, result);
+                    if (!full || full->Fps >= Threshold[Performance]) best = result;
+                }
+            if (best && !(best->Settings == progress.Quality))
+            {
+                progress.Quality = best->Settings;
+                progress.Stage = PerformanceStage::Improve;
+            }
+            else
+            {
+                if (passes(best)) ScheduleReflectionVariants(progress.Quality, "reflection options at the chosen internal size");
+                progress.Stage = PerformanceStage::Done;
+            }
+            break;
+        }
         case PerformanceStage::Done:
             return;
         }
@@ -2329,16 +2408,24 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
 
 void Search::ImprovePerformance(const Config& settings)
 {
+    _performance.Alternatives.clear();
     const auto* measured = PerformanceMeasure(settings, true);
     if (!measured || GateFps(*measured) < Threshold[Performance]) return;
-    for (size_t i = 0; i < settings.Levels.size(); ++i)
-        if (measured->Activity[i] && settings.Levels[i] == High && QualityValue(i, Epic) != QualityValue(i, High))
+    // Recover lost quality before spending the remaining probes on Epic upgrades.
+    for (const auto current : {Off, Low, Medium, High})
+        for (size_t i = 0; i < settings.Levels.size(); ++i)
         {
+            if (settings.Levels[i] != current || (current == Off ? !_available[i] : !measured->Activity[i])) continue;
             auto next = settings;
-            next.Levels[i] = Epic;
-            Schedule(next, "raise " + std::string(_techniques[i].Pass) + " to Epic at the chosen internal size");
+            int level = current == Off ? int(_minimum.Levels[i]) : int(current) + 1;
+            while (level <= Epic && current != Off && (QualityValue(i, Level(level)) < 0 ||
+                QualityValue(i, Level(level)) == QualityValue(i, current))) ++level;
+            if (level > Epic) continue;
+            next.Levels[i] = Level(level);
+            next = Canonical(std::move(next));
+            _performance.Alternatives.push_back(next);
+            Schedule(next, "raise " + std::string(_techniques[i].Pass) + " at the chosen internal size");
         }
-    ScheduleReflectionVariants(settings, "reflection options at the chosen internal size");
 }
 
 Config Search::EffectiveSettings(Config config) const
@@ -2354,8 +2441,7 @@ Config Search::EffectiveSettings(Config config) const
 Config Search::Canonical(Config config) const
 {
     config = EffectiveSettings(std::move(config));
-    for (const auto [technique, owner] : {std::pair<size_t, size_t>{0, AO}, {2, Wind}, {3, 2},
-            {4, 3}, {5, Clouds}, {10, 6}, {10, 7}, {13, HUD}, {16, 5}, {17, SunShadow}})
+    for (const auto [technique, owner] : TechniqueOwners)
         if (config.Levels[technique] == Off) config.Owners[owner] = -1;
     if (config.Owners[AO] >= 0)
     {

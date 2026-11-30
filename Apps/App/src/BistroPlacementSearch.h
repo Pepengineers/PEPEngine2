@@ -293,6 +293,7 @@ public:
     bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
+    std::optional<Trial> RestorePerformanceTechnique(bool canProbe);
     bool CanReuseWinningControl() const;
     const Result* StageChallenger() const;
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
@@ -324,7 +325,7 @@ private:
     };
 
     enum class PerformanceStage { Lower, Remove, RemovalResults, Raise, Refine, High, Reduce,
-        ReductionResults, NeighborHigh, Improve, Done };
+        ReductionResults, NeighborHigh, Improve, ImprovementResults, Done };
 
     struct PerformanceProgress
     {
