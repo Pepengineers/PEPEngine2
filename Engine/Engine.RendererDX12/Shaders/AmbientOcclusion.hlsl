@@ -3,7 +3,7 @@
 #define XE_GTAO_FP32_DEPTHS
 #define XE_GTAO_USE_DEFAULT_CONSTANTS 0
 #define VA_SATURATE saturate
-#include "../../../External/External.Libraries/XeGTAO/XeGTAO.hlsli"
+#include "../XeGTAO/XeGTAO.hlsli"
 
 cbuffer DispatchParameters : register(b0)
 {

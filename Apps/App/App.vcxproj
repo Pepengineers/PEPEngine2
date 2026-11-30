@@ -64,7 +64,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
-      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Apps\App\Shaders\\)";_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Shaders\App\\)";_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>Engine.Core.lib;Engine.RendererDX12.lib;Engine.UI.lib;App.Base.lib;External.Libraries.lib;dxcompiler.lib;dxil.lib;WinPixEventRuntime.lib;winsqlite3.lib;assimp-vc143-mtd.lib;DirectXTK12.lib;DirectXTex.lib;amd_fidelityfx_loader_dx12.lib;libxess.lib;dstorage.lib;DirectXMesh.lib;AkSoundEngine.lib;AkMemoryMgr.lib;AkStreamMgr.lib;CommunicationCentral.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -74,7 +74,7 @@
     <ClCompile>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Apps\App\Shaders\\)";NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Shaders\App\\)";NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>Engine.Core.lib;Engine.RendererDX12.lib;Engine.UI.lib;App.Base.lib;External.Libraries.lib;dxcompiler.lib;dxil.lib;WinPixEventRuntime.lib;winsqlite3.lib;assimp-vc143-mt.lib;DirectXTK12.lib;DirectXTex.lib;amd_fidelityfx_loader_dx12.lib;libxess.lib;dstorage.lib;DirectXMesh.lib;AkSoundEngine.lib;AkMemoryMgr.lib;AkStreamMgr.lib;CommunicationCentral.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -234,16 +234,15 @@
   </Target>
   <Target Name="CopyGameContent" AfterTargets="Build">
     <ItemGroup>
-      <GameContent Include="$(PEPRepoRoot)Assets\**\*;
-                            $(PEPRepoRoot)Worlds\*.world;$(PEPRepoRoot)Scenes\*.yaml;
-                            $(ProjectDir)Shaders\**\*.hlsl;$(ProjectDir)Shaders\**\*.hlsli;
-                            $(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsl;$(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsli;
-                            $(PEPExternalRoot)XeGTAO\XeGTAO.h;$(PEPExternalRoot)XeGTAO\XeGTAO.hlsli;$(PEPRepoRoot)External\Particles\ffx_parallelsort.h" />
-      <GameContent Update="@(GameContent)">
-        <PackagePath>$([MSBuild]::MakeRelative('$(PEPRepoRoot)', '%(FullPath)'))</PackagePath>
-      </GameContent>
+      <GameContent Include="$(PEPRepoRoot)Assets\**\*" Folder="Assets" />
+      <GameContent Include="$(PEPRepoRoot)Scenes\*.yaml" Folder="Assets\Scenes" />
+      <GameContent Include="$(PEPRepoRoot)Worlds\*.world" Folder="Assets\Worlds" />
+      <GameContent Include="$(ProjectDir)Shaders\**\*.hlsl;$(ProjectDir)Shaders\**\*.hlsli" Folder="Shaders\App" />
+      <GameContent Include="$(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsl;$(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsli" Folder="Shaders\RendererDX12" />
+      <GameContent Include="$(PEPExternalRoot)XeGTAO\XeGTAO.h;$(PEPExternalRoot)XeGTAO\XeGTAO.hlsli" Folder="Shaders\XeGTAO" />
+      <GameContent Include="$(PEPRepoRoot)External\Particles\ffx_parallelsort.h" Folder="Shaders\ParallelSort" />
     </ItemGroup>
-    <Copy SourceFiles="@(GameContent)" DestinationFiles="@(GameContent->'$(TargetDir)%(PackagePath)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(GameContent)" DestinationFiles="@(GameContent->'$(TargetDir)%(Folder)\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CopyEngineConfiguration" AfterTargets="Build">
     <MakeDir Directories="$(TargetDir)Config" />

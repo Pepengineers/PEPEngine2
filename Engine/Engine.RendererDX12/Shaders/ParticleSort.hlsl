@@ -46,7 +46,7 @@ void FfxStoreScanDest(uint index, uint value)
 }
 uint FfxLoadScanScratch(uint index) { return Reduced[index]; }
 
-#include "../../../External/Particles/ffx_parallelsort.h"
+#include "../ParallelSort/ffx_parallelsort.h"
 
 [numthreads(128, 1, 1)]
 void Count(uint lane : SV_GroupIndex, uint group : SV_GroupID)

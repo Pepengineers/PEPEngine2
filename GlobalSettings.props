@@ -19,7 +19,7 @@
           ASSETS_FOLDER=LR"(Assets\\)";
           TEXTURES_FOLDER=LR"(Assets\Textures\\)";
           MODELS_FOLDER=LR"(Assets\Models\\)";
-          SHADERS_FOLDER=LR"(Engine\Engine.RendererDX12\Shaders\\)";
+          SHADERS_FOLDER=LR"(Shaders\RendererDX12\\)";
           %(PreprocessorDefinitions)
       </PreprocessorDefinitions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>

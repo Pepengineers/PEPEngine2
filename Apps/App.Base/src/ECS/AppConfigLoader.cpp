@@ -44,6 +44,15 @@ namespace
         return value;
     }
 
+    std::string ResolveAssetPath(const std::string& value)
+    {
+        const auto path = std::filesystem::u8path(value);
+        if (value.empty() || path.is_absolute() || std::filesystem::exists(path))
+            return value;
+        const auto packaged = std::filesystem::path(ASSETS_FOLDER) / path;
+        return std::filesystem::is_regular_file(packaged) ? packaged.u8string() : value;
+    }
+
     int ReadInt(const ryml::NodeRef& node, const char* name, int defaultValue = 0)
     {
         if (!HasChild(node, name))
@@ -90,7 +99,7 @@ AppConfig AppConfigLoader::LoadAppConfig(const std::string& path)
     AppConfig config;
     config.Name = ReadString(appNode, "Name");
     config.Type = ReadString(appNode, "Type");
-    config.StartScene = ReadString(appNode, "StartScene");
+    config.StartScene = ResolveAssetPath(ReadString(appNode, "StartScene"));
 
     if (HasChild(appNode, "SystemsBanlist"))
     {
@@ -130,7 +139,7 @@ SceneConfig AppConfigLoader::LoadSceneConfig(const std::string& path)
         {
             SceneWorldConfig worldConfig;
             worldConfig.Name = ReadString(worldNode, "Name");
-            worldConfig.Path = ReadString(worldNode, "Path");
+            worldConfig.Path = ResolveAssetPath(ReadString(worldNode, "Path"));
 
             config.Worlds.push_back(worldConfig);
         }
