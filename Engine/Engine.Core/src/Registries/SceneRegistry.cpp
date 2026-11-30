@@ -18,7 +18,7 @@ namespace Engine::Core
 			return path.lexically_normal();
 		}
 
-		std::filesystem::path resolvedPath = MODELS_FOLDER;
+		std::filesystem::path resolvedPath = std::filesystem::absolute(MODELS_FOLDER);
 		resolvedPath /= path;
 		return resolvedPath.lexically_normal();
 	}

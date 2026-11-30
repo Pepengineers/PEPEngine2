@@ -22,7 +22,7 @@ namespace Engine::Core
 
 		std::filesystem::path ResolveFromAssetsRoot(const std::filesystem::path& path)
 		{
-			std::filesystem::path resolvedPath = ASSETS_FOLDER;
+			std::filesystem::path resolvedPath = std::filesystem::absolute(ASSETS_FOLDER);
 
 			bool isFirstComponent = true;
 			for (const auto& component : path)
@@ -57,7 +57,7 @@ namespace Engine::Core
 			return ResolveFromAssetsRoot(path);
 		}
 
-		std::filesystem::path resolvedPath = MODELS_FOLDER;
+		std::filesystem::path resolvedPath = std::filesystem::absolute(MODELS_FOLDER);
 		resolvedPath /= path;
 		return resolvedPath.lexically_normal();
 	}

@@ -236,7 +236,7 @@ class BistroApplication final : public App
 
 	void LoadBistro(const BistroRun::Map& map)
 	{
-		const auto scene = std::filesystem::path(ASSETS_FOLDER) / map.Scene;
+		const auto scene = std::filesystem::absolute(ASSETS_FOLDER) / map.Scene;
 		for (const auto* part : {"Exterior/exterior.obj", "Interior/interior.obj"})
 			Require(std::filesystem::is_regular_file(scene / part), "Missing Bistro scene part");
 		auto render = Locator.GetModule<RenderModule>();
@@ -749,6 +749,7 @@ int RunBistroApplication()
 	std::wstring startupError;
 	try
 	{
+		std::filesystem::current_path(Engine::Core::GetExecutableDirectory());
 		auto adapters = PrepareStartup();
 		preparing = false;
 		BistroApplication app(std::move(adapters));

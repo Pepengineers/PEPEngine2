@@ -166,7 +166,7 @@ class Scene
 	{
 		auto& meshes = Engine::Core::AssetManager::GetInstance().Meshes();
 		_mesh = meshes.Register(
-		    Engine::Core::MeshAssetLocator{std::filesystem::path(ASSETS_FOLDER) / "Models/BistroWaterBasin.generated"});
+		    Engine::Core::MeshAssetLocator{std::filesystem::absolute(ASSETS_FOLDER) / "Models/BistroWaterBasin.generated"});
 		if (!_mesh.IsValid())
 		{
 			throw std::runtime_error("Cannot register Bistro water basin");

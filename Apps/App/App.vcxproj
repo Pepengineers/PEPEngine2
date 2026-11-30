@@ -43,7 +43,7 @@
     <Import Project="..\..\MSBuild\Props\PEPEngine.External.ImGui.props" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros">
-    <LocalDebuggerWorkingDirectory>$(PEPRepoRoot)</LocalDebuggerWorkingDirectory>
+    <LocalDebuggerWorkingDirectory>$(TargetDir)</LocalDebuggerWorkingDirectory>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>false</LinkIncremental>
@@ -64,7 +64,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
-      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"($(ProjectDir)Shaders\\)";_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Apps\App\Shaders\\)";_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>Engine.Core.lib;Engine.RendererDX12.lib;Engine.UI.lib;App.Base.lib;External.Libraries.lib;dxcompiler.lib;dxil.lib;WinPixEventRuntime.lib;winsqlite3.lib;assimp-vc143-mtd.lib;DirectXTK12.lib;DirectXTex.lib;amd_fidelityfx_loader_dx12.lib;libxess.lib;dstorage.lib;DirectXMesh.lib;AkSoundEngine.lib;AkMemoryMgr.lib;AkStreamMgr.lib;CommunicationCentral.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -74,7 +74,7 @@
     <ClCompile>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"($(ProjectDir)Shaders\\)";NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>APP_SHADERS_FOLDER=LR"(Apps\App\Shaders\\)";NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>Engine.Core.lib;Engine.RendererDX12.lib;Engine.UI.lib;App.Base.lib;External.Libraries.lib;dxcompiler.lib;dxil.lib;WinPixEventRuntime.lib;winsqlite3.lib;assimp-vc143-mt.lib;DirectXTK12.lib;DirectXTex.lib;amd_fidelityfx_loader_dx12.lib;libxess.lib;dstorage.lib;DirectXMesh.lib;AkSoundEngine.lib;AkMemoryMgr.lib;AkStreamMgr.lib;CommunicationCentral.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -215,16 +215,35 @@
     <ResourceCompile Include="Resources\App.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="$(VCInstallDir)Auxiliary\Build\Microsoft.VCRedistVersion.$(PlatformToolset).default.props" Condition="'$(Configuration)'=='Release' and '$(VCToolsRedistDir)'==''" />
   <Target Name="CopyRuntimeSDKFiles" AfterTargets="Build">
+    <PropertyGroup Condition="'$(Configuration)'=='Release' and '$(VCToolsRedistDir)'==''">
+      <VCToolsRedistDir>$(VCInstallDir)Redist\MSVC\$(VCToolsRedistVersion)\</VCToolsRedistDir>
+    </PropertyGroup>
     <Delete Files="$(TargetDir)sl.dlss.dll;$(TargetDir)sl.nis.dll;$(TargetDir)sl.directsr.dll" />
     <ItemGroup>
+      <ReleaseCRT Condition="'$(Configuration)'=='Release'" Include="$(VCToolsRedistDir)x64\Microsoft.VC*.CRT\*.dll" />
       <SDKRuntime Include="$(PEPRepoRoot)External\Runtime\*.dll" />
       <ReconstructionSDKNotice Include="$(PEPRepoRoot)External\Runtime\Licenses\**\*" />
       <NISShader Include="$(PEPExternalRoot)nis\NIS_Main.hlsl;$(PEPExternalRoot)nis\NIS_Scaler.h" />
     </ItemGroup>
-    <Copy SourceFiles="@(SDKRuntime)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <Error Condition="'$(Configuration)'=='Release' and '@(ReleaseCRT)'==''" Text="The Visual C++ redistributable DLLs are missing from $(VCToolsRedistDir)." />
+    <Copy SourceFiles="@(ReleaseCRT);@(SDKRuntime)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(ReconstructionSDKNotice)" DestinationFiles="@(ReconstructionSDKNotice->'$(TargetDir)Licenses\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(NISShader)" DestinationFolder="$(TargetDir)Shaders\NIS" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyGameContent" AfterTargets="Build">
+    <ItemGroup>
+      <GameContent Include="$(PEPRepoRoot)Assets\**\*;
+                            $(PEPRepoRoot)Worlds\*.world;$(PEPRepoRoot)Scenes\*.yaml;
+                            $(ProjectDir)Shaders\**\*.hlsl;$(ProjectDir)Shaders\**\*.hlsli;
+                            $(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsl;$(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\**\*.hlsli;
+                            $(PEPExternalRoot)XeGTAO\XeGTAO.h;$(PEPExternalRoot)XeGTAO\XeGTAO.hlsli;$(PEPRepoRoot)External\Particles\ffx_parallelsort.h" />
+      <GameContent Update="@(GameContent)">
+        <PackagePath>$([MSBuild]::MakeRelative('$(PEPRepoRoot)', '%(FullPath)'))</PackagePath>
+      </GameContent>
+    </ItemGroup>
+    <Copy SourceFiles="@(GameContent)" DestinationFiles="@(GameContent->'$(TargetDir)%(PackagePath)')" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CopyEngineConfiguration" AfterTargets="Build">
     <MakeDir Directories="$(TargetDir)Config" />

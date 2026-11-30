@@ -829,7 +829,7 @@ ScenePostUI::CapturedScreen ScenePostUI::CaptureScreen(Graph& graph, std::vector
 void ScenePostUI::EnsureHudSource()
 {
 	if (_resources.TextureReplicaLoaders.find(HudAtlasName) != _resources.TextureReplicaLoaders.end()) return;
-	const auto path = std::filesystem::path(ASSETS_FOLDER) / "Textures/UI/BistroDemoHUD.png";
+	const auto path = std::filesystem::absolute(ASSETS_FOLDER) / "Textures/UI/BistroDemoHUD.png";
 	_render.SetTextureReplicaSource(HudAtlasName, Engine::Core::ETextureType::Color, [path](auto&) {
 		return Engine::Core::AssetManager::GetInstance().Textures().Load(path, Engine::Core::ETextureType::Color);
 	});
@@ -854,7 +854,7 @@ ScenePostUI::HudRaster& ScenePostUI::LocalHud(GDX12DeviceResources& atlasSources
 		if (!texture)
 		{
 			const auto* asset = Engine::Core::AssetManager::GetInstance().Textures().Load(
-			    std::filesystem::path(ASSETS_FOLDER) / "Textures/UI/BistroDemoHUD.png", Engine::Core::ETextureType::Color);
+			    std::filesystem::absolute(ASSETS_FOLDER) / "Textures/UI/BistroDemoHUD.png", Engine::Core::ETextureType::Color);
 			if (!asset) throw std::runtime_error("Missing Bistro demo HUD atlas");
 			texture = _render.CreateTexture(HudAtlasName, asset, Engine::Core::ETextureType::Color);
 		}

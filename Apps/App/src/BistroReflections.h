@@ -190,7 +190,7 @@ namespace BistroReflections
         {
             auto& meshes = Engine::Core::AssetManager::GetInstance().Meshes();
             _mesh = meshes.Register(Engine::Core::MeshAssetLocator{
-                std::filesystem::path(ASSETS_FOLDER) / "Models/ProbePreviewSphere.generated"});
+                std::filesystem::absolute(ASSETS_FOLDER) / "Models/ProbePreviewSphere.generated"});
             auto* mesh = meshes.GetMesh(_mesh);
             if (!mesh)
             {

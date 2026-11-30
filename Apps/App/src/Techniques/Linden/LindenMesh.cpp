@@ -158,7 +158,7 @@ void ExtractLinden(World& world, const Engine::Core::Mesh& exterior, RenderModul
     }
     if (!found) return;
 
-    const auto models = std::filesystem::path(ASSETS_FOLDER) / "Models";
+    const auto models = std::filesystem::absolute(ASSETS_FOLDER) / "Models";
     LindenComponent tree;
     const auto loadPair = [&](const std::filesystem::path& folder, const std::array<UINT, 2>& materials,
                               const std::array<const char*, 2>& slots, const std::array<const char*, 2>& files,

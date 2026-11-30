@@ -39,7 +39,7 @@ inline void Install(World& world, const StaticMeshRenderComponent& source,
     const auto across = Vector3::Transform(Vector3(0, 0, 1), Rotation(Yaw));
     for (size_t leaf = 0; leaf < Names.size(); ++leaf)
     {
-        const auto path = std::filesystem::path(ASSETS_FOLDER) / "Models" /
+        const auto path = std::filesystem::absolute(ASSETS_FOLDER) / "Models" /
             (std::string(Names[leaf]) + "-" + std::to_string(source.MeshHandler.GetValue()) + "-" +
                 std::to_string(source.MeshHandler.GetGeneration()) + ".generated");
         const auto handle = registry.Register(MeshAssetLocator{path});

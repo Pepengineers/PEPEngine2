@@ -302,7 +302,7 @@ inline void Create(World& world, GPUTexture* atlas)
 inline void CreateBistroParticles(World& world)
 {
 	auto& render = *BenchmarkEngine::GetLocator().GetModule<RenderModule>();
-	const auto path = std::filesystem::path(ASSETS_FOLDER) / "Textures/Particles/mgpu-fountain-atlas.png";
+	const auto path = std::filesystem::absolute(ASSETS_FOLDER) / "Textures/Particles/mgpu-fountain-atlas.png";
 	auto* atlas = render.LoadMaterialTexture("BistroFountainAtlas", path, Engine::Core::ETextureType::Color);
 	if (!atlas)
 	{

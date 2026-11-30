@@ -807,7 +807,7 @@ void SceneEnvironment::Build(Executor& primary, uint64_t frameNumber, double clo
 			e.RetireResources();
 			const auto path = state.Box.Cubemap.is_absolute()
 			                      ? state.Box.Cubemap
-			                      : std::filesystem::path(ASSETS_FOLDER) / state.Box.Cubemap;
+			                      : std::filesystem::absolute(ASSETS_FOLDER) / state.Box.Cubemap;
 			const auto* source = Engine::Core::AssetManager::GetInstance().LoadTexture(path);
 			if (!source || !source->IsCubeMap() || source->GetArraySize() != 6 || !source->GetWidth() ||
 			    source->GetWidth() != source->GetHeight() || !source->GetMipLevels() ||

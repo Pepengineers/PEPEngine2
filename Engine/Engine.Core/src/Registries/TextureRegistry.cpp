@@ -17,7 +17,7 @@ namespace Engine::Core
 			return path.lexically_normal();
 		}
 
-		std::filesystem::path resolvedPath = TEXTURES_FOLDER;
+		std::filesystem::path resolvedPath = std::filesystem::absolute(TEXTURES_FOLDER);
 		resolvedPath /= path;
 		return resolvedPath.lexically_normal();
 	}

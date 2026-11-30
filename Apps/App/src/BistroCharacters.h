@@ -163,7 +163,7 @@ namespace BistroCharacters
         {
             if (!requested) return;
             auto& assets = Engine::Core::AssetManager::GetInstance();
-            const auto path = std::filesystem::path(ASSETS_FOLDER) /
+            const auto path = std::filesystem::absolute(ASSETS_FOLDER) /
                 (fox ? "Models/KhronosFox/glTF/Fox.gltf" : "Models/MGPUSoldier/Soldier.gltf");
             const auto* source = assets.LoadScene(path);
             if (!source) throw std::runtime_error("Cannot load Bistro character: " + path.string());

@@ -58,7 +58,7 @@ namespace BistroPaintingSurfaces
                 throw std::runtime_error(std::string("Expected a two-triangle Bistro painting canvas: ") + Nodes[slot]);
             const auto name = std::string("BistroUI-") + Nodes[slot] + "-" +
                 std::to_string(source.MeshHandler.GetValue()) + "-" + std::to_string(source.MeshHandler.GetGeneration()) + ".generated";
-            const auto handle = registry.Register(MeshAssetLocator{std::filesystem::path(ASSETS_FOLDER) / "Models" / name});
+            const auto handle = registry.Register(MeshAssetLocator{std::filesystem::absolute(ASSETS_FOLDER) / "Models" / name});
             auto* mesh = registry.GetMesh(handle);
             if (!mesh)
             {

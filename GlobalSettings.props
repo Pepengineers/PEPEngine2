@@ -15,12 +15,11 @@
     <ClCompile>
       <PreprocessorDefinitions>
           PEP_ENABLE_ASSET_DEBUG_LOGS=$(PEPEnableAssetDebugLogs);
-          SOLUTION_DIR=LR"($(PEPRepoRoot))";
-          PROJECT_DIR=LR"($(ProjectDir))";
-          ASSETS_FOLDER=LR"($(PEPRepoRoot)Assets\\)";
-          TEXTURES_FOLDER=LR"($(PEPRepoRoot)Assets\Textures\\)";
-          MODELS_FOLDER=LR"($(PEPRepoRoot)Assets\Models\\)";
-          SHADERS_FOLDER=LR"($(PEPRepoRoot)Engine\Engine.RendererDX12\Shaders\\)";
+          SOLUTION_DIR=L".";
+          ASSETS_FOLDER=LR"(Assets\\)";
+          TEXTURES_FOLDER=LR"(Assets\Textures\\)";
+          MODELS_FOLDER=LR"(Assets\Models\\)";
+          SHADERS_FOLDER=LR"(Engine\Engine.RendererDX12\Shaders\\)";
           %(PreprocessorDefinitions)
       </PreprocessorDefinitions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
