@@ -160,7 +160,7 @@ public:
         L"Measured seconds in each supplemental route window, limited to its route section.",
         EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds > 0; }};
 
-    inline static AutoConsoleVariable<float> WarmupSeconds{L"App.Benchmark.WarmupSeconds", 3.f,
+    inline static AutoConsoleVariable<float> WarmupSeconds{L"App.Benchmark.WarmupSeconds", 1.f,
         L"Base warmup in seconds for each benchmark pass; captured when a run starts.",
         EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
 
@@ -400,7 +400,7 @@ private:
     std::vector<BistroBenchmarkData::Frame> _frames;
     std::string _message;
     BistroBenchmarkData::RunMode _runMode = BistroBenchmarkData::RunMode::Manual;
-    double _warmup = 3, _asyncSearchBudget = 0;
+    double _warmup = 1, _asyncSearchBudget = 0;
     float _paintingHold = 5;
     bool _multiGPU = false;
     bool _inspectorWasVisible = false;
