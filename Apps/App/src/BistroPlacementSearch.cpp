@@ -434,6 +434,22 @@ const Result* Search::StageChallenger() const
     if (!_stageAnchor) return nullptr;
     const auto* control = MatchingControl(*_stageAnchor);
     if (!control) return nullptr;
+    // Give a measured placement win a full route even when short-window shadow coverage ranks it lower.
+    if (_profile == Quality)
+    {
+        const Result* fastest = nullptr;
+        for (const auto& transfer : _transfers)
+        {
+            if (transfer.ControlTrial != control->Id || transfer.MovedFrameMs >= transfer.ControlFrameMs * .96)
+                continue;
+            const auto* moved = QualityShort(transfer.Moved, nullptr, transfer.Trial);
+            if (!moved || !EligiblePlacement(*moved) || !SupportsImage(moved->Settings) || FullRouteCovered(*moved))
+                continue;
+            if (GateFps(*moved) < std::min(GateFps(*control), Threshold[_profile])) continue;
+            if (!fastest || moved->Fps > fastest->Fps) fastest = moved;
+        }
+        if (fastest) return fastest;
+    }
     std::vector<const Result*> candidates{control};
     for (const auto& [settings, result] : _short)
         if (EligiblePlacement(result) && SupportsImage(settings) && !result.Reused && result.CommonPlacementsConsumed &&
