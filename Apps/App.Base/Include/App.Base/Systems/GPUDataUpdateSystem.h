@@ -143,7 +143,8 @@ public:
                     if (ecs.Has<StaticMeshRenderComponent>(entity))
                         ecs.Get<StaticMeshRenderComponent>(entity).DirtyFlag = true;
                     transform.DirtyFlag = false;
-                    GPUData.NumFramesDirty = numFrames;
+                    // Revisit the last moving frame's slot to clear its motion history after stopping.
+                    GPUData.NumFramesDirty = numFrames + 1;
                 }
 
 				if (GPUData.NumFramesDirty > 0)
