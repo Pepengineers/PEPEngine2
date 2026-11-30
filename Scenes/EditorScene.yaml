@@ -1,0 +1,6 @@
+Scene:
+  Name: EditorScene
+
+  Worlds:
+    - Name: MainWorld
+      Asset: "733fb158-6799-4bf2-a2c3-174b35eb6101"

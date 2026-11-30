@@ -194,8 +194,10 @@ GDX12Material* RenderModule::CreateMaterial(const std::string& name)
 
 GPUTexture* RenderModule::GetTextureByName(const std::string& name)
 {
-    auto it = _textures.find(name);
-    if (it != _textures.end()) { return it->second.get(); }
+    if (GPUTexture* texture = FindTextureByName(name))
+    {
+        return texture;
+    }
 
     std::string errorMsg = "ERROR: Texture " + name + " not found in textures directory.\n";
     OutputDebugStringA(errorMsg.c_str());
@@ -394,6 +396,50 @@ void RenderModule::SetActiveCamera(CameraComponent* camera)
     _RPcommonData.ActiveCameraFarPlane = camera->FarPlane;
 }
 
+void RenderModule::RenderLoadingScreen(float progress)
+{
+    progress = (std::max)(0.0f, (std::min)(progress, 1.0f));
+
+    auto* commandQueue = _primaryDevice->GetCommandQueue();
+    auto cmdList = commandQueue->GetCommandList();
+    auto* backBuffer = _backBuffer->GetCurrentBuffer();
+
+    cmdList->EnhancedTextureBarrier({backBuffer->GetResource()->GetRenderTargetEnhBarrier()});
+
+    ID3D12GraphicsCommandList* nativeList = cmdList->GetCommandList().Get();
+
+    const float bgColor[4] = {0.025f, 0.035f, 0.055f, 1.0f};
+    const float trackColor[4] = {0.1f, 0.12f, 0.16f, 1.0f};
+    const float fillColor[4] = {0.15f, 0.72f, 0.85f, 1.0f};
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer->GetRTV()->CPUHandle;
+    nativeList->ClearRenderTargetView(rtv, bgColor, 0, nullptr);
+
+    //make progress bar rect
+    uint16_t width = 0;
+    uint16_t height = 0;
+    _window->GetWindowSize(width, height);
+
+    const long horizontalMargin = (std::max)(32L, static_cast<long>(width / 8));
+    const long barTop = static_cast<long>(height / 2) - 10;
+    const long barBottom = barTop + 20;
+    const long barRight = (std::max)(horizontalMargin + 1, static_cast<long>(width - horizontalMargin));
+    const D3D12_RECT trackRect = {horizontalMargin, barTop, barRight, barBottom};
+    nativeList->ClearRenderTargetView(rtv, trackColor, 1, &trackRect);
+
+    //fill progress
+    D3D12_RECT fillRect = trackRect;
+    fillRect.right = fillRect.left + static_cast<long>(static_cast<float>(fillRect.right - fillRect.left) * progress);
+    if (fillRect.right > fillRect.left)
+    {
+        nativeList->ClearRenderTargetView(rtv, fillColor, 1, &fillRect);
+    }
+
+    cmdList->EnhancedTextureBarrier({backBuffer->GetResource()->GetPresentEnhBarrier()});
+    commandQueue->ExecuteCommandList(cmdList);
+    _backBuffer->Present();
+}
+
 TransformCompGPUData& RenderModule::GetTransformGPUData(World& world, Entity entity)
 {
     return _transformGPUData.at(&world).at(entity);
@@ -506,19 +552,36 @@ void RenderModule::SubscribeToWorld(World& world)
             });
 
     _worldSubscriptions[&world] = subscriptions;
-    ecs.ForEach<TransformComponent>([&](Entity entity, TransformComponent& transform)
+    ecs.ForEach<TransformComponent>([this, &world](Entity entity, TransformComponent& transform)
     {
-        if (!_transformGPUData[&world].count(entity)) { OnTransformComponentCreated(world, entity, transform); }
+        if (!_transformGPUData[&world].count(entity))
+        {
+            OnTransformComponentCreated(world, entity, transform);
+        }
     });
-    ecs.ForEach<StaticMeshRenderComponent>([&](Entity entity, StaticMeshRenderComponent& mesh)
+
+    ecs.ForEach<CameraComponent>([this, &world](Entity entity, CameraComponent& camera)
     {
-        if (mesh._CBufferIndices.empty()) OnRenderComponentCreated(world, entity, mesh);
+        OnCameraComponentCreated(world, entity, camera);
+    });
+
+    ecs.ForEach<StaticMeshRenderComponent>([this, &world](Entity entity, StaticMeshRenderComponent& mesh)
+    {
+        if (mesh._CBufferIndices.empty())
+        {
+            OnRenderComponentCreated(world, entity, mesh);
+        }
         else
         {
             mesh.DirtyFlag = true;
             WriteMeshDrawCommands(mesh);
         }
     });
+
+    if (world.ActiveCamera != InvalidEntity && ecs.Has<CameraComponent>(world.ActiveCamera))
+    {
+        SetActiveCamera(&ecs.Get<CameraComponent>(world.ActiveCamera));
+    }
 }
 
 void RenderModule::UnsubscribeFromWorld(World& world)
@@ -535,6 +598,7 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     auto& ecs = world.GetECS();
     auto& transformPool = ecs.GetPool<TransformComponent>();
     auto& cameraPool = ecs.GetPool<CameraComponent>();
+    auto& renderCompPool = ecs.GetPool<StaticMeshRenderComponent>();
 
     auto& meshes = ecs.GetPool<StaticMeshRenderComponent>();
     meshes.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
@@ -557,6 +621,10 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     cameraPool.OnComponentCreated.RemoveListener(subscriptions.CameraCreated);
     cameraPool.OnComponentDestroyed.RemoveListener(subscriptions.CameraDestroyed);
     cameraPool.OnComponentUpdated.RemoveListener(subscriptions.CameraUpdated);
+    
+    renderCompPool.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
+    renderCompPool.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
+    renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
 
     auto& lightPool = ecs.GetPool<LightComponent>();
     lightPool.OnComponentCreated.RemoveListener(subscriptions.LightCreated);
@@ -1082,6 +1150,12 @@ void RenderModule::UnsubscribeFromAllWorlds()
             UnsubscribeFromWorld(*world);
         }
     }
+}
+
+GPUTexture* RenderModule::FindTextureByName(const std::string& name) const noexcept
+{
+    const auto it = _textures.find(name);
+    return (it != _textures.end()) ? it->second.get() : nullptr;
 }
 
 bool RenderModule::ShouldTick()

@@ -1,6 +1,10 @@
 #pragma once
 
 #include "Engine.Core/ECS/Component.h"
+#include <directxtk/SimpleMath.h>
+#include <cstdint>
+
+using DirectX::SimpleMath::Vector3;
 #include "Engine.RendererDX12/D3DHelpers.h"
 
 struct TransformComponent : ComponentTag

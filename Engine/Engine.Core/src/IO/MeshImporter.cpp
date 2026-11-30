@@ -3,6 +3,8 @@
 #include <Engine.Core/IO/MeshImporter.h>
 #include <Engine.Core/IO/AssimpImportHelpers.h>
 
+#include <Common/Logger.h>
+
 #include <assimp/Importer.hpp>
 #include <assimp/GltfMaterial.h>
 #include <assimp/ObjMaterial.h>
@@ -14,9 +16,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <string>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+
+#include "assimp/ProgressHandler.hpp"
 
 namespace SimpleMath = DirectX::SimpleMath;
 
@@ -152,7 +157,7 @@ namespace
 
 	std::string BuildTexturePathKey(const std::filesystem::path& texturePath)
 	{
-		std::string key = texturePath.lexically_normal().generic_string();
+		std::string key = texturePath.lexically_normal().generic_u8string();
 		std::transform(key.begin(), key.end(), key.begin(), [](const unsigned char character) { return static_cast<char>(std::tolower(character)); });
 		return key;
 	}
@@ -617,6 +622,26 @@ namespace
 		return transformedDirection;
 	}
 	
+	
+	bool IsMeshImportCancelled(const Engine::Core::MeshImportCancellationCallback& callback) noexcept
+	{
+		if (!callback)
+		{
+			return false;
+		}
+
+		try
+		{
+			return callback();
+		}
+		catch (...)
+		{
+			//a broken cancellation callback should stop the operation safely
+			return true;
+		}
+	}
+	
+	
 	/// Converts a single Assimp mesh into an engine SubMesh.
 	/// Vertex positions, normals, UVs and tangents are read from the Assimp mesh and
 	/// baked into world space using nodeTransform.
@@ -625,7 +650,8 @@ namespace
 		const aiMesh& assimpMesh,
 		const aiMatrix4x4& nodeTransform,
 		const std::uint32_t startVertexLocation,
-		const std::uint32_t startIndexLocation)
+		const std::uint32_t startIndexLocation,
+		const Engine::Core::MeshImportCancellationCallback& cancellationCallback = {})
 	{
 		Engine::Core::SubMesh importedSubMesh = {};
 		importedSubMesh.Vertices.reserve(assimpMesh.mNumVertices);
@@ -636,6 +662,11 @@ namespace
 
 		for (unsigned int vertexIndex = 0; vertexIndex < assimpMesh.mNumVertices; ++vertexIndex)
 		{
+			if ((vertexIndex & 0xFFFu) == 0u && IsMeshImportCancelled(cancellationCallback))
+			{
+				return {};
+			}
+			
 			const aiVector3D transformedPosition = TransformPosition(nodeTransform, assimpMesh.mVertices[vertexIndex]);
 
 			Engine::Core::Vertex importedVertex = {};
@@ -664,6 +695,11 @@ namespace
 
 		for (unsigned int faceIndex = 0; faceIndex < assimpMesh.mNumFaces; ++faceIndex)
 		{
+			if ((faceIndex & 0xFFFu) == 0u && IsMeshImportCancelled(cancellationCallback))
+			{
+				return {};
+			}
+			
 			const aiFace& assimpFace = assimpMesh.mFaces[faceIndex];
 
 			assert(assimpFace.mNumIndices == 3);
@@ -678,6 +714,11 @@ namespace
 			}
 		}
 
+		if (IsMeshImportCancelled(cancellationCallback))
+		{
+			return {};
+		}
+		
 		importedSubMesh.Bounds = CalculateVertexBounds(importedSubMesh.Vertices);
 		return importedSubMesh;
 	}
@@ -687,18 +728,29 @@ namespace
 	/// so that each mesh is baked into a common world space.
 	/// startVertexLocation and startIndexLocation are updated after each imported submesh
 	/// to maintain correct offsets for a merged GPU vertex/index buffer.
-	void ImportNodeMeshes(
+	bool ImportNodeMeshes(
 		const aiScene& assimpScene,
 		const aiNode& assimpNode,
 		const aiMatrix4x4& parentTransform,
 		std::vector<Engine::Core::SubMesh>& importedSubMeshes,
 		std::uint32_t& startVertexLocation,
-		std::uint32_t& startIndexLocation)
+		std::uint32_t& startIndexLocation,
+		const Engine::Core::MeshImportCancellationCallback& cancellationCallback)
 	{
+		if (IsMeshImportCancelled(cancellationCallback))
+		{
+			return false;
+		}
+		
 		const aiMatrix4x4 nodeTransform = parentTransform * assimpNode.mTransformation;
 
 		for (unsigned int nodeMeshIndex = 0; nodeMeshIndex < assimpNode.mNumMeshes; ++nodeMeshIndex)
 		{
+			if (IsMeshImportCancelled(cancellationCallback))
+			{
+				return false;
+			}
+			
 			const unsigned int sceneMeshIndex = assimpNode.mMeshes[nodeMeshIndex];
 			if (sceneMeshIndex >= assimpScene.mNumMeshes)
 			{
@@ -711,7 +763,13 @@ namespace
 				continue;
 			}
 
-			Engine::Core::SubMesh importedSubMesh = ImportSubMesh(*assimpMesh, nodeTransform, startVertexLocation, startIndexLocation);
+			Engine::Core::SubMesh importedSubMesh = ImportSubMesh(*assimpMesh, nodeTransform, startVertexLocation, startIndexLocation, cancellationCallback);
+			
+			if (IsMeshImportCancelled(cancellationCallback))
+			{
+				return false;
+			}
+			
 			if (importedSubMesh.GetVertexCount() == 0 || importedSubMesh.GetIndexCount() == 0)
 			{
 				continue;
@@ -731,46 +789,164 @@ namespace
 				continue;
 			}
 
-			ImportNodeMeshes(assimpScene, *childNode, nodeTransform, importedSubMeshes, startVertexLocation, startIndexLocation);
+			if (!ImportNodeMeshes(assimpScene, *childNode, nodeTransform, importedSubMeshes, startVertexLocation, startIndexLocation, cancellationCallback))
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	void ReportMeshProgress(const Engine::Core::MeshImportProgressCallback& progressCallback, float progress) noexcept
+	{
+		if (!progressCallback)
+		{
+			return;
+		}
+
+		try
+		{
+			progressCallback((std::max)(0.0f, (std::min)(progress, 1.0f)));
+		}
+		catch (...)
+		{
+			//don't throw
 		}
 	}
+	
+	class CallbackProgressHandler final : public Assimp::ProgressHandler
+	{
+	public:
+		CallbackProgressHandler(Engine::Core::MeshImportProgressCallback progressCallback, Engine::Core::MeshImportCancellationCallback cancellationCallback)
+		: _progressCallback(std::move(progressCallback)),
+		  _cancellationCallback(std::move(cancellationCallback))
+		{}
+		
+		bool Update(float percentage = -1.0f) override
+		{
+			if (IsMeshImportCancelled(_cancellationCallback))
+			{
+				return false;
+			}
+			
+			if (percentage >= 0.0f)
+			{
+				//remaining 0.2 for conversion/material
+				ReportMeshProgress(_progressCallback, percentage * 0.8f);
+			}
+			
+			return !IsMeshImportCancelled(_cancellationCallback);
+		}
+		
+	private:
+		Engine::Core::MeshImportProgressCallback _progressCallback;
+		Engine::Core::MeshImportCancellationCallback _cancellationCallback;
+	};
 }
 
 namespace Engine::Core
 {
-	std::unique_ptr<Mesh> MeshImporter::ImportSingleMeshAsset(const std::filesystem::path& sourcePath, const MeshImportOptions& options)
+	std::unique_ptr<Mesh> MeshImporter::ImportSingleMeshAsset(const std::filesystem::path& sourcePath, 
+																const MeshImportOptions& options, 
+																MeshImportProgressCallback progressCallback,
+																MeshImportCancellationCallback cancellationCallback)
 	{
+		if (IsMeshImportCancelled(cancellationCallback))
+		{
+			return nullptr;
+		}
+		
 		if (sourcePath.empty())
 		{
+			Logger::Error("MeshImporter::ImportSingleMeshAsset failed: Source path is empty.");
 			return nullptr;
 		}
 
 		Assimp::Importer importer;
+		
+		ReportMeshProgress(progressCallback, 0.0f);
+		if (progressCallback || cancellationCallback)
+		{
+			importer.SetProgressHandler(new CallbackProgressHandler(progressCallback, cancellationCallback));
+		}
+		
 		const std::string sourcePathUtf8 = sourcePath.u8string();
 
 		const std::uint32_t assimpFlags = BuildAssimpPostProcessFlags(options);
 		const aiScene* assimpScene = importer.ReadFile(sourcePathUtf8.c_str(), assimpFlags);
 		
-		if (assimpScene == nullptr || assimpScene->mRootNode == nullptr || (assimpScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) != 0)
+		//during shutdown we get nullptr, no need to log that
+		if (IsMeshImportCancelled(cancellationCallback))
 		{
 			return nullptr;
 		}
+		
+		if (assimpScene == nullptr || assimpScene->mRootNode == nullptr || (assimpScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) != 0)
+		{
+			const unsigned int sceneFlags = assimpScene != nullptr ? assimpScene->mFlags : 0u;
+			const unsigned int meshCount = assimpScene != nullptr ? assimpScene->mNumMeshes : 0u;
+			Logger::Error(
+				"MeshImporter::ImportSingleMeshAsset failed.\n"
+				"Path: {}\n"
+				"Assimp error: {}\n"
+				"Scene is null: {}\n"
+				"Root node is null: {}\n"
+				"Scene flags: {}\n"
+				"Mesh count: {}",
+				sourcePath.string(),
+				importer.GetErrorString(),
+				assimpScene == nullptr ? "true" : "false",
+				assimpScene != nullptr && assimpScene->mRootNode == nullptr ? "true" : "false",
+				sceneFlags,
+				meshCount);
+			return nullptr;
+		}
+		
+		ReportMeshProgress(progressCallback, 0.8);
 
 		std::vector<SubMesh> importedSubMeshes;
 		std::uint32_t startVertexLocation = 0;
 		std::uint32_t startIndexLocation = 0;
 
 		const aiMatrix4x4 identityTransform;
-		ImportNodeMeshes(*assimpScene, *assimpScene->mRootNode, identityTransform, importedSubMeshes, startVertexLocation, startIndexLocation);
+		if (!ImportNodeMeshes(*assimpScene, *assimpScene->mRootNode, identityTransform, importedSubMeshes, startVertexLocation, startIndexLocation, cancellationCallback))
+		{
+			return nullptr;
+		}
+		
+		if (IsMeshImportCancelled(cancellationCallback))
+		{
+			return nullptr;
+		}
+		
+		ReportMeshProgress(progressCallback, 0.93f);
 
 		if (importedSubMeshes.empty())
 		{
+			Logger::Error(
+				"MeshImporter::ImportSingleMeshAsset failed.\n"
+				"Assimp loaded scene, but no valid submeshes were produced.\n"
+				"Path: {}\n"
+				"Assimp mesh count: {}",
+				sourcePath.string(),
+				assimpScene->mNumMeshes);
 			return nullptr;
 		}
 
 		const DirectX::BoundingBox meshBounds = CalculateMeshBounds(importedSubMeshes);
 		std::vector<MeshMaterial> importedMaterials = ImportMaterials(*assimpScene, sourcePath);
+		
+		if (IsMeshImportCancelled(cancellationCallback))
+		{
+			return nullptr;
+		}
+		
+		ReportMeshProgress(progressCallback, 0.99f);
+		
 		std::unique_ptr<Mesh> mesh = std::make_unique<Mesh>(std::move(importedSubMeshes), meshBounds, std::move(importedMaterials));
+		
+		ReportMeshProgress(progressCallback, 1.f);
 		return mesh;
 	}
 
@@ -778,6 +954,7 @@ namespace Engine::Core
 	{
 		if (sourcePath.empty())
 		{
+			Logger::Error("MeshImporter::ImportMeshSubAsset failed: Source path is empty.");
 			return nullptr;
 		}
 
@@ -789,17 +966,46 @@ namespace Engine::Core
 
 		if (assimpScene == nullptr || assimpScene->mRootNode == nullptr || (assimpScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) != 0)
 		{
+			const unsigned int sceneFlags = assimpScene != nullptr ? assimpScene->mFlags : 0u;
+			Logger::Error(
+				"MeshImporter::ImportMeshSubAsset failed.\n"
+				"Path: {}\n"
+				"Assimp error: {}\n"
+				"Scene is null: {}\n"
+				"Root node is null: {}\n"
+				"Scene flags: {}",
+				sourcePath.string(),
+				importer.GetErrorString(),
+				assimpScene == nullptr ? "true" : "false",
+				assimpScene != nullptr && assimpScene->mRootNode == nullptr ? "true" : "false",
+				sceneFlags);
 			return nullptr;
 		}
 
 		if (subAssetIndex >= assimpScene->mNumMeshes)
 		{
+			Logger::Error(
+				"MeshImporter::ImportMeshSubAsset failed.\n"
+				"Requested sub-asset index is out of range.\n"
+				"Path: {}\n"
+				"Requested index: {}\n"
+				"Assimp mesh count: {}",
+				sourcePath.string(),
+				subAssetIndex,
+				assimpScene->mNumMeshes);
 			return nullptr;
 		}
 
 		const aiMesh* assimpMesh = assimpScene->mMeshes[subAssetIndex];
 		if (assimpMesh == nullptr)
 		{
+			Logger::Error(
+				"MeshImporter::ImportMeshSubAsset failed.\n"
+				"Assimp returned nullptr mesh for sub-asset.\n"
+				"Path: {}\n"
+				"Requested index: {}",
+				sourcePath.string(),
+				subAssetIndex);
 			return nullptr;
 		}
 
@@ -807,6 +1013,17 @@ namespace Engine::Core
 		SubMesh importedSubMesh = ImportSubMesh(*assimpMesh, identityTransform, 0u, 0u);
 		if (importedSubMesh.GetVertexCount() == 0 || importedSubMesh.GetIndexCount() == 0)
 		{
+			Logger::Error(
+				"MeshImporter::ImportMeshSubAsset failed.\n"
+				"Imported sub-asset has no vertices or indices.\n"
+				"Path: {}\n"
+				"Requested index: {}\n"
+				"Vertex count: {}\n"
+				"Index count: {}",
+				sourcePath.string(),
+				subAssetIndex,
+				importedSubMesh.GetVertexCount(),
+				importedSubMesh.GetIndexCount());
 			return nullptr;
 		}
 

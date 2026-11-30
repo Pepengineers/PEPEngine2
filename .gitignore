@@ -52,6 +52,7 @@ Release/
 
 Build/
 /Reports/
+Saved/
 
 !External/**/Debug/
 External/**/Debug/**

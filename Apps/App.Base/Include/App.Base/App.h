@@ -7,6 +7,8 @@
 #include <crtdbg.h>
 #endif
 
+#include <future>
+
 #include "Engine.Core/BenchmarkEngine.h"
 #include "Engine.RendererDX12/D3DHelpers.h"
 #include "Engine.RendererDX12/RenderPasses/RenderPassIncludes.h"
@@ -14,6 +16,7 @@
 #include "App.Base/Modules/RenderModule.h"
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "App.Base/Window.h"
+#include "App.Base/ECS/AppConfig.h"
 
 #undef min
 #undef max
@@ -23,6 +26,7 @@
 #pragma comment(lib, "D3D12.lib")
 #pragma comment(lib, "dxgi.lib")
 
+class SceneLoadTask;
 class RenderModule;
 class Window;
 
@@ -46,6 +50,9 @@ protected:
     bool bMaximized = false;
     bool bResizing = false;
     bool bFullscreenState = false;
+    
+    virtual std::string GetAppConfigPath() const = 0;
+    AppConfig _AppConfig;
 
 
     App(HINSTANCE hInstance);
@@ -76,11 +83,16 @@ protected:
     virtual void OnKeyboardInput(const GameTimer& gameTimer)
     {
     }
-
+    bool InitWindowClass();
+    bool LoadStartScene();
     bool InitMainWindow();
     bool AddModules() override;
     void Update(const GameTimer& gameTimer) override;
 
 private:
+    bool TickSceneLoad();
+    
     std::unique_ptr<Window> _window;
+    
+    std::unique_ptr<SceneLoadTask> _sceneLoadTask;
 };
