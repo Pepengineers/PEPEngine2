@@ -436,11 +436,11 @@ private:
     auto QualityImageRank(const Result& result) const;
     bool QualityOutranks(const Result& full, const Result& sample) const;
     using ShadowGroup = std::tuple<bool, bool, ImageMode, Size, Size, decltype(Config::Levels),
-        decltype(Result::Activity), Frequency, int, int, std::vector<int>, std::vector<int>>;
+        decltype(Result::Activity), Frequency, int, int>;
     using ShadowMaxima = std::map<ShadowGroup, double>;
     ShadowGroup ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold = true) const;
     ShadowMaxima EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const;
-    std::optional<double> ShadowRank(const Result& result, bool shortWindow, const ShadowMaxima* maxima) const;
+    std::optional<double> ShadowRank(const Result& result, bool shortWindow, std::optional<double> highest) const;
     const Result* SelectBest(const std::vector<const Result*>& candidates, bool shortWindow = false,
         bool preferDetail = false) const;
 

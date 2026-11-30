@@ -2941,12 +2941,10 @@ bool Search::QualityOutranks(const Result& full, const Result& sample) const
 Search::ShadowGroup Search::ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold) const
 {
     const auto& settings = result.Settings;
-    const auto first = std::min(_firstLocalShadow, settings.Owners.size());
-    const auto firstSync = std::min(_firstLocalShadow, settings.Sync.size());
     const bool meetsThreshold = groupByThreshold && (shortWindow ? GateFps(result) : result.Fps) >= Threshold[_profile];
+    // Moving shadow pages between GPUs does not change the requested image quality.
     return {shortWindow, meetsThreshold, settings.Mode(), result.Output, result.Render, settings.Levels, result.Activity,
-        settings.ProbeFrequency, settings.ProbeCapture, settings.ProbeDelivery,
-        {settings.Owners.begin() + first, settings.Owners.end()}, {settings.Sync.begin() + firstSync, settings.Sync.end()}};
+        settings.ProbeFrequency, settings.ProbeCapture, settings.ProbeDelivery};
 }
 
 Search::ShadowMaxima Search::EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const
@@ -2962,15 +2960,14 @@ Search::ShadowMaxima Search::EligibleShadowMaxima(const std::vector<const Result
     return maxima;
 }
 
-std::optional<double> Search::ShadowRank(const Result& result, bool shortWindow, const ShadowMaxima* maxima) const
+std::optional<double> Search::ShadowRank(const Result& result, bool shortWindow, std::optional<double> highest) const
 {
-    if (!maxima) return result.ShadowTexels;
-    const auto highest = maxima->find(ShadowGroupKey(result, shortWindow));
-    if (highest == maxima->end()) return result.ShadowTexels;
+    if (!highest) return result.ShadowTexels;
+    constexpr double relativeTolerance = 0.02;
     const auto observed = _shadowCoverage.find(ShadowGroupKey(result, shortWindow, false));
     if (!result.ShadowTexels || observed == _shadowCoverage.end() || !observed->second.Spread ||
-        highest->second - *result.ShadowTexels <= *observed->second.Spread)
-        return highest->second;
+        *highest - *result.ShadowTexels <= std::max(*highest * relativeTolerance, *observed->second.Spread))
+        return highest;
     return result.ShadowTexels;
 }
 
@@ -3032,8 +3029,16 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
     if (!meetsA && !preferDetail && fpsA != fpsB) return decides(fpsA > fpsB, "FPS below minimum");
     if (_profile == Quality)
     {
+        std::optional<double> highest;
+        const auto group = ShadowGroupKey(a, shortWindow);
+        if (group == ShadowGroupKey(b, shortWindow))
+        {
+            highest = std::max(a.ShadowTexels, b.ShadowTexels);
+            if (maxima)
+                if (const auto it = maxima->find(group); it != maxima->end()) highest = it->second;
+        }
         const auto rank = [&](const Result& result) {
-            return std::tuple{QualityImageRank(result), ShadowRank(result, shortWindow, maxima), result.Fps, -result.P95};
+            return std::tuple{QualityImageRank(result), ShadowRank(result, shortWindow, highest), result.Fps, -result.P95};
         };
         const auto left = rank(a), right = rank(b);
         if (criterion)
