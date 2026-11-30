@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <string_view>
 
 #include "App.Base/Modules/RenderModule.h"
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "Engine.Core/BenchmarkEngine.h"
 #include "Engine.UI/EditorUI.h"
 #include "imgui/imgui.h"
+#include "imgui/imgui_internal.h"
 #include "imgui/misc/imgui_stdlib.h"
 
 namespace Engine::UI
@@ -17,6 +19,7 @@ namespace Engine::UI
     {
         using Placement = World::HierarchyPlacement;
         constexpr char dragType[] = "HIERARCHY_ENTITY";
+        constexpr char whitespace[] = " \t\n\r\f\v";
         struct DraggedEntity
         {
             World* world;
@@ -41,13 +44,13 @@ namespace Engine::UI
 
         const auto displayName = [](const WorldECS& ecs, Entity entity) -> std::string
         {
-            return ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity" + std::to_string(entity);
+            return ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity " + std::to_string(entity);
         };
 
         const auto finishRename = [&]
         {
             //validate against empty strings and things like "     "
-            if (_renameDraft && _renameDraft->find_first_not_of(" \t\n\r\f\v") != std::string::npos)
+            if (_renameDraft && _renameDraft->find_first_not_of(whitespace) != std::string::npos)
             {
                 for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); i++)
                 {
@@ -106,19 +109,30 @@ namespace Engine::UI
         }
 
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##HierarchySearch", "Search by name", &_searchText);
+        const bool searchActive = ImGui::IsItemActive();
         ImGui::Separator();
 
-        if (!sceneManager || sceneManager->GetWorldCount() == 0)
+        const auto first = _searchText.find_first_not_of(whitespace);
+        const std::string_view search = first == std::string::npos
+            ? std::string_view{}
+            : std::string_view(_searchText).substr(first, _searchText.find_last_not_of(whitespace) - first + 1);
+        const bool searching = !search.empty();
+
+        const bool hasWorlds = sceneManager && sceneManager->GetWorldCount() != 0;
+        if (!hasWorlds)
         {
             _selectedWorld = nullptr;
             _selectedEntity = InvalidEntity;
             ImGui::TextDisabled("No world loaded");
         }
 
-        const bool cutShortcut = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
-        const bool pasteShortcut = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
-        const bool renameShortcut = ImGui::Shortcut(ImGuiKey_F2);
-        const bool deleteShortcut = ImGui::Shortcut(ImGuiKey_Delete);
+        const bool cutShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
+        const bool pasteShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
+        const bool renameShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_F2);
+        const bool deleteShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_Delete);
 
         World* pasteWorld = nullptr;
         Entity pasteParent = InvalidEntity;
@@ -145,6 +159,13 @@ namespace Engine::UI
         }
 
         bool renameRowDrawn = false;
+        bool hasMatches = false;
+
+        // Search opens paths independently of the unfiltered tree's saved expansion state.
+        if (searching)
+        {
+            ImGui::PushID("SearchResults");
+        }
 
         for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); ++i)
         {
@@ -155,6 +176,41 @@ namespace Engine::UI
             {
                 _selectedWorld = nullptr;
                 _selectedEntity = InvalidEntity;
+            }
+
+            auto children = world->GetHierarchy();
+            const auto roots = children.find(InvalidEntity);
+            if (searching)
+            {
+                const auto filter = [&](const auto& self, std::vector<Entity>& siblings) -> void
+                {
+                    const auto hidden = [&](Entity entity)
+                    {
+                        const auto childList = children.find(entity);
+                        if (childList != children.end())
+                        {
+                            self(self, childList->second);
+                            if (!childList->second.empty())
+                            {
+                                return false;
+                            }
+                        }
+
+                        const std::string name = displayName(ecs, entity);
+                        return ImStristr(name.c_str(), nullptr, search.data(), search.data() + search.size()) == nullptr;
+                    };
+                    siblings.erase(std::remove_if(siblings.begin(), siblings.end(), hidden), siblings.end());
+                };
+                if (roots != children.end())
+                {
+                    filter(filter, roots->second);
+                }
+                if (roots == children.end() || roots->second.empty())
+                {
+                    cutSourceAlive |= _cutWorld == world && ecs.IsAlive(_cutEntity);
+                    continue;
+                }
+                hasMatches = true;
             }
 
             const auto markCut = [&](Entity entity)
@@ -316,18 +372,18 @@ namespace Engine::UI
                 return showAfter;
             };
 
-            const auto children = world->GetHierarchy();
-
+            bool selectionVisible = !searching || _selectedEntity == InvalidEntity;
             ImGui::PushID(static_cast<int>(i));
 
             const auto drawEntity = [&](const auto& self, Entity entity) -> void
             {
                 const auto childList = children.find(entity);
-                const bool hasChildren = childList != children.end();
+                const bool hasChildren = childList != children.end() && !childList->second.empty();
 
-                std::string name = ecs.Has<NameComponent>(entity) ? ecs.Get<NameComponent>(entity).value : "Entity " + std::to_string(entity);
+                const std::string name = displayName(ecs, entity);
 
                 const bool selected = _selectedWorld == world && _selectedEntity == entity;
+                selectionVisible |= selected;
 
                 if (renameShortcut && selected && !_renameDraft)
                 {
@@ -378,6 +434,10 @@ namespace Engine::UI
                 const float iconInset = std::floor((fontSize - iconSize) * 0.5f);
                 const float iconSlotWidth = fontSize + ImGui::GetStyle().ItemInnerSpacing.x;
 
+                if (searching && hasChildren)
+                {
+                    ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+                }
                 const bool open = ImGui::TreeNodeEx("Entity", flags, "%s", "");
                 const bool toggledOpen = ImGui::IsItemToggledOpen();
 
@@ -492,6 +552,10 @@ namespace Engine::UI
             }
 
             const std::string worldName = world->GetPath().stem().string();
+            if (searching)
+            {
+                ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            }
             const bool worldOpen = ImGui::TreeNodeEx("World", worldFlags, "%s", worldName.c_str());
 
             // The world row represents entities without a parent.
@@ -500,7 +564,6 @@ namespace Engine::UI
 
             if (worldOpen)
             {
-                const auto roots = children.find(InvalidEntity);
                 if (roots == children.end())
                 {
                     ImGui::TextDisabled("World is empty");
@@ -518,7 +581,7 @@ namespace Engine::UI
 
             ImGui::PopID();
 
-            if (_selectedWorld == world)
+            if (_selectedWorld == world && selectionVisible)
             {
                 if (cutShortcut && ecs.IsAlive(_selectedEntity))
                 {
@@ -537,6 +600,15 @@ namespace Engine::UI
             }
 
             cutSourceAlive |= _cutWorld == world && ecs.IsAlive(_cutEntity);
+        }
+
+        if (searching)
+        {
+            ImGui::PopID();
+            if (hasWorlds && !hasMatches)
+            {
+                ImGui::TextDisabled("No matching objects");
+            }
         }
 
         if (!renameRowDrawn)

@@ -22,6 +22,7 @@ namespace Engine::UI
     private:
         enum class CreateKind { None, Empty, Camera, Spline };
         CreateKind _pendingCreate = CreateKind::None;
+        std::string _searchText;
         
         Entity _selectedEntity = InvalidEntity;
         World* _selectedWorld = nullptr;
