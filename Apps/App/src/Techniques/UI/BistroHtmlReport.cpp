@@ -171,9 +171,6 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
 {
     const auto& run = _runs[runIndex];
     if (!run.DetailsError.empty()) throw std::runtime_error(run.DetailsError);
-    if (!selected.DetailsError.empty()) throw std::runtime_error(selected.DetailsError);
-    LoadTrace(selected);
-    if (selected.FrameCount && selected.Samples.empty()) throw std::runtime_error(selected.Error);
 
     const bool search = !showingSource && !run.Profile.empty();
     const bool bothModes = search && run.Winners[0].Available() && run.Winners[1].Available();
@@ -487,30 +484,20 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
         };
         writeReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");
         writeReconstruction(run.Reconstructions, ComparisonColumns, "Reconstruction comparisons");
-        const bool hasTransfers = !run.TransferCalibration.empty() ||
-            std::any_of(run.ReconstructionTrials.begin(), run.ReconstructionTrials.end(), [](const auto& trial) {
-                return !Value(trial.second, "TransferBudget.Decision").empty();
-            });
-        if (hasTransfers)
+        if (run.HasTransferBudget())
         {
             html << "<details><summary>Inter-adapter transfer budget</summary><details><summary>Calibration</summary>";
             for (const auto& [key, value] : run.TransferCalibration) TextField(html, key.c_str(), value);
             html << "</details>";
-            Text(html, "Estimates use decimal MB and the profile's target frame rate.");
+            Text(html, Run::TransferBudgetNote);
             for (const auto& [id, fields] : run.ReconstructionTrials)
             {
-                const auto& decision = Value(fields, "TransferBudget.Decision");
-                if (decision.empty()) continue;
-                html << "<details><summary>#" << Escape(id) << " " << Escape(Value(fields, "Source"))
-                     << " / " << Escape(decision) << " / " << Escape(Value(fields, "TransferBudget.Outcome")) << "</summary>";
-                constexpr std::string_view prefix = "TransferBudget.";
-                for (const auto& [key, value] : fields)
-                    if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
-                        TextField(html, key.c_str() + prefix.size(), value);
-                for (const auto* key : {"BudgetSource", "PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
-                    Text(html, Value(fields, key));
-                const auto& fps = Value(fields, "FPS");
-                if (!fps.empty()) Text(html, fps + " FPS / p95 " + Value(fields, "P95ms") + " ms");
+                const auto title = Run::TransferTrialTitle(id, fields);
+                if (title.empty()) continue;
+                html << "<details><summary>" << Escape(title) << "</summary>";
+                for (const auto& [label, value] : Run::TransferTrialRows(fields))
+                    if (label.empty()) Text(html, value);
+                    else TextField(html, label.c_str(), value);
                 html << "</details>";
             }
             html << "</details>";

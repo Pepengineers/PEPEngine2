@@ -94,6 +94,10 @@ class BistroComparePanel
         std::map<std::pair<std::string, std::string>, ReconstructionComparison> ReconstructionDiscovery;
         std::map<std::string, Values> ReconstructionTrials;
         std::vector<BistroBenchmarkData::Field> TransferCalibration;
+        static constexpr auto TransferBudgetNote = "Estimates use decimal MB and the profile's target frame rate.";
+        bool HasTransferBudget() const;
+        static std::string TransferTrialTitle(const std::string& id, const Values& fields);
+        static std::vector<std::pair<std::string, std::string>> TransferTrialRows(const Values& fields);
         std::map<std::string, BistroBenchmarkData::TrialTiming> ReconstructionTimes;
         double Target() const { return TargetFps.value_or(0.); }
         const char* TargetStatus(double fps, const Winner* winner) const;

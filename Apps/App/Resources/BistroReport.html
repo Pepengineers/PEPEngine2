@@ -182,14 +182,21 @@ figcaption { margin-top:.6em; font-size:.92rem }
 document.title = document.querySelector("h1").textContent + " · Benchmark results · PEPEngine2";
 
 const modeButtons = document.querySelectorAll(".image-mode button");
+const views = document.querySelectorAll("[data-card-view]");
+let frameTimingOpen = false;
 for (const button of modeButtons) button.onclick = () => {
   const mode = button.dataset.mode;
   for (const choice of modeButtons) choice.setAttribute("aria-pressed", String(choice === button));
-  const views = document.querySelectorAll("[data-card-view]");
+  const currentTiming = document.querySelector("[data-card-view]:not([hidden]) .frame-timing");
+  if (currentTiming) frameTimingOpen = currentTiming.open;
   let passId;
   for (const view of views) {
     view.hidden = view.dataset.cardView !== mode;
-    if (!view.hidden) passId = view.dataset.passId;
+    if (!view.hidden) {
+      passId = view.dataset.passId;
+      const timing = view.querySelector(".frame-timing");
+      if (timing) timing.open = frameTimingOpen;
+    }
   }
   for (const row of document.querySelectorAll(".passes tbody tr")) {
     const selected = row.id === "pass-" + passId;
@@ -339,7 +346,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     const first = start + duration * xAxis[0], last = start + duration * xAxis[1];
     let min = peak, max = 0;
     for (const {frames} of lines) {
-      for (let i = lowerBound(frames, first); i < frames.length && frames[i][0] <= last; ++i) {
+      for (let i = frameBound(frames, first); i < frames.length && frames[i][0] <= last; ++i) {
         const sample = value(frames[i]);
         min = Math.min(min, sample);
         max = Math.max(max, sample);
@@ -356,23 +363,24 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     parent.append(el);
     return el;
   }
-  function lowerBound(frames, t) {
+  function frameBound(frames, t, skipEqual = false) {
     let lo = 0, hi = frames.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      if (frames[mid][0] < t) lo = mid + 1; else hi = mid;
+      const time = frames[mid][0];
+      if (time < t || (skipEqual && time === t)) lo = mid + 1; else hi = mid;
     }
     return lo;
   }
   function nearest(frames, t) {
-    const i = lowerBound(frames, t);
+    const i = frameBound(frames, t);
     return i === frames.length || (i && t - frames[i - 1][0] < frames[i][0] - t) ? i - 1 : i;
   }
   function visibleTrace(line) {
     if (!dialog.open) return line.trace;
     const {frames} = line;
     const points = [];
-    let i = lowerBound(frames, begin);
+    let i = frameBound(frames, begin);
     if (i) points.push(i - 1);
     while (i < frames.length && frames[i][0] <= end) {
       let min = i, max = i;
@@ -577,7 +585,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     event.preventDefault();
     if (!drag && event.deltaY) zoom(event.deltaY < 0 ? .8 : 1.25, xFraction(p.x), yFraction(p.y));
   }, {passive:false});
-  // Advance at least one displayed frame, even when the pointer is between samples.
+  // Advance to the next distinct timestamp across all lines.
   svg.onkeydown = event => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
@@ -588,11 +596,7 @@ for (const [chartIndex, chart] of [...document.querySelectorAll("figure[data-tar
     const right = event.key === "ArrowRight";
     let next = right ? end : begin;
     for (const {frames} of lines) {
-      let i = nearest(frames, cursorTime) + (right ? 1 : -1);
-      if (right && cursorTime < frames[0][0]) i = 0;
-      if (!right && cursorTime > frames.at(-1)[0]) i = frames.length - 1;
-      while (i >= 0 && i < frames.length && (right ? frames[i][0] <= cursorTime : frames[i][0] >= cursorTime))
-        i += right ? 1 : -1;
+      const i = right ? frameBound(frames, cursorTime, true) : frameBound(frames, cursorTime) - 1;
       if (i >= 0 && i < frames.length) next = right ? Math.min(next, frames[i][0]) : Math.max(next, frames[i][0]);
     }
     inspect(clamp(next, begin, end));

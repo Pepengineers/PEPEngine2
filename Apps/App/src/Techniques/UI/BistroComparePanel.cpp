@@ -2294,6 +2294,34 @@ std::vector<std::string> BistroComparePanel::Run::SearchPhaseDetails() const
     return lines;
 }
 
+bool BistroComparePanel::Run::HasTransferBudget() const
+{
+    return !TransferCalibration.empty() || std::any_of(ReconstructionTrials.begin(), ReconstructionTrials.end(), [](const auto& trial) {
+        return !Value(trial.second, "TransferBudget.Decision").empty();
+    });
+}
+
+std::string BistroComparePanel::Run::TransferTrialTitle(const std::string& id, const Values& fields)
+{
+    const auto& decision = Value(fields, "TransferBudget.Decision");
+    if (decision.empty()) return {};
+    return "#" + id + "  " + Value(fields, "Source") + "  /  " + decision + "  /  " + Value(fields, "TransferBudget.Outcome");
+}
+
+std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::TransferTrialRows(const Values& fields)
+{
+    std::vector<std::pair<std::string, std::string>> rows;
+    constexpr std::string_view prefix = "TransferBudget.";
+    for (const auto& [key, value] : fields)
+        if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome" && !value.empty())
+            rows.emplace_back(key.substr(prefix.size()), value);
+    for (const auto* key : {"BudgetSource", "PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
+        if (const auto& value = Value(fields, key); !value.empty()) rows.emplace_back("", value);
+    if (const auto& fps = Value(fields, "FPS"); !fps.empty())
+        rows.emplace_back("", fps + " FPS  /  p95 " + Value(fields, "P95ms") + " ms");
+    return rows;
+}
+
 void BistroComparePanel::DrawSearchDetails(const Run& run)
 {
     if (run.BaseBudget && ImGui::TreeNode("Search phases"))
@@ -2341,11 +2369,7 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
     drawReconstruction(run.ReconstructionDiscovery, DiscoveryColumns, "Reconstruction availability");
     drawReconstruction(run.Reconstructions, ComparisonColumns, "Reconstruction comparisons");
 
-    const bool hasTransfers = !run.TransferCalibration.empty() ||
-        std::any_of(run.ReconstructionTrials.begin(), run.ReconstructionTrials.end(), [](const auto& trial) {
-            return !Value(trial.second, "TransferBudget.Decision").empty();
-        });
-    if (hasTransfers && ImGui::TreeNode("Inter-adapter transfer budget"))
+    if (run.HasTransferBudget() && ImGui::TreeNode("Inter-adapter transfer budget"))
     {
         if (ImGui::TreeNode("Calibration"))
         {
@@ -2353,27 +2377,17 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 ImGui::TextWrapped("%s  %s", key.c_str(), value.c_str());
             ImGui::TreePop();
         }
-        ImGui::TextWrapped("Estimates use decimal MB and the profile's target frame rate.");
+        ImGui::TextWrapped("%s", Run::TransferBudgetNote);
         for (const auto& [id, fields] : run.ReconstructionTrials)
         {
-            const auto& decision = Value(fields, "TransferBudget.Decision");
-            if (decision.empty()) continue;
-            const auto& outcome = Value(fields, "TransferBudget.Outcome");
-            const auto& source = Value(fields, "Source");
+            const auto title = Run::TransferTrialTitle(id, fields);
+            if (title.empty()) continue;
             ImGui::PushID(id.c_str());
-            if (ImGui::TreeNode("TransferTrial", "#%s  %s  /  %s  /  %s",
-                id.c_str(), source.c_str(), decision.c_str(), outcome.c_str()))
+            if (ImGui::TreeNode("TransferTrial", "%s", title.c_str()))
             {
-                constexpr auto prefix = std::string_view("TransferBudget.");
-                for (const auto& [key, value] : fields)
-                    if (key.rfind(prefix, 0) == 0 && key != "TransferBudget.Decision" && key != "TransferBudget.Outcome")
-                        ImGui::TextWrapped("%s  %s", key.c_str() + prefix.size(), value.c_str());
-                for (const auto* key : {"BudgetSource", "PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
-                    if (const auto& value = Value(fields, key); !value.empty())
-                        ImGui::TextWrapped("%s", value.c_str());
-                const auto& fps = Value(fields, "FPS");
-                if (!fps.empty())
-                    ImGui::TextWrapped("%s FPS  /  p95 %s ms", fps.c_str(), Value(fields, "P95ms").c_str());
+                for (const auto& [label, value] : Run::TransferTrialRows(fields))
+                    if (label.empty()) ImGui::TextWrapped("%s", value.c_str());
+                    else ImGui::TextWrapped("%s  %s", label.c_str(), value.c_str());
                 ImGui::TreePop();
             }
             ImGui::PopID();
