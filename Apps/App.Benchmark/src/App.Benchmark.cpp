@@ -248,7 +248,7 @@ void BenchmarkApp::AdvanceBenchmark()
     {
         const auto& stage = BenchmarkStages[_stageIndex++];
         const auto result = render->SetFrameGraphConfiguration(stage.Configuration);
-        if (result != FrameGraphConfigurationResult::SUCCES)
+        if (result != FrameGraphConfigurationResult::SUCCESS)
         {
             Logger::Warn("Skipping benchmark stage '{}', FrameGraph configuration result: {}.", stage.Name, static_cast<int>(result));
             continue;

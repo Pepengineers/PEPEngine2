@@ -112,7 +112,7 @@ void RenderModule::Initialize()
 
     _primaryDevice = std::make_unique<GDX12Device>();
     _secondaryDevice = std::make_unique<GDX12Device>();
-    if (SetFrameGraphConfiguration(ConfigureDefaultPipeline) != FrameGraphConfigurationResult::SUCCES)
+    if (SetFrameGraphConfiguration(ConfigureDefaultPipeline) != FrameGraphConfigurationResult::SUCCESS)
     { throw std::runtime_error("Unable to initialize the default FrameGraph configuration."); }
     _metrics.Initialize();
     SubscribeToSceneManager();
@@ -152,7 +152,7 @@ FrameGraphConfigurationResult RenderModule::SetFrameGraphConfiguration(PipelineC
         }
         CompileFrameGraph(graph, resourcesChanged);
         _frameGraphConfiguration = configure;
-        return FrameGraphConfigurationResult::SUCCES;
+        return FrameGraphConfigurationResult::SUCCESS;
     }
     catch (const DxException& error)
     {
@@ -476,9 +476,9 @@ void RenderModule::RenderLoadingScreen(float progress)
 {
     progress = (std::max)(0.0f, (std::min)(progress, 1.0f));
 
-    auto* commandQueue = _primaryDevice->GetCommandQueue();
-    auto cmdList = commandQueue->GetCommandList();
     auto* backBuffer = _backBuffer->GetCurrentBuffer();
+    auto* commandQueue = backBuffer->GetDevice()->GetCommandQueue();
+    auto cmdList = commandQueue->GetCommandList();
 
     cmdList->EnhancedTextureBarrier({backBuffer->GetResource()->GetRenderTargetEnhBarrier()});
 

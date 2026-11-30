@@ -45,7 +45,7 @@ struct FrameGraphInputs
 enum class FrameGraphConfigurationResult
 {
     // The new configuration was compiled and is now active.
-    SUCCES,
+    SUCCESS,
     // The graph declarations or parameters are invalid.
     INVALID_CONFIGURATION,
     // The graph uses the secondary GPU, but no adapter distinct from the primary is available.

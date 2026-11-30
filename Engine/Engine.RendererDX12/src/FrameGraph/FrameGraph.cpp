@@ -881,6 +881,10 @@ struct CompiledFrameGraph::Runtime
     void RefreshImportedTexture(const PreparedImport& imported, FrameSlotResources& frameResources)
     {
         auto* importedTexture = (*imported.Provider)();
+        if (!importedTexture || importedTexture->GetDevice() != imported.Resource->DeviceResources->Device)
+        {
+            throw std::invalid_argument("Imported texture is missing or belongs to another GPU.");
+        }
         imported.Resource->ImportedTexture = importedTexture;
         for (auto* binding : imported.Bindings) { binding->Value = importedTexture; }
         frameResources.ExternalResources.push_back(importedTexture->GetResource()->D3DResource);
