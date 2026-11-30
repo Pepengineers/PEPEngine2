@@ -183,6 +183,9 @@ int main(int argc, char**)
             std::filesystem::path Path;
             ~ConfigCleanup() { std::error_code error; std::filesystem::remove(Path, error); }
         } configCleanup{ startupIni };
+        const auto overrideIni = ConsoleModule::GetOverrideConfigPath();
+        Require(!std::filesystem::exists(overrideIni), "Test executable must not have existing overrides");
+        ConfigCleanup overrideCleanup{overrideIni};
         struct StartupProbe : BenchmarkEngine
         {
             struct Member
@@ -222,13 +225,15 @@ int main(int argc, char**)
         { std::ofstream file(startupOverlay); file << "[ConsoleVariables]\nTest.Frames=4\nTest.Count=30\n"; }
         const auto custom = directory / "custom.ini";
         { std::ofstream file(custom); file << "[ConsoleVariables]\ntest.count=29\n"; }
+        std::filesystem::copy_file(startupIni, overrideIni);
+        { std::ofstream file(overrideIni, std::ios::binary | std::ios::app); file << "Test.Count=31\r\n"; }
         console.InitializeWithOverlay(startupOverlay, custom);
         const auto originalDirectory = std::filesystem::current_path();
         std::filesystem::current_path(directory);
         StartupProbe app(constructed, frames);
         std::filesystem::current_path(originalDirectory);
-        Require(constructed && app.Initialize() && count.GetInt() == 29,
-            "Explicit custom values must win over the profile and base before settings are frozen");
+        Require(constructed && app.Initialize() && count.GetInt() == 31,
+            "User overrides must win over the profile and base before settings are frozen");
         console.Initialize();
         Require(!frames.SetValue(5) && !frames.SetFromString("5") && frames.GetUInt() == 4,
             "ReadOnly must reject typed and text updates after startup");
@@ -247,7 +252,7 @@ int main(int argc, char**)
             "All supported CVar types must save through UI and typed setters");
         const auto readSaved = [&]
         {
-            std::ifstream file(startupIni, std::ios::binary);
+            std::ifstream file(overrideIni, std::ios::binary);
             return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         };
         bool countSaved = true, scaleSaved = true;
@@ -313,8 +318,8 @@ int main(int argc, char**)
                 {
                     _wchmod(Path.c_str(), _S_IREAD | _S_IWRITE);
                 }
-            } restore{startupIni};
-            Require(_wchmod(startupIni.c_str(), _S_IREAD) == 0, "Cannot make test INI read-only");
+            } restore{overrideIni};
+            Require(_wchmod(overrideIni.c_str(), _S_IREAD) == 0, "Cannot make test INI read-only");
             Require(!count.SetValue(99) && count.GetInt() == 43 && !frames.SetConfigFromString("6") &&
                 frames.GetConfigString() == "5" && readSaved() == saved,
                 "Failed atomic replacement must retain the original INI and active/pending values");
@@ -329,9 +334,10 @@ int main(int argc, char**)
         std::filesystem::remove(startupIni);
         Require(!console.SavePatchIni(startupIni, previous).Error.empty() && !std::filesystem::exists(startupIni),
             "Profile save must not create or overwrite the base INI");
+        std::filesystem::remove(overrideIni);
         Require(count.SetValue(44) && readSaved() == "[ConsoleVariables]\nTest.Count = 44\n",
             "First runtime edit must create a missing INI with the required section");
-        { std::ofstream file(startupIni, std::ios::binary); file << "; Example: [ConsoleVariables]\r\n"; }
+        { std::ofstream file(overrideIni, std::ios::binary); file << "; Example: [ConsoleVariables]\r\n"; }
         Require(count.SetValue(45) && readSaved() ==
             "; Example: [ConsoleVariables]\r\n[ConsoleVariables]\r\nTest.Count = 45\r\n",
             "A section mentioned only in a comment must not suppress the real header or change newlines");

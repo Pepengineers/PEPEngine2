@@ -96,7 +96,13 @@ namespace Engine::UI
                     IConsoleVariable* preset = nullptr;
                     if (probes && console.TryFindConsoleVariable(L"Render.ReflectionProbes.UseQualityPreset", preset))
                         patch.emplace_back(preset->GetName(), "true");
-                    if (const auto applied = console.ApplyPatch(patch); !applied.Error.empty()) Error = applied.Error;
+                    ConsoleVariablePatch previous;
+                    if (const auto applied = console.ApplyPatch(patch, &previous); !applied.Error.empty()) Error = applied.Error;
+                    else if (const auto saved = console.UpdateIni(ConsoleModule::GetOverrideConfigPath(), patch); !saved.Error.empty())
+                    {
+                        console.ApplyPatch(previous);
+                        Error = saved.Error;
+                    }
                     else Select(variable);
                     return;
                 }
@@ -839,7 +845,7 @@ namespace Engine::UI
                 editor.Draw(*variable);
                 ImGui::Spacing();
                 ImGui::Separator();
-                ImGui::TextWrapped("For changes across launches, edit Configs/Startup.ini.");
+                ImGui::TextWrapped("Setup changes are saved in Config/EngineOverride.ini.");
             }
             else if (hasMatches)
                 ImGui::TextDisabled("Select a setting to edit");

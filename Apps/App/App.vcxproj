@@ -183,7 +183,7 @@
     <ClInclude Include="src\Techniques\SceneTransparency.h" />
     <ClInclude Include="src\Techniques\SceneParticles.h" />
     <ClInclude Include="src\Techniques\UI\ScenePostUI.h" />
-    <None Include="Configs\Startup.ini" />
+    <None Include="Config\Engine.ini" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\App.Base\App.Base.vcxproj">
@@ -226,9 +226,9 @@
     <Copy SourceFiles="@(ReconstructionSDKNotice)" DestinationFiles="@(ReconstructionSDKNotice->'$(TargetDir)Licenses\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(NISShader)" DestinationFolder="$(TargetDir)Shaders\NIS" SkipUnchangedFiles="true" />
   </Target>
-  <Target Name="CopyAppStartup" AfterTargets="Build">
-    <MakeDir Directories="$(TargetDir)Configs" />
-    <Copy SourceFiles="$(ProjectDir)Configs\Startup.ini" DestinationFolder="$(TargetDir)Configs" SkipUnchangedFiles="true" />
+  <Target Name="CopyEngineConfiguration" AfterTargets="Build">
+    <MakeDir Directories="$(TargetDir)Config" />
+    <Copy SourceFiles="$(ProjectDir)Config\Engine.ini" DestinationFolder="$(TargetDir)Config" SkipUnchangedFiles="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

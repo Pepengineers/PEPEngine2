@@ -141,8 +141,7 @@ void Require(bool value, const char* message)
 	}
 }
 
-void ValidateStartupAdapters(ConsoleModule& console, const std::filesystem::path& startup,
-                             const std::vector<DeviceDesc>& adapters)
+void ValidateStartupAdapters(ConsoleModule& console, const std::vector<DeviceDesc>& adapters)
 {
     Require(!adapters.empty(), "Bistro requires a hardware GPU");
     for (size_t index = 0; index < adapters.size(); ++index)
@@ -170,30 +169,19 @@ void ValidateStartupAdapters(ConsoleModule& console, const std::filesystem::path
     }
     if (!invalid) return;
 
-    for (const auto& path : {startup, ConsoleModule::GetDefaultConfigPath()})
-    {
-        const auto result = console.UpdateIni(path, reset);
-        if (!result.Error.empty()) throw ConsoleConfigError(path.u8string() + ": " + result.Error);
-    }
     const auto result = console.ApplyPatch(reset);
     if (!result.Error.empty()) throw ConsoleConfigError(result.Error);
 }
 
 std::vector<DeviceDesc> PrepareStartup()
 {
-	const auto root = Engine::Core::GetExecutableDirectory();
-	std::filesystem::create_directories(root / "Config");
-	const auto startup = root / "Configs/Startup.ini";
-	std::filesystem::copy_file(startup, ConsoleModule::GetDefaultConfigPath(),
-	                           std::filesystem::copy_options::overwrite_existing);
-
 	ConsoleModule console;
 	std::vector<DeviceDesc> adapters;
 	const auto queueDefaults = BistroBenchmark::DefaultsPath();
 	const auto overlay = std::filesystem::exists(queueDefaults) ? queueDefaults : std::filesystem::path{};
 	console.InitializeWithOverlay(overlay, {}, [&] {
 		adapters = GDX12DeviceFactory::GetDeviceDescriptors();
-		ValidateStartupAdapters(console, startup, adapters);
+		ValidateStartupAdapters(console, adapters);
 	}, [](std::wstring& key)
 	{
 		MigrateBistroConfigKey(key);

@@ -110,6 +110,7 @@ public:
                                const std::function<void()>& BeforeLock = {}, IniKeyMigration migrate = nullptr);
 
     static std::filesystem::path GetDefaultConfigPath();
+    static std::filesystem::path GetOverrideConfigPath();
     ConsoleConfigResult LoadIni(const std::filesystem::path& Path, IniKeyMigration migrate = nullptr);
     static ConsoleConfigResult ReadPatchIni(const std::filesystem::path& Path, ConsoleVariablePatch& Out, IniKeyMigration migrate = nullptr);
     // Call between frames, with jobs quiescent. ReadOnly settings can only be patched during startup.

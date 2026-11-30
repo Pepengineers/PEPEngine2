@@ -98,6 +98,6 @@
     <ClInclude Include="src\Techniques\SceneTransparency.h" />
     <ClInclude Include="src\Techniques\SceneParticles.h" />
     <ClInclude Include="src\Techniques\UI\ScenePostUI.h" />
-    <None Include="Configs\Startup.ini" />
+    <None Include="Config\Engine.ini" />
   </ItemGroup>
 </Project>

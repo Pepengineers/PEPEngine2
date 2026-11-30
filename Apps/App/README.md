@@ -22,7 +22,7 @@ offscreen UI canvases and screen UI. The cloud picture retains its secondary
 adapter transport. Retired experimental particle/water transports and the old
 Editor/Benchmark application targets are not part of this renderer.
 
-### Finding settings in F1 and Startup.ini
+### Finding settings in F1 and Engine.ini
 
 Rendering settings are grouped by technique under `Render`. For example, `Render.AO` contains quality, algorithm, adapter, synchronization and queue settings. `Adapter` selects the GPU, `CrossSync` selects which remote publication the primary uses, and `AsyncCompute` requests local COMPUTE work. `Render.Queues.AsyncEnabled=false` forces local work onto DIRECT. Cloud picture, world canvas and game HUD use the same technique hierarchy (`Render.CloudPicture`, `Render.WorldCanvas`, `Render.GameHUD`). Scene population, physics and benchmark controls are under `App`.
 
@@ -31,7 +31,7 @@ Use `Render.Water` for the SPH simulation, `Render.ReflectionProbes` for local p
 ### Skeletal deformation placement
 
 In Debug, `Render.Skinning.NPC.Adapter` and `Render.Skinning.Fox.Adapter` select a DXGI hardware
-index in Startup.ini. Both default to `-1` (GPU0). Each skeletal component can
+index in Engine.ini. Both default to `-1` (GPU0). Each skeletal component can
 also change its own owner with `SetSkinningAdapter`. Instancing batches draws
 while each independently animated pose keeps its own deformation order.
 
@@ -49,7 +49,7 @@ cascade count for an entirely local CSM.
 
 Set the owner and synchronization for each local atlas page in F1 under
 **Render → Shadows → Local**, or use `Render.Shadows.Local.Page0.Adapter` and
-`Render.Shadows.Local.Page0.CrossSync` in `Configs/Startup.ini`. Numbering
+`Render.Shadows.Local.Page0.CrossSync` in `Config/Engine.ini`. Numbering
 starts at zero. Pages without an explicit assignment and pages assigned to
 unavailable adapters use the primary GPU. Each face follows the settings of
 the page where the packer places it. All pages default to Exact. Startup
@@ -75,7 +75,7 @@ Render.Shadows.Local.Page0.CrossSync = 3
 ### Early camera DepthNormals
 
 DepthNormals is enabled by default. Set `Render.DepthNormals.PrepassEnabled = false`
-in Startup.ini or the CVar editor to use the depth-only path. The packet
+in Engine.ini or the CVar editor to use the depth-only path. The packet
 `scene DepthNormals ready` publishes depth and a separate world-space
 normal/roughness target before the G-buffer. Opaque particles share one set of
 culled draws across both passes. Their depth/normal draw follows actual readers
@@ -270,12 +270,11 @@ non-finite count, and visibility counts for values below 0.999 and outside [0,1]
 
 ## Startup and controls
 
-`Configs/Startup.ini` is copied beside the executable by the build. At each start
-it replaces `Config/Engine.ini`. If a configured adapter index is missing,
-Bistro writes primary index `0` and sets all four technique indices to `-1`
-in both files. The log identifies the missing indices, the GPU running each
-technique and the source of each technique's first remote import.
-Edit the source Startup.ini to make startup settings persistent across builds.
+The build copies `Apps/App/Config/Engine.ini` to `Config/Engine.ini` beside the executable.
+Bistro loads that file, then optional benchmark defaults from `Config/BistroQueueDefaults.ini`,
+then user edits from `Config/EngineOverride.ini`. Setup creates the override on the first edit.
+Remove an override entry to inherit the project or benchmark setting on the next launch.
+If a configured GPU is missing, Bistro falls back to the primary GPU for that run.
 Bistro starts at Medium quality with Balanced TAAU (provider 5, quality 3).
 With provider 5, quality 0 or 1 selects native TAA. Presets
 `2` (Quality), `3` (Balanced), and `4` (Performance) enable TAAU at roughly

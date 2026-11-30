@@ -163,7 +163,7 @@ namespace
         const auto openError = _wfopen_s(&rawFile, path.c_str(), L"rb");
         if (openError == ENOENT && optional)
         {
-            Log::Info("Config", "INI not found; keeping C++ defaults: ", path);
+            Log::Info("Config", "INI not found: ", path);
             return {};
         }
         if (openError != 0) return {0, "Cannot open INI: " + std::generic_category().message(openError)};
@@ -248,7 +248,7 @@ bool IConsoleVariable::CanSetValue() const
 bool IConsoleVariable::SaveConfigValue(std::string_view value) const
 {
     if (!StartupComplete.load()) return true;
-    const auto path = ConsoleModule::GetDefaultConfigPath();
+    const auto path = ConsoleModule::GetOverrideConfigPath();
     const auto result = ConsoleModule{}.UpdateIni(path, {{Name, std::string(value)}});
     if (result.Error.empty()) return true;
     Log::Error("Config", "Cannot save ", Name, " to ", path, ": ", result.Error);
@@ -366,6 +366,11 @@ std::wstring_view IConsoleVariable::GetDescription() const
 std::filesystem::path ConsoleModule::GetDefaultConfigPath()
 {
     return Engine::Core::GetExecutableDirectory() / L"Config" / L"Engine.ini";
+}
+
+std::filesystem::path ConsoleModule::GetOverrideConfigPath()
+{
+    return GetDefaultConfigPath().parent_path() / L"EngineOverride.ini";
 }
 
 ConsoleConfigResult ConsoleModule::LoadIni(const std::filesystem::path& Path, IniKeyMigration migrate)
@@ -510,6 +515,11 @@ void ConsoleModule::InitializeWithOverlay(const std::filesystem::path& Overlay, 
             }
         }
         if (result.Error.empty()) result = ApplyPatch(patch);
+    }
+    if (result.Error.empty())
+    {
+        path = GetOverrideConfigPath();
+        result = LoadIni(path, migrate);
     }
     if (!result.Error.empty())
     {
