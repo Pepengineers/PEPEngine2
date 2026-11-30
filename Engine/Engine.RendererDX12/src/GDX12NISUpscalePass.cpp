@@ -131,5 +131,11 @@ void GDX12NISUpscalePass::ReleaseFeature()
 void GDX12NISUpscalePass::Check(sl::Result result, const char* operation)
 {
 	if (result != sl::Result::eOk)
-	{ throw std::runtime_error(std::string("ERROR: NIS failed to ") + operation + " (" + GDX12StreamlineSDK::ResultToString(result) + "). Check the reported SDK result, Streamline initialization, and NIS support on the primary adapter."); }
+	{
+		const auto message = std::string("ERROR: NIS failed to ") + operation + " (" + GDX12StreamlineSDK::ResultToString(result) + "). Check the reported SDK result, Streamline initialization, and NIS support on the primary adapter.";
+		if (result == sl::Result::eErrorAdapterNotSupported || result == sl::Result::eErrorNoSupportedAdapterFound ||
+			result == sl::Result::eErrorFeatureNotSupported || result == sl::Result::eErrorDriverOutOfDate)
+		{ throw UnsupportedDeviceFeatureError(message); }
+		throw std::runtime_error(message);
+	}
 }

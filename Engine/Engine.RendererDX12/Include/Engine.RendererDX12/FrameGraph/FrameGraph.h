@@ -122,11 +122,11 @@ public:
     uint32_t GetDevicePassFlags(EDeviceRole role) const;
     // Returns FrameGraph's CPU declarations
     const FrameGraphDefinition& GetDefinition() const { return *_definition; }
+    // Check initialized devices before replacing resources of the active configuration.
+    void ValidateDeviceRequirements() const;
     // Resolve requirements, allocate resources and initialize passes.
     std::unique_ptr<CompiledFrameGraph> Compile();
 private:
-    // Reject unsupported placement before calling providers or initializing passes.
-    void ValidateDeviceRequirements() const;
     template<class T, class... Args> NodeHandle AddPass(NodeId id, EDeviceRole role, Args&&... args)
     {
         static_assert(std::is_base_of_v<GDX12RenderPass, T>, "FrameGraph passes must implement GDX12RenderPass");

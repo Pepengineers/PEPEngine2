@@ -7,6 +7,7 @@
 #include <Engine.Core/Registries/MeshRegistry.h>
 #include <Engine.Core/Registries/TextureRegistry.h>
 #include <Engine.Core/AssetManager.h>
+#include <Common/Logger.h>
 
 #include <array>
 #include <chrono>
@@ -226,14 +227,12 @@ bool BenchmarkApp::Initialize()
     {
         return false;
     }
-    const auto& stage = BenchmarkStages.front();
     auto render = GetLocator().GetModule<RenderModule>();
-    render->SetGraphicsPipeline(stage.Configuration);
     _runCompletedListener = render->OnBenchmarkRunCompleted().AddListener([this]()
     {
         AdvanceBenchmark();
     });
-    render->StartBenchmarkRun(stage.Name, stage.Duration);
+    AdvanceBenchmark();
     return true;
 }
 
@@ -244,15 +243,20 @@ void BenchmarkApp::OnResize()
 
 void BenchmarkApp::AdvanceBenchmark()
 {
-    if (++_stageIndex == BenchmarkStages.size())
+    auto render = GetLocator().GetModule<RenderModule>();
+    while (_stageIndex < BenchmarkStages.size())
     {
-        PostQuitMessage(0);
+        const auto& stage = BenchmarkStages[_stageIndex++];
+        const auto result = render->SetFrameGraphConfiguration(stage.Configuration);
+        if (result != FrameGraphConfigurationResult::SUCCES)
+        {
+            Logger::Warn("Skipping benchmark stage '{}', FrameGraph configuration result: {}.", stage.Name, static_cast<int>(result));
+            continue;
+        }
+        render->StartBenchmarkRun(stage.Name, stage.Duration);
         return;
     }
-    const auto& stage = BenchmarkStages[_stageIndex];
-    auto render = GetLocator().GetModule<RenderModule>();
-    render->SetGraphicsPipeline(stage.Configuration);
-    render->StartBenchmarkRun(stage.Name, stage.Duration);
+    PostQuitMessage(0);
 }
 
 void BenchmarkApp::OnMouseDown(WPARAM btnState, int x, int y)

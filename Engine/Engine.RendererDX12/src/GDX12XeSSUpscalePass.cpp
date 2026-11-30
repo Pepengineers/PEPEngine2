@@ -103,7 +103,12 @@ void GDX12XeSSUpscalePass::ReleaseContext()
 void GDX12XeSSUpscalePass::Check(xess_result_t result, const char* operation)
 {
 	if (result != XESS_RESULT_SUCCESS)
-	{ throw std::runtime_error(std::string("ERROR: XeSS failed to ") + operation + " (" + XeSSResultToString(result) + "). Check the reported SDK result, XeSS context initialization, and device support."); }
+	{
+		const auto message = std::string("ERROR: XeSS failed to ") + operation + " (" + XeSSResultToString(result) + "). Check the reported SDK result, XeSS context initialization, and device support.";
+		if (result == XESS_RESULT_ERROR_UNSUPPORTED_DEVICE || result == XESS_RESULT_ERROR_UNSUPPORTED_DRIVER || result == XESS_RESULT_ERROR_UNSUPPORTED)
+		{ throw UnsupportedDeviceFeatureError(message); }
+		throw std::runtime_error(message);
+	}
 }
 
 std::string GDX12XeSSUpscalePass::XeSSResultToString(const xess_result_t result)

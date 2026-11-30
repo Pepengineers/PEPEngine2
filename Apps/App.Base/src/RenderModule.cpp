@@ -5,6 +5,7 @@
 
 #include "App.Base/Modules/SceneManagerModule.h"
 #include "Common/ConsoleVariables.h"
+#include "Common/Logger.h"
 #include "Engine.Core/AssetManager.h"
 
 #include "Engine.RendererDX12/GDX12SwapChain.h"
@@ -111,21 +112,96 @@ void RenderModule::Initialize()
 
     _primaryDevice = std::make_unique<GDX12Device>();
     _secondaryDevice = std::make_unique<GDX12Device>();
-    SetGraphicsPipeline(ConfigureDefaultPipeline);
+    if (SetFrameGraphConfiguration(ConfigureDefaultPipeline) != FrameGraphConfigurationResult::SUCCES)
+    { throw std::runtime_error("Unable to initialize the default FrameGraph configuration."); }
     _metrics.Initialize();
     SubscribeToSceneManager();
 }
 
-void RenderModule::SetGraphicsPipeline(PipelineConfiguration configure)
+FrameGraphConfigurationResult RenderModule::SetFrameGraphConfiguration(PipelineConfiguration configure)
 {
     FrameGraph graph(_primaryDevice.get(), _secondaryDevice.get());
+    try
+    {
+        ConfigureFrameGraph(graph, configure);
+        ValidateFrameGraphTopology(graph.GetDefinition());
+    }
+    catch (const std::bad_alloc&) { throw; }
+    catch (const UnsupportedDeviceFeatureError& error)
+    {
+        Logger::Error("FrameGraph requires unsupported adapter features: {}", error.what());
+        return FrameGraphConfigurationResult::UNSUPPORTED_DEVICE;
+    }
+    catch (const std::exception& error)
+    {
+        Logger::Error("Unable to configure FrameGraph: {}", error.what());
+        return FrameGraphConfigurationResult::INVALID_CONFIGURATION;
+    }
+
+    bool resourcesChanged = false;
+    auto result = FrameGraphConfigurationResult::INITIALIZATION_FAILED;
+    try
+    {
+        const bool useSecondaryGPU = graph.UsesDevice(DEVICE_ROLE_SECONDARY);
+        const auto flags = graph.GetDevicePassFlags(DEVICE_ROLE_PRIMARY) | graph.GetDevicePassFlags(DEVICE_ROLE_SECONDARY);
+        const bool useStreamline = (flags & RENDER_PASS_FLAG_USE_STREAMLINE) != 0;
+        if (!InitializeDevices(useSecondaryGPU, useStreamline))
+        {
+            Logger::Error("Unable to configure FrameGraph: passes use the secondary GPU, but no second adapter is available.");
+            return FrameGraphConfigurationResult::SECONDARY_GPU_UNAVAILABLE;
+        }
+        CompileFrameGraph(graph, resourcesChanged);
+        _frameGraphConfiguration = configure;
+        return FrameGraphConfigurationResult::SUCCES;
+    }
+    catch (const DxException& error)
+    {
+        if (error.ErrorCode == DXGI_ERROR_DEVICE_REMOVED || error.ErrorCode == DXGI_ERROR_DEVICE_RESET ||
+            error.ErrorCode == DXGI_ERROR_DEVICE_HUNG || error.ErrorCode == DXGI_ERROR_DRIVER_INTERNAL_ERROR) { throw; }
+        Logger::Error("Unable to initialize FrameGraph: {}", WStringToString(error.ToString()));
+        if (error.ErrorCode == DXGI_ERROR_UNSUPPORTED)
+        { result = FrameGraphConfigurationResult::UNSUPPORTED_DEVICE; }
+    }
+    catch (const std::bad_alloc&) { throw; }
+    catch (const UnsupportedDeviceFeatureError& error)
+    {
+        Logger::Error("FrameGraph requires unsupported adapter features: {}", error.what());
+        result = FrameGraphConfigurationResult::UNSUPPORTED_DEVICE;
+    }
+    catch (const std::logic_error& error)
+    {
+        Logger::Error("Invalid FrameGraph configuration: {}", error.what());
+        result = FrameGraphConfigurationResult::INVALID_CONFIGURATION;
+    }
+    catch (const std::exception& error)
+    {
+        Logger::Error("Unable to initialize FrameGraph: {}", error.what());
+    }
+
+    for (auto* device : {_primaryDevice.get(), _secondaryDevice.get()})
+    {
+        if (device->IsInitialized()) { ThrowIfFailed(device->GetDevice()->GetDeviceRemovedReason()); }
+    }
+    if (resourcesChanged && _frameGraphConfiguration)
+    {
+        // Restore shared scene state and the swap chain from the last successful configuration.
+        _frameGraph.reset();
+        FrameGraph previousGraph(_primaryDevice.get(), _secondaryDevice.get());
+        ConfigureFrameGraph(previousGraph, _frameGraphConfiguration);
+        CompileFrameGraph(previousGraph, resourcesChanged);
+    }
+    return result;
+}
+
+void RenderModule::ConfigureFrameGraph(FrameGraph& graph, PipelineConfiguration configure)
+{
+    if (!configure) { throw std::invalid_argument("FrameGraph configuration callback is null."); }
     const FrameGraphInputs inputs{
         graph.ImportTexture("back-buffer", [this]() { return _backBuffer->GetCurrentBuffer(); }),
         graph.ImportTexture("depth-stencil", [this]() { return _depthStencil.get(); }),
         graph.ImportTexturePerDevice("sky-box-map", [this](EDeviceRole role) { return GetSkyBoxMap(role); })
     };
     configure(graph, inputs);
-    CompileFrameGraph(graph);
 }
 
 void RenderModule::StartBenchmarkRun(const char* name, std::chrono::seconds duration)
@@ -186,8 +262,8 @@ GDX12Material* RenderModule::CreateMaterial(const std::string& name)
     material->Name = name;
     material->_CBufferIndex = static_cast<uint32_t>(_materials.size());
     _materials[name] = std::move(material);
-    ResizeSceneBuffers(_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
-    ResizeSceneBuffers(_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
 
     return _materials[name].get();
 }
@@ -217,9 +293,9 @@ GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* 
     _textures[name]->Name = name;
     _textures[name]->Source = *texture;
     if (GetDevicePassFlags(DEVICE_ROLE_PRIMARY) & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture, texture->GetType()); }
+    { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, _primaryResources.get(), texture, texture->GetType()); }
     if (GetDevicePassFlags(DEVICE_ROLE_SECONDARY) & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->SecondaryDeviceTexture = CreateDX12Texture(name, &_secondaryResources, texture, texture->GetType()); }
+    { _textures[name]->SecondaryDeviceTexture = CreateDX12Texture(name, _secondaryResources.get(), texture, texture->GetType()); }
 
     return _textures[name].get();
 }
@@ -383,9 +459,9 @@ void RenderModule::SubmitMesh(const Mesh* mesh, MeshHandle handle)
     if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
     if (_meshes.insert_or_assign(handle.GetValue(), mesh).second) { _meshUploadOrder.push_back(handle); }
     if (GetDevicePassFlags(DEVICE_ROLE_PRIMARY) & RENDER_PASS_FLAG_USE_GEOMETRY)
-    { _primaryResources.GeometryBuffer->AddMesh(mesh, handle); }
+    { _primaryResources->GeometryBuffer->AddMesh(mesh, handle); }
     if (GetDevicePassFlags(DEVICE_ROLE_SECONDARY) & RENDER_PASS_FLAG_USE_GEOMETRY)
-    { _secondaryResources.GeometryBuffer->AddMesh(mesh, handle); }
+    { _secondaryResources->GeometryBuffer->AddMesh(mesh, handle); }
 }
 
 void RenderModule::SetActiveCamera(CameraComponent* camera)
@@ -464,7 +540,7 @@ void RenderModule::UpdateRayTracingInstance(const StaticMeshRenderComponent& com
 void RenderModule::RemoveRayTracingInstance(const StaticMeshRenderComponent& component)
 {
     if (component._CBufferIndices.empty()) { return; }
-    for (auto* resources : {&_primaryResources, &_secondaryResources})
+    for (auto* resources : {_primaryResources.get(), _secondaryResources.get()})
         if (resources->RayTracingScene)
             resources->RayTracingScene->RemoveInstance(component._CBufferIndices.front());
 }
@@ -631,8 +707,8 @@ void RenderModule::UnsubscribeFromWorld(World& world)
 
 GDX12DeviceResources& RenderModule::GetDeviceResources(EDeviceRole role)
 {
-    if (role == DEVICE_ROLE_PRIMARY) { return _primaryResources; }
-    if (role == DEVICE_ROLE_SECONDARY) { return _secondaryResources; }
+    if (role == DEVICE_ROLE_PRIMARY) { return *_primaryResources; }
+    if (role == DEVICE_ROLE_SECONDARY) { return *_secondaryResources; }
     throw std::invalid_argument("ERROR: Given render device role is unsupported. Use DEVICE_ROLE_PRIMARY or DEVICE_ROLE_SECONDARY.");
 }
 
@@ -669,8 +745,8 @@ void RenderModule::OnTransformComponentCreated(World& world, Entity entity, Tran
     auto& data = _transformGPUData[&world][entity];
     data.CBufferIndex = _transformCount++;
     data.NumFramesDirty = GetFrameSlotCount();
-    ResizeSceneBuffers(_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
-    ResizeSceneBuffers(_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
     if (world.GetECS().Has<StaticMeshRenderComponent>(entity))
         world.GetECS().Get<StaticMeshRenderComponent>(entity).DirtyFlag = true;
     if (world.GetECS().Has<CameraComponent>(entity))
@@ -705,8 +781,8 @@ void RenderModule::OnCameraComponentCreated(World& world, Entity entity, CameraC
     component.DirtyFlag = true;
     if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
     component._CBufferIndex = _cameraCount++;
-    ResizeSceneBuffers(_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
-    ResizeSceneBuffers(_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
 }
 
 void RenderModule::OnCameraComponentDestroyed(World& world, Entity entity, CameraComponent& component)
@@ -761,8 +837,8 @@ void RenderModule::BindMesh(StaticMeshRenderComponent& component)
     // Keep submesh indices contiguous and in mesh order for DXR InstanceID + GeometryIndex lookup.
     for (size_t i = 0; i < mesh->GetSubMeshCount(); ++i)
         component._CBufferIndices.push_back(_instanceCount++);
-    ResizeSceneBuffers(_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
-    ResizeSceneBuffers(_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
+    ResizeSceneBuffers(*_primaryResources, GetDevicePassFlags(DEVICE_ROLE_PRIMARY));
+    ResizeSceneBuffers(*_secondaryResources, GetDevicePassFlags(DEVICE_ROLE_SECONDARY));
     component._boundMeshHandler = component.MeshHandler;
     component.DirtyFlag = true;
     WriteMeshDrawCommands(component);
@@ -781,7 +857,7 @@ void RenderModule::WriteMeshDrawCommands(const StaticMeshRenderComponent& compon
 void RenderModule::DisableMeshInstanceDrawCommands(const std::vector<UINT>& instances)
 {
     for (UINT instance : instances) _shadowSystem.RemoveCaster(instance);
-    for (auto* resources : {&_primaryResources, &_secondaryResources})
+    for (auto* resources : {_primaryResources.get(), _secondaryResources.get()})
         resources->SetMeshDrawCommands(instances, nullptr);
 }
 
@@ -795,13 +871,13 @@ void RenderModule::OnUpdate()
     if (!_frameGraph || _renderingSuspended) { return; }
     _frameGraph->WaitForCurrentFrameSlotResources();
     const auto frameSlotIndex = _frameGraph->GetCurrentFrameSlotResourcesIndex();
-    _primaryResources.CurrFrameConstantsIndex = frameSlotIndex;
-    _primaryResources.UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
+    _primaryResources->CurrFrameConstantsIndex = frameSlotIndex;
+    _primaryResources->UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
 
     if (_frameGraph->UsesDevice(DEVICE_ROLE_SECONDARY))
     {
-        _secondaryResources.CurrFrameConstantsIndex = frameSlotIndex;
-        _secondaryResources.UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
+        _secondaryResources->CurrFrameConstantsIndex = frameSlotIndex;
+        _secondaryResources->UpdateMainCB(_RPcommonData.WindowWidth, _RPcommonData.WindowHeight, _timer);
     }
     UpdateMaterials();
 }
@@ -829,8 +905,8 @@ void RenderModule::UpdateMaterials()
             material->DirtyFlag = false;
         }
         if (!material->_numFramesDirty) continue;
-        if (primary) _primaryResources.UpdateMaterialCB(*material);
-        if (secondary) _secondaryResources.UpdateMaterialCB(*material);
+        if (primary) _primaryResources->UpdateMaterialCB(*material);
+        if (secondary) _secondaryResources->UpdateMaterialCB(*material);
         --material->_numFramesDirty;
     }
 }
@@ -910,7 +986,67 @@ void RenderModule::BuildBackBuffer(GDX12DeviceResources& presentResources)
     _RPcommonData.WindowHeight = height;
 }
 
-void RenderModule::CompileFrameGraph(FrameGraph& graph)
+bool RenderModule::InitializeDevices(bool useSecondaryGPU, bool useStreamline)
+{
+    ComPtr<IDXGIAdapter4> primaryAdapter;
+    ComPtr<IDXGIAdapter4> secondaryAdapter;
+    if (!_primaryDevice->IsInitialized() || (useSecondaryGPU && !_secondaryDevice->IsInitialized()))
+    {
+        const auto adapters = GDX12DeviceFactory::GetDeviceDescriptors();
+        if (adapters.empty()) { throw std::runtime_error("No compatible GPU is available."); }
+        primaryAdapter = adapters.front().Adapter;
+        DXGI_ADAPTER_DESC3 primaryDescription{};
+        ThrowIfFailed(primaryAdapter->GetDesc3(&primaryDescription));
+        const auto primaryLuid = _primaryDevice->IsInitialized() ? _primaryDevice->GetAdapterLuid() : primaryDescription.AdapterLuid;
+        if (useSecondaryGPU)
+        {
+            for (const auto& adapter : adapters)
+            {
+                DXGI_ADAPTER_DESC3 description{};
+                ThrowIfFailed(adapter.Adapter->GetDesc3(&description));
+                if (description.AdapterLuid.LowPart != primaryLuid.LowPart || description.AdapterLuid.HighPart != primaryLuid.HighPart)
+                {
+                    secondaryAdapter = adapter.Adapter;
+                    break;
+                }
+            }
+            if (!secondaryAdapter) { return false; }
+        }
+    }
+
+    if (useStreamline)
+    {
+        auto& sdk = GDX12StreamlineSDK::Get();
+        if (!sdk.Initialize()) { throw std::runtime_error("Unable to initialize Streamline."); }
+        if (_primaryDevice->IsInitialized()) { sdk.CreateProxyDevice(_primaryDevice->GetDevice(), true); }
+    }
+
+    InitializeDevice(DEVICE_ROLE_PRIMARY, primaryAdapter);
+    if (useSecondaryGPU) { InitializeDevice(DEVICE_ROLE_SECONDARY, secondaryAdapter); }
+    return true;
+}
+
+void RenderModule::InitializeDevice(EDeviceRole role, ComPtr<IDXGIAdapter4> adapter)
+{
+    auto& device = role == DEVICE_ROLE_PRIMARY ? _primaryDevice : _secondaryDevice;
+    auto& resources = role == DEVICE_ROLE_PRIMARY ? _primaryResources : _secondaryResources;
+    if (device->IsInitialized()) { return; }
+    try
+    {
+        auto newResources = std::make_unique<GDX12DeviceResources>();
+        device->Role = role;
+        ThrowIfFailed(device->Initialize(adapter));
+        newResources->Initialize(device.get());
+        resources = std::move(newResources);
+    }
+    catch (...)
+    {
+        device = std::make_unique<GDX12Device>();
+        throw;
+    }
+}
+
+void RenderModule::CompileFrameGraph(FrameGraph& graph, bool& resourcesChanged)
 {
     std::optional<EDeviceRole> presentRole;
     for (const auto& [id, node] : graph.GetDefinition().Nodes)
@@ -941,40 +1077,12 @@ void RenderModule::CompileFrameGraph(FrameGraph& graph)
         }
     }
 
+    graph.ValidateDeviceRequirements();
     if (_frameGraph) { _frameGraph->WaitForGPUCompletion(); }
+    resourcesChanged = true;
     const auto primaryFlags = graph.GetDevicePassFlags(DEVICE_ROLE_PRIMARY);
     const auto secondaryFlags = graph.GetDevicePassFlags(DEVICE_ROLE_SECONDARY);
-    if ((primaryFlags | secondaryFlags) & RENDER_PASS_FLAG_USE_STREAMLINE)
-    {
-        auto& sdk = GDX12StreamlineSDK::Get();
-        sdk.Initialize();
-        if (_primaryDevice->IsInitialized()) { sdk.CreateProxyDevice(_primaryDevice->GetDevice(), true); }
-    }
-
-    if (!_primaryDevice->IsInitialized())
-    {
-        _primaryDevice->Role = DEVICE_ROLE_PRIMARY;
-        ThrowIfFailed(_primaryDevice->Initialize(GDX12DeviceFactory::GetMostPerformantAdapter()));
-        _primaryResources.Initialize(_primaryDevice.get());
-    }
-
     const bool dualGPUMode = graph.UsesDevice(DEVICE_ROLE_SECONDARY);
-    if (dualGPUMode && !_secondaryDevice->IsInitialized())
-    {
-        auto adapters = GDX12DeviceFactory::GetDeviceDescriptors();
-        auto secondary = std::find_if(adapters.begin(), adapters.end(), [this](const auto& adapter)
-        {
-            DXGI_ADAPTER_DESC3 desc = {};
-            ThrowIfFailed(adapter.Adapter->GetDesc3(&desc));
-            const auto primaryLuid = _primaryDevice->GetAdapterLuid();
-            return desc.AdapterLuid.LowPart != primaryLuid.LowPart || desc.AdapterLuid.HighPart != primaryLuid.HighPart;
-        });
-        if (secondary == adapters.end()) { throw std::runtime_error("ERROR: Given FrameGraph assigns passes to the secondary GPU, but no second adapter is available. Use "
-            "AddPrimaryGPUPass() for these passes or provide a second compatible GPU."); }
-        _secondaryDevice->Role = DEVICE_ROLE_SECONDARY;
-        ThrowIfFailed(_secondaryDevice->Initialize(secondary->Adapter));
-        _secondaryResources.Initialize(_secondaryDevice.get());
-    }
 
     auto& presentResources = GetDeviceResources(*presentRole);
     if (!_backBuffer || _backBuffer->GetCurrentBuffer()->GetDevice() != presentResources.Device)
@@ -984,14 +1092,15 @@ void RenderModule::CompileFrameGraph(FrameGraph& graph)
         BuildBackBuffer(presentResources);
     }
 
-    UploadSceneResources(_primaryResources, primaryFlags);
-    if (dualGPUMode) { UploadSceneResources(_secondaryResources, secondaryFlags); }
-    else { _secondaryResources.RayTracingScene.reset(); }
-    graph.SetDeviceResources(&_primaryResources, dualGPUMode ? &_secondaryResources : nullptr, &_RPcommonData);
+    UploadSceneResources(*_primaryResources, primaryFlags);
+    if (dualGPUMode) { UploadSceneResources(*_secondaryResources, secondaryFlags); }
+    graph.SetDeviceResources(_primaryResources.get(), dualGPUMode ? _secondaryResources.get() : nullptr, &_RPcommonData);
 
     _shadowSystem.DirectionalLightShadowMapResolution = directionalResolution;
     _shadowSystem.PointSpotLightShadowMapResolution = pointSpotResolution;
     _frameGraph = graph.Compile();
+    if (!(primaryFlags & RENDER_PASS_FLAG_USE_RAYTRACING)) { _primaryResources->RayTracingScene.reset(); }
+    if (!(secondaryFlags & RENDER_PASS_FLAG_USE_RAYTRACING)) { _secondaryResources->RayTracingScene.reset(); }
     MarkSceneDataDirty();
 }
 
@@ -1056,7 +1165,6 @@ void RenderModule::UploadSceneResources(GDX12DeviceResources& resources, uint32_
             if (!gpuTexture) { gpuTexture = CreateDX12Texture(entry.first, &resources, &texture.Source, texture.Source.GetType()); }
         }
     }
-    if (!(flags & RENDER_PASS_FLAG_USE_RAYTRACING)) { resources.RayTracingScene.reset(); }
 }
 
 void RenderModule::MarkSceneDataDirty()

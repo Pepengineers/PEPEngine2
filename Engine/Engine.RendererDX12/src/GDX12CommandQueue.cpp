@@ -3,6 +3,7 @@
 #include "Engine.RendererDX12/GDX12CommandList.h"
 #include "Engine.RendererDX12/GDX12StreamlineSDK.h"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -94,6 +95,13 @@ GDX12CommandList* GDX12CommandQueue::GetCommandList()
     rawPtr = commandList.get();
     _workingCommandLists.push_back(std::move(commandList));
     return rawPtr;
+}
+
+void GDX12CommandQueue::DiscardCommandList(GDX12CommandList* commandList) noexcept
+{
+    const auto list = std::find_if(_workingCommandLists.begin(), _workingCommandLists.end(), [commandList](const auto& entry)
+    { return entry.get() == commandList && entry->FenceValue == (std::numeric_limits<UINT64>::max)(); });
+    if (list != _workingCommandLists.end()) { _workingCommandLists.erase(list); }
 }
 
 void GDX12CommandQueue::ExecuteCommandList(GDX12CommandList* commandList)

@@ -111,6 +111,9 @@ struct FrameGraphPlan
     std::string GetDebugReport(const FrameGraphDefinition& definition, const FrameGraphCompileData& compileData) const;
 };
 
+// Check connections, required inputs and cycles without resolving imported textures or GPU resources.
+void ValidateFrameGraphTopology(const FrameGraphDefinition& graphDefinition);
+
 // Validate topology, resolve descriptions and rank the available transport methods.
 // Return a CPU plan; the runtime allocates GPU resources and initializes passes separately.
 FrameGraphPlan CompileFrameGraph(const FrameGraphDefinition& graphDefinition, const FrameGraphCompileData& compileData);

@@ -142,5 +142,10 @@ void GDX12HBAOPlusPass::OnResourcesRecreated(PassInitContext&)
 void GDX12HBAOPlusPass::Check(GFSDK_SSAO_Status result, const char* operation)
 {
     if (result != GFSDK_SSAO_OK)
-    { throw std::runtime_error(std::string("ERROR: HBAO+ failed to ") + operation + " (SDK status " + std::to_string(result) + ")."); }
+    {
+        const auto message = std::string("ERROR: HBAO+ failed to ") + operation + " (SDK status " + std::to_string(result) + ").";
+        if (result == GFSDK_SSAO_D3D_FEATURE_LEVEL_NOT_SUPPORTED)
+        { throw UnsupportedDeviceFeatureError(message); }
+        throw std::runtime_error(message);
+    }
 }

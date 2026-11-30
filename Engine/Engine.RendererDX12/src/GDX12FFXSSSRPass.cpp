@@ -121,7 +121,7 @@ void GDX12FFXSSSRPass::Initialize(PassInitContext& context)
     auto* resources = context.GetDeviceResources();
     const auto& features = resources->Device->GetDeviceFeatures().Features;
     if (features.HighestShaderModel() < D3D_SHADER_MODEL_6_2 || !features.WaveOps())
-    { throw std::runtime_error("ERROR: FidelityFX SSSR requires Shader Model 6.2 and wave operations."); }
+    { throw UnsupportedDeviceFeatureError("ERROR: FidelityFX SSSR requires Shader Model 6.2 and wave operations."); }
     GDX12RootSignatureDesc root;
     root.Constants = {6};
     root.NumSingleCBVSlots = 1;

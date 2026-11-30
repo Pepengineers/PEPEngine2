@@ -51,9 +51,10 @@ GDX12ShaderCompiler::GDX12ShaderCompiler()
 ComPtr<ID3DBlob> GDX12ShaderCompiler::CompileRayTracingLibrary(GDX12Device* device, const std::wstring& filename,
     const D3D_SHADER_MACRO* defines)
 {
-    if (!device || device->GetDeviceFeatures().Features.RaytracingTier() == D3D12_RAYTRACING_TIER_NOT_SUPPORTED
+    if (!device) { throw std::invalid_argument("ERROR: Ray tracing library compilation requires a device."); }
+    if (device->GetDeviceFeatures().Features.RaytracingTier() == D3D12_RAYTRACING_TIER_NOT_SUPPORTED
         || device->GetDeviceFeatures().Features.HighestShaderModel() < D3D_SHADER_MODEL_6_3)
-    { throw std::invalid_argument("ERROR: Ray tracing library requires DXR and Shader Model 6.3 or newer."); }
+    { throw UnsupportedDeviceFeatureError("ERROR: Ray tracing library requires DXR and Shader Model 6.3 or newer."); }
     return CompileShaderDXC(filename, defines, "", GetShaderTargetForModel(device, "lib"));
 }
 

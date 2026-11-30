@@ -4,6 +4,7 @@
 #include "FrameGraphDiagnostics.h"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <variant>
 
@@ -42,7 +43,7 @@ OutputPinRef NodeHandle::GetOutput(const PinId& id) const
 {
     auto definition = _definition.lock();
     if (!definition) { throw std::logic_error("ERROR: Given FrameGraph handle refers to a destroyed graph. Obtain a new handle from a live graph"); }
-    if (!definition->Nodes.at(_id).Description.Outputs.count(id)) 
+    if (!definition->Nodes.at(_id).Description.Outputs.count(id))
     { throw std::invalid_argument("ERROR: " + _id + ": output '" + id + "' is not declared. Declare the output in Describe()."); }
 
     return OutputPinRef(_definition, {_id, id});
@@ -282,6 +283,16 @@ struct CompiledFrameGraph::Runtime
     bool BatchLocalPasses = false;
     PassBatch LocalBatch;
     std::vector<std::string> Fallbacks;
+
+    // Setup can submit work before compilation fails, wait before releasing partial resources too.
+    ~Runtime()
+    {
+        const HRESULT primaryResult = Primary ? Primary->Device->TryFlush() : S_OK;
+        const HRESULT secondaryResult = Secondary ? Secondary->Device->TryFlush() : S_OK;
+        if (FAILED(primaryResult) || FAILED(secondaryResult))
+        { OutputDebugStringA("ERROR: GPU synchronization failed during FrameGraph destruction. Check the device removal reason.\n"); }
+        Passes.clear();
+    }
 
     GDX12DeviceResources* GetDeviceResources(EDeviceRole role) const { return role == DEVICE_ROLE_PRIMARY ? Primary : Secondary; }
     // DrawStream components are always submitted together, so their first buffer identifies the whole stream.
@@ -927,48 +938,69 @@ struct CompiledFrameGraph::Runtime
             // Reused outputs can still be read by another queue or adapter from the previous frame.
             for (const auto& port : pass.Ports) { commandQueue->GPUWait(GetLastUse(*port.Resource)); }
         }
+        std::vector<std::pair<GDX12Resource*, D3D12_RESOURCE_STATES>> importedStates;
+        if (!frameResources.MeasureFrame)
+        {
+            importedStates.reserve(Imports.size());
+            for (const auto& [id, provider] : Imports)
+            {
+                auto* resource = provider()->GetResource();
+                importedStates.emplace_back(resource, resource->GetCurrentState());
+            }
+        }
         auto* commandList = GetFrameCommandList(commandQueue, frameResources);
-        const auto role = pass.Node->DeviceRole;
-        if (pass.Pass->GetFlagValue(RENDER_PASS_FLAG_USE_RAYTRACING) && !frameResources.RayTracingPrepared[role])
+        try
         {
-            auto& scene = *deviceResources->RayTracingScene;
-            scene.Build(commandList, GetCurrentFrameSlotResourcesIndex());
-            // Retain the old allocation through every consumer of this frame if TLAS grows later.
-            frameResources.ExternalResources.push_back(scene.GetTLAS().GetResource().D3DResource);
-            frameResources.RayTracingPrepared[role] = true;
-        }
-        auto* passTimer = pass.Timer;
-        const auto timingSlot = GetPassTimingSlot(Frame);
+            const auto role = pass.Node->DeviceRole;
+            if (pass.Pass->GetFlagValue(RENDER_PASS_FLAG_USE_RAYTRACING) && !frameResources.RayTracingPrepared[role])
+            {
+                auto& scene = *deviceResources->RayTracingScene;
+                scene.Build(commandList, GetCurrentFrameSlotResourcesIndex());
+                // Retain the old allocation through every consumer of this frame if TLAS grows later.
+                frameResources.ExternalResources.push_back(scene.GetTLAS().GetResource().D3DResource);
+                frameResources.RayTracingPrepared[role] = true;
+            }
+            auto* passTimer = pass.Timer;
+            const auto timingSlot = GetPassTimingSlot(Frame);
 
-        if (passTimer) { passTimer->RecordBegin(commandList, timingSlot); }
-        PassInitContext initContext(deviceResources, Common, *pass.Node, Plan, Sources);
-        PassExecutionContext executionContext(initContext, commandList, Frame, GetCurrentFrameSlotResourcesIndex(), pass.Bindings);
-        PreparePassExternalResources(*pass.Pass, executionContext, frameResources);
-        for (const auto& port : pass.Ports)
-        { if (!port.AliasOutput) { ApplyPortState(commandList, port); } }
-        for (auto* output : pass.Outputs)
+            if (passTimer) { passTimer->RecordBegin(commandList, timingSlot); }
+            PassInitContext initContext(deviceResources, Common, *pass.Node, Plan, Sources);
+            PassExecutionContext executionContext(initContext, commandList, Frame, GetCurrentFrameSlotResourcesIndex(), pass.Bindings);
+            PreparePassExternalResources(*pass.Pass, executionContext, frameResources);
+            for (const auto& port : pass.Ports)
+            { if (!port.AliasOutput) { ApplyPortState(commandList, port); } }
+            for (auto* output : pass.Outputs)
+            {
+                output->HasUpdatedTextureArrayElements = false;
+                output->UpdatedTextureArrayElements.clear();
+            }
+            pass.Pass->Execute(executionContext);
+            // Alias outputs take their final state (e.g. PRESENT) after the pass has used their inputs.
+            for (const auto& port : pass.Ports) { ApplyPortState(commandList, port); }
+            for (const auto& port : pass.Ports)
+            { if (port.ReleaseToCommon) { TransitionFrameGraphResource(commandList, *port.Resource, D3D12_RESOURCE_STATE_COMMON); } }
+            if (passTimer) { passTimer->RecordEndAndResolve(commandList, timingSlot); }
+
+            if (batch)
+            {
+                LocalBatch.Lists.push_back(commandList);
+                LocalBatch.Timers.push_back(passTimer);
+                return;
+            }
+
+            pass.Completion = SubmitCommandList(commandQueue, commandList, frameResources);
+            if (passTimer) { passTimer->OnCommandListExecuted(pass.Completion.Value, timingSlot); }
+            for (const auto& port : pass.Ports) { GetLastUse(*port.Resource) = pass.Completion; }
+            for (auto* output : pass.Outputs) { output->ProducerReady = pass.Completion; }
+        }
+        catch (...)
         {
-            output->HasUpdatedTextureArrayElements = false;
-            output->UpdatedTextureArrayElements.clear();
+            // Discarded setup barriers never reached the GPU, preserve imported textures' actual states.
+            if (commandList->FenceValue == (std::numeric_limits<UINT64>::max)())
+            { for (const auto& [resource, state] : importedStates) { resource->SetCurrentState(state); } }
+            commandQueue->DiscardCommandList(commandList);
+            throw;
         }
-        pass.Pass->Execute(executionContext);
-        // Alias outputs take their final state (e.g. PRESENT) after the pass has used their inputs.
-        for (const auto& port : pass.Ports) { ApplyPortState(commandList, port); }
-        for (const auto& port : pass.Ports)
-        { if (port.ReleaseToCommon) { TransitionFrameGraphResource(commandList, *port.Resource, D3D12_RESOURCE_STATE_COMMON); } }
-        if (passTimer) { passTimer->RecordEndAndResolve(commandList, timingSlot); }
-
-        if (batch)
-        {
-            LocalBatch.Lists.push_back(commandList);
-            LocalBatch.Timers.push_back(passTimer);
-            return;
-        }
-
-        pass.Completion = SubmitCommandList(commandQueue, commandList, frameResources);
-        if (passTimer) { passTimer->OnCommandListExecuted(pass.Completion.Value, timingSlot); }
-        for (const auto& port : pass.Ports) { GetLastUse(*port.Resource) = pass.Completion; }
-        for (auto* output : pass.Outputs) { output->ProducerReady = pass.Completion; }
     }
 
     // BLAS compaction owns submissions, finish its cold preparation before recording frame lists.
@@ -1032,7 +1064,7 @@ void FrameGraph::ValidateDeviceRequirements() const
         const auto rayTracingTier = specs.Features.RaytracingTier();
         const auto shaderModel = specs.Features.HighestShaderModel();
         if (rayTracingTier >= D3D12_RAYTRACING_TIER_1_1 && shaderModel >= D3D_SHADER_MODEL_6_5) { continue; }
-        throw std::invalid_argument("ERROR: " + id + " [" + GetDeviceRoleName(node.DeviceRole) + ", " + specs.Name
+        throw UnsupportedDeviceFeatureError("ERROR: " + id + " [" + GetDeviceRoleName(node.DeviceRole) + ", " + specs.Name
             + "]: requires DXR 1.1 and Shader Model 6.5"
             + "; selected adapter supports DXR " + RayTracingTierToString(rayTracingTier)
             + " and Shader Model " + ShaderModelToString(shaderModel)
@@ -1150,14 +1182,7 @@ std::unique_ptr<CompiledFrameGraph> FrameGraph::Compile()
 }
 
 CompiledFrameGraph::CompiledFrameGraph(std::unique_ptr<Runtime> runtime) : _runtime(std::move(runtime)) {}
-CompiledFrameGraph::~CompiledFrameGraph()
-{
-    const HRESULT primaryResult = _runtime->Primary->Device->TryFlush();
-    const HRESULT secondaryResult = _runtime->Secondary ? _runtime->Secondary->Device->TryFlush() : S_OK;
-    if (FAILED(primaryResult) || FAILED(secondaryResult))
-    { OutputDebugStringA("ERROR: GPU synchronization failed during FrameGraph destruction. Check the device removal reason.\n"); }
-    _runtime->Passes.clear();
-}
+CompiledFrameGraph::~CompiledFrameGraph() = default;
 
 void CompiledFrameGraph::ExecuteFrame() { _runtime->ExecuteFrame(); }
 void CompiledFrameGraph::RequestFrameSlotResourcesRebuild() { _runtime->ResourceRebuildRequested = true; }

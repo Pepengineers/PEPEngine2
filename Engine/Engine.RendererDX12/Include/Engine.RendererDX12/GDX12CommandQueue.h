@@ -35,6 +35,8 @@ public:
 	// Returns a CommandList that you can work with.
 	// If all previously created lists are busy - a new one will be created.
 	GDX12CommandList* GetCommandList();
+	// Discard a list whose recording failed, submitted lists remain owned until their fence completes.
+	void DiscardCommandList(GDX12CommandList* commandList) noexcept;
 	void ExecuteCommandList(GDX12CommandList* commandList);
 	void ExecuteCommandLists(std::vector<GDX12CommandList*>& commandLists);
 

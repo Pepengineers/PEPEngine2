@@ -42,6 +42,20 @@ struct FrameGraphInputs
     OutputPinRef SkyBoxMap;
 };
 
+enum class FrameGraphConfigurationResult
+{
+    // The new configuration was compiled and is now active.
+    SUCCES,
+    // The graph declarations or parameters are invalid.
+    INVALID_CONFIGURATION,
+    // The graph uses the secondary GPU, but no adapter distinct from the primary is available.
+    SECONDARY_GPU_UNAVAILABLE,
+    // SDK, pass or graph resource initialization failed with a recoverable error.
+    INITIALIZATION_FAILED,
+    // The selected adapter or its driver does not support a required rendering feature.
+    UNSUPPORTED_DEVICE
+};
+
 class RenderModule final : public Module
 {
 public:
@@ -57,7 +71,8 @@ public:
     void DumpFrameGraphDebugReport() const;
     void ResetMetricsInterval() { _metrics.ResetInterval(); }
 
-    void SetGraphicsPipeline(PipelineConfiguration configure);
+    // Failure preserves a previous valid configuration, details are logged.
+    FrameGraphConfigurationResult SetFrameGraphConfiguration(PipelineConfiguration configure);
     void StartBenchmarkRun(const char* name, std::chrono::seconds duration);
     Event<>& OnBenchmarkRunCompleted() { return _metrics.OnRunCompleted; }
 
@@ -133,7 +148,7 @@ public:
     uint32_t GetDevicePassFlags(EDeviceRole role) const;
     bool PipelineHasFlag(EDeviceRole role, uint32_t flag) const;
     RenderPipelineCommonData* GetRenderPipelineCommonData();
-    uint32_t GetFrameSlotCount() const { return static_cast<uint32_t>(_primaryResources.FrameConstants.size()); }
+    uint32_t GetFrameSlotCount() const { return static_cast<uint32_t>(_primaryResources->FrameConstants.size()); }
 
 protected:
     void OnUpdate() override;
@@ -153,7 +168,12 @@ private:
     void DisableMeshInstanceDrawCommands(const std::vector<UINT>& instances);
     GDX12DeviceResources& GetDeviceResources(EDeviceRole role);
     void BuildBackBuffer(GDX12DeviceResources& presentResources);
-    void CompileFrameGraph(FrameGraph& graph);
+    void ConfigureFrameGraph(FrameGraph& graph, PipelineConfiguration configure);
+    // Return false only when a secondary GPU was requested but no distinct adapter is available.
+    bool InitializeDevices(bool useSecondaryGPU, bool useStreamline);
+    // Publish a device's resources only after initialization succeeds, failed attempts can be retried.
+    void InitializeDevice(EDeviceRole role, ComPtr<IDXGIAdapter4> adapter);
+    void CompileFrameGraph(FrameGraph& graph, bool& resourcesChanged);
     void UploadSceneResources(GDX12DeviceResources& resources, uint32_t flags);
     void ResizeSceneBuffers(GDX12DeviceResources& resources, uint32_t flags);
     void MarkSceneDataDirty();
@@ -186,8 +206,8 @@ private:
 
     ClusteredLightingGrid _lightingGrid;
     ShadowMapSystem _shadowSystem;
-    GDX12DeviceResources _primaryResources;
-    GDX12DeviceResources _secondaryResources;
+    std::unique_ptr<GDX12DeviceResources> _primaryResources = std::make_unique<GDX12DeviceResources>();
+    std::unique_ptr<GDX12DeviceResources> _secondaryResources = std::make_unique<GDX12DeviceResources>();
     std::unordered_map<std::string, std::unique_ptr<GPUTexture>> _textures;
     std::unordered_map<std::string, std::unique_ptr<GDX12Material>> _materials;
     std::unordered_map<uint32_t, const Mesh*> _meshes;
@@ -199,6 +219,7 @@ private:
     std::unique_ptr<GDX12Texture> _depthStencil;
     
     std::unique_ptr<CompiledFrameGraph> _frameGraph;
+    PipelineConfiguration _frameGraphConfiguration = nullptr;
 
     RenderingMetrics _metrics;
 

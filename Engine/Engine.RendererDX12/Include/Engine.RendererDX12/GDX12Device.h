@@ -1,8 +1,16 @@
 #pragma once
 
 #include "Engine.RendererDX12\D3DHelpers.h"
+#include <stdexcept>
 
 class GDX12CommandQueue;
+
+// Distinguishes missing adapter features from configuration and initialization errors.
+class UnsupportedDeviceFeatureError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
 
 //info on device capabilities
 struct DeviceSpecs

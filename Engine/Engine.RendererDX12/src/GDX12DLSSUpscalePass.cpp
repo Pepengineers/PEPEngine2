@@ -159,7 +159,13 @@ void GDX12DLSSUpscalePass::ReleaseFeature()
 void GDX12DLSSUpscalePass::Check(sl::Result result, const char* operation)
 {
 	if (result != sl::Result::eOk)
-	{ throw std::runtime_error(std::string("ERROR: DLSS failed to ") + operation + " (" + GDX12StreamlineSDK::ResultToString(result) + "). Check the reported SDK result, Streamline initialization, and DLSS support on the primary adapter."); }
+	{
+		const auto message = std::string("ERROR: DLSS failed to ") + operation + " (" + GDX12StreamlineSDK::ResultToString(result) + "). Check the reported SDK result, Streamline initialization, and DLSS support on the primary adapter.";
+		if (result == sl::Result::eErrorAdapterNotSupported || result == sl::Result::eErrorNoSupportedAdapterFound ||
+			result == sl::Result::eErrorFeatureNotSupported || result == sl::Result::eErrorDriverOutOfDate)
+		{ throw UnsupportedDeviceFeatureError(message); }
+		throw std::runtime_error(message);
+	}
 }
 
 void GDX12DLSSUpscalePass::SetConstants(sl::FrameToken* currentFrameToken, const RenderPipelineCommonData& common)

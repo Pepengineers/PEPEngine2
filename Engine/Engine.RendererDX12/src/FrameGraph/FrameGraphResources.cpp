@@ -50,8 +50,18 @@ namespace
     }
 
     GDX12TextureDesc TextureDescription(GDX12DeviceResources* owner, const ResourceDescription& description,
-        ComPtr<ID3D12Resource> external = nullptr)
+        ComPtr<ID3D12Resource> external, std::vector<std::unique_ptr<GDX12Descriptor>>& leases)
     {
+        // Own each reservation immediately, later descriptor or texture allocation can fail.
+        auto reserve = [&](GDX12DescriptorHeap* heap, UINT startIndex = 0)
+        {
+            auto descriptor = std::make_unique<GDX12Descriptor>();
+            descriptor->_heap = heap;
+            descriptor->HeapIndex = heap->GetAvailableIndex(startIndex);
+            const auto index = descriptor->HeapIndex;
+            leases.push_back(std::move(descriptor));
+            return index;
+        };
         GDX12TextureDesc desc;
         desc.Device = owner->Device;
         desc.Width = description.Width;
@@ -70,7 +80,7 @@ namespace
         if (desc.CreateSRV || desc.CreateUAV) { desc.SRV_UAV_Heap = owner->SRV_UAV_Heap.get(); }
         if (desc.CreateSRV)
         {
-            desc.SRVHeapIndex = owner->SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex);
+            desc.SRVHeapIndex = reserve(owner->SRV_UAV_Heap.get(), RendererResources_StartIndex);
             desc.SRVDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             desc.SRVDesc.Format = description.IsDepth() ? DXGI_FORMAT_R32_FLOAT : description.Format;
             if (description.Type == ResourceType::TextureCube)
@@ -93,7 +103,7 @@ namespace
         if (desc.CreateRTV)
         {
             desc.RTVHeap = owner->RTVHeap.get();
-            desc.RTVHeapIndex = owner->RTVHeap->GetAvailableIndex();
+            desc.RTVHeapIndex = reserve(owner->RTVHeap.get());
             desc.RTVDesc.Format = description.Format;
             desc.RTVDesc.ViewDimension = description.ArraySize == 1 ? D3D12_RTV_DIMENSION_TEXTURE2D : D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
             if (description.ArraySize > 1) { desc.RTVDesc.Texture2DArray.ArraySize = description.ArraySize; }
@@ -101,14 +111,14 @@ namespace
         if (desc.CreateDSV)
         {
             desc.DSVHeap = owner->DSVHeap.get();
-            desc.DSVHeapIndex = owner->DSVHeap->GetAvailableIndex();
+            desc.DSVHeapIndex = reserve(owner->DSVHeap.get());
             desc.DSVDesc.Format = DXGI_FORMAT_D32_FLOAT;
             desc.DSVDesc.ViewDimension = description.ArraySize == 1 ? D3D12_DSV_DIMENSION_TEXTURE2D : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
             if (description.ArraySize > 1) { desc.DSVDesc.Texture2DArray.ArraySize = description.ArraySize; }
         }
         if (desc.CreateUAV)
         {
-            desc.UAVHeapIndex = owner->SRV_UAV_Heap->GetAvailableIndex(RendererResources_StartIndex);
+            desc.UAVHeapIndex = reserve(owner->SRV_UAV_Heap.get(), RendererResources_StartIndex);
             desc.UAVDesc.Format = description.Format;
             desc.UAVDesc.ViewDimension = description.ArraySize == 1 ? D3D12_UAV_DIMENSION_TEXTURE2D : D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
             if (description.ArraySize > 1) { desc.UAVDesc.Texture2DArray.ArraySize = description.ArraySize; }
@@ -119,21 +129,8 @@ namespace
     std::unique_ptr<GDX12Texture> CreateTexture(GDX12DeviceResources* owner, const ResourceDescription& description,
         ComPtr<ID3D12Resource> external = nullptr)
     {
-        auto desc = TextureDescription(owner, description, external);
-        // The heap allocator reserves indices before resource creation can fail.
-        // Retain a lease until the texture has taken ownership of every descriptor.
         std::vector<std::unique_ptr<GDX12Descriptor>> leases;
-        auto lease = [&](GDX12DescriptorHeap* heap, UINT index)
-        {
-            auto descriptor = std::make_unique<GDX12Descriptor>();
-            descriptor->_heap = heap;
-            descriptor->HeapIndex = index;
-            leases.push_back(std::move(descriptor));
-        };
-        if (desc.CreateSRV) { lease(desc.SRV_UAV_Heap, desc.SRVHeapIndex); }
-        if (desc.CreateUAV) { lease(desc.SRV_UAV_Heap, desc.UAVHeapIndex); }
-        if (desc.CreateRTV) { lease(desc.RTVHeap, desc.RTVHeapIndex); }
-        if (desc.CreateDSV) { lease(desc.DSVHeap, desc.DSVHeapIndex); }
+        auto desc = TextureDescription(owner, description, external, leases);
         auto texture = std::make_unique<GDX12Texture>();
         texture->Initialize(desc);
         for (auto& descriptor : leases) { descriptor->HeapIndex = UINT(-1); }

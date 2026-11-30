@@ -53,7 +53,7 @@ namespace
 
     // Validate connected ports and record both input sources and producer dependencies.
     void BuildConnectionDependencies(const FrameGraphDefinition& graphDefinition, const std::vector<Connection>& graphConnections,
-        InputSources& inputSources, NodeDependencies& nodeDependencies)
+        InputSources& inputSources, NodeDependencies& nodeDependencies, bool validateResourceTypes)
     {
         for (const auto& graphConnection : graphConnections)
         {
@@ -66,11 +66,11 @@ namespace
             { throw std::invalid_argument("Setup passes read their inputs once and publish immutable outputs: " + FormatPinAddress(graphConnection.Target)); }
             if (!inputSources.emplace(graphConnection.Target, graphConnection.Source).second) { throw std::invalid_argument("ERROR: " + FormatPinAddress(graphConnection.Target) + ": input has multiple connected sources. Connect exactly one output to this input and remove duplicate "
                 "connections."); }
-            if (outputDescription.Type != inputDescription.Type)
+            if (validateResourceTypes && outputDescription.Type != inputDescription.Type)
             { throw std::invalid_argument("ERROR: " + FormatPinAddress(graphConnection.Target) + ": expected " + GetResourceTypeName(inputDescription.Type)
                 + ", but " + FormatPinAddress(graphConnection.Source) + " provides " + GetResourceTypeName(outputDescription.Type)
                 + ". Connect ports with matching resource types."); }
-            if (!outputDescription.Layout.empty() && !inputDescription.Layout.empty()
+            if (validateResourceTypes && !outputDescription.Layout.empty() && !inputDescription.Layout.empty()
                 && (outputDescription.Layout != inputDescription.Layout || outputDescription.Stride != inputDescription.Stride))
             { throw std::invalid_argument("ERROR: " + FormatPinAddress(graphConnection.Target) + ": expected layout '" + inputDescription.Layout
                 + "' with stride " + std::to_string(inputDescription.Stride) + ", but " + FormatPinAddress(graphConnection.Source) + " provides layout '"
@@ -151,6 +151,18 @@ namespace
                     "Compile()."); }
             }
         }
+    }
+
+    void BuildGraphTopology(const FrameGraphDefinition& graphDefinition, const std::vector<Connection>& graphConnections,
+        InputSources& inputSources, FrameGraphPlan& executionPlan, bool validateResourceTypes)
+    {
+        NodeDependencies nodeDependencies;
+        ValidateGraphNodes(graphDefinition, nodeDependencies);
+        BuildConnectionDependencies(graphDefinition, graphConnections, inputSources, nodeDependencies, validateResourceTypes);
+        AddExplicitDependencies(graphDefinition, nodeDependencies);
+        AddAliasWriteDependencies(graphDefinition, graphConnections, nodeDependencies);
+        BuildExecutionOrder(nodeDependencies, executionPlan);
+        ValidateRequiredInputs(graphDefinition, executionPlan.Order, inputSources);
     }
 
     // Resolve Render, Display, Fixed and SameAs extents through the current description resolver.
@@ -633,6 +645,13 @@ const PortDescription& FrameGraphDefinition::GetPortDescription(const PinAddress
     return node->second.Description.GetPortDescription(address.Pin);
 }
 
+void ValidateFrameGraphTopology(const FrameGraphDefinition& graphDefinition)
+{
+    FrameGraphPlan plan;
+    InputSources inputSources;
+    BuildGraphTopology(graphDefinition, GetSortedConnections(graphDefinition), inputSources, plan, false);
+}
+
 FrameGraphPlan CompileFrameGraph(const FrameGraphDefinition& graphDefinition, const FrameGraphCompileData& compileData)
 {
     if (!compileData.FrameSlotCount) { throw std::invalid_argument("ERROR: Given frame slot count is zero. Pass a frame slot count greater than zero."); }
@@ -643,12 +662,8 @@ FrameGraphPlan CompileFrameGraph(const FrameGraphDefinition& graphDefinition, co
         || (compileData.QueuePolicy == TransportQueuePolicy::Auto && compileData.FrameSlotCount > 1);
 
     InputSources inputSources;
-    NodeDependencies nodeDependencies;
-    ValidateGraphNodes(graphDefinition, nodeDependencies);
-    BuildConnectionDependencies(graphDefinition, graphConnections, inputSources, nodeDependencies);
-    AddExplicitDependencies(graphDefinition, nodeDependencies);
-    AddAliasWriteDependencies(graphDefinition, graphConnections, nodeDependencies);
-    for (const auto& [id, dependencies] : nodeDependencies)
+    BuildGraphTopology(graphDefinition, graphConnections, inputSources, executionPlan, true);
+    for (const auto& [id, dependencies] : executionPlan.Dependencies)
     {
         if (!graphDefinition.Nodes.at(id).Description.RunOnceDuringSetup) { continue; }
         for (const auto& dependency : dependencies)
@@ -660,9 +675,6 @@ FrameGraphPlan CompileFrameGraph(const FrameGraphDefinition& graphDefinition, co
             { throw std::invalid_argument("One-time pass " + id + " depends on per-frame pass " + dependency); }
         }
     }
-    BuildExecutionOrder(nodeDependencies, executionPlan);
-    ValidateRequiredInputs(graphDefinition, executionPlan.Order, inputSources);
-
     const auto resourceDescriptions = ResolveResourceDescriptions(graphDefinition, compileData, inputSources, executionPlan.Order);
     BuildResourcePlacementPlans(graphDefinition, compileData, graphConnections, inputSources, resourceDescriptions, executionPlan);
     SelectResourceReuse(graphDefinition, compileData, inputSources, executionPlan);
