@@ -43,7 +43,7 @@
     <Import Project="..\..\MSBuild\Props\PEPEngine.External.ImGui.props" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros">
-    <LocalDebuggerWorkingDirectory>$(TargetDir)</LocalDebuggerWorkingDirectory>
+    <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>false</LinkIncremental>
