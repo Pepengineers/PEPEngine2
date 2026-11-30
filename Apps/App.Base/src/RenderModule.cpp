@@ -598,7 +598,6 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     auto& ecs = world.GetECS();
     auto& transformPool = ecs.GetPool<TransformComponent>();
     auto& cameraPool = ecs.GetPool<CameraComponent>();
-    auto& renderCompPool = ecs.GetPool<StaticMeshRenderComponent>();
 
     auto& meshes = ecs.GetPool<StaticMeshRenderComponent>();
     meshes.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
@@ -622,10 +621,6 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     cameraPool.OnComponentDestroyed.RemoveListener(subscriptions.CameraDestroyed);
     cameraPool.OnComponentUpdated.RemoveListener(subscriptions.CameraUpdated);
     
-    renderCompPool.OnComponentCreated.RemoveListener(subscriptions.RenderCompCreated);
-    renderCompPool.OnComponentDestroyed.RemoveListener(subscriptions.RenderCompDestroyed);
-    renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
-
     auto& lightPool = ecs.GetPool<LightComponent>();
     lightPool.OnComponentCreated.RemoveListener(subscriptions.LightCreated);
     lightPool.OnComponentUpdated.RemoveListener(subscriptions.LightUpdated);

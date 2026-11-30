@@ -2036,15 +2036,10 @@ static bool ParseStaticMeshRender(
         }
     }
 
-    auto& component = entity.AddComponent<StaticMeshRenderComponent>(
+    entity.AddComponent<StaticMeshRenderComponent>(
         meshHandle,
         materials
     );
-
-    if (const Engine::Core::Mesh* cpuMesh = context.ResolveCpuMesh(meshId))
-    {
-        component.Bounds = cpuMesh->GetBounds();
-    }
 
     return true;
 }
