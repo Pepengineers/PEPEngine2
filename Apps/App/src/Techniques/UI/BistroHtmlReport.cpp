@@ -121,7 +121,7 @@ std::string CompactName(std::string_view name)
     return compact;
 }
 
-std::string ShortGpuName(std::string label)
+std::string CompactHardwareName(std::string label)
 {
     if (const auto end = label.find("] "); !label.empty() && label.front() == '[' && end != label.npos)
         label.erase(0, end + 2);
@@ -135,7 +135,18 @@ std::string ShortGpuName(std::string label)
         if (word != "NVIDIA" && word != "GeForce" && word != "AMD" && word != "ATI" &&
             word != "Intel" && word != "Qualcomm" && word != "GPU")
             result += CompactName(word);
-    return result.empty() ? "GPU" : result;
+    return result;
+}
+
+std::string ReportGpuName(const std::string& label, const std::string& processor)
+{
+    if (processor == "AMD Ryzen 7 5700G" && label.find("] AMD Radeon") != label.npos)
+        return "Vega8-5700G";
+
+    auto gpu = CompactHardwareName(label);
+    if (gpu.empty()) gpu = "GPU";
+    if (const auto cpu = CompactHardwareName(processor); !cpu.empty()) gpu += "-" + cpu;
+    return gpu;
 }
 
 fs::path SaveReport(const fs::path& directory, const std::wstring& name, const std::string& page)
@@ -599,7 +610,10 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
     const auto& date = run.RunDate;
     const bool hasDate = date.size() == 10 && date.find_first_not_of("0123456789-") == date.npos;
     auto name = mode + "-" + (map.empty() ? "UnknownMap" : map) + "-" + (hasDate ? date : "UnknownDate") + "-";
-    name += run.Passes.empty() ? "NoGPU" : ShortGpuName(Value(run.Settings, "PrimaryAdapter"));
-    for (const auto& peer : run.MeasuredPeers) name += "_" + ShortGpuName(peer);
+    const auto gpuName = [&run](const std::string& label) {
+        return ReportGpuName(label, Value(run.IntegratedProcessors, label));
+    };
+    name += run.Passes.empty() ? "NoGPU" : gpuName(Value(run.Settings, "PrimaryAdapter"));
+    for (const auto& peer : run.MeasuredPeers) name += "_" + gpuName(peer);
     return SaveReport(directory, fs::u8path(name).native(), page);
 }

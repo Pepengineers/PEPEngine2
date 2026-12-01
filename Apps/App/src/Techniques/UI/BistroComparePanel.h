@@ -86,6 +86,7 @@ class BistroComparePanel
         std::string Id, Label, Mode, Profile, MapId, RouteId, FinalStatus, SelectedImage;
         std::string MapName, DisplayMode, Output, Timestamp, RunDate, DetailsError;
         std::set<std::string> MeasuredPeers;
+        Values IntegratedProcessors;
         double SaveSeconds = 0;
         std::optional<double> PresetSaveSeconds;
         std::optional<double> SummaryFps, MinimumFps, TargetFps;

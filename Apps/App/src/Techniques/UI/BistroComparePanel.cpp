@@ -565,6 +565,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
     run.Reconstructions.clear();
     run.Winners = {};
     run.MeasuredPeers.clear();
+    run.IntegratedProcessors.clear();
     Values adapterLabels;
     for (const auto& [key, value] : data.Fields)
     {
@@ -580,6 +581,8 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
         else if (key == "MapId") run.MapId = value;
         else if (key == "RunDate") run.RunDate = value;
         else if (key == "MeasuredPeer" && !value.empty()) run.MeasuredPeers.insert(value);
+        else if (constexpr std::string_view prefix = "IntegratedAdapter."; key.rfind(prefix, 0) == 0)
+            run.IntegratedProcessors[key.substr(prefix.size())] = value;
         else if (key == "RequestedOutput") run.Output = value;
         else if (key == "PrimaryAdapter")
         {

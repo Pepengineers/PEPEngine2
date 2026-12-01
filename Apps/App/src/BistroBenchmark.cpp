@@ -11,6 +11,41 @@
 #include <cstdio>
 #include <ctime>
 #include <sstream>
+#include <dxcore.h>
+
+#pragma comment(lib, "dxcore.lib")
+
+namespace
+{
+void RecordIntegratedAdapters(BistroBenchmarkData::RunJournal& journal, const BistroRender::QueueSubmission& submissions)
+{
+    ComPtr<IDXCoreAdapterFactory> factory;
+    if (FAILED(DXCoreCreateAdapterFactory(IID_PPV_ARGS(factory.GetAddressOf())))) return;
+
+    wchar_t buffer[256]{};
+    DWORD size = sizeof(buffer);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, LR"(HARDWARE\DESCRIPTION\System\CentralProcessor\0)",
+            L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) return;
+
+    std::wstring_view model(buffer);
+    for (const std::wstring_view suffix : {L" with ", L" w/ ", L" @"})
+        model = model.substr(0, model.find(suffix));
+    const auto first = model.find_first_not_of(L" \t");
+    if (first == model.npos) return;
+    model = model.substr(first, model.find_last_not_of(L" \t") - first + 1);
+    const auto processor = std::filesystem::path(model).u8string();
+
+    const auto record = [&](BistroRender::Id id) {
+        ComPtr<IDXCoreAdapter> adapter;
+        bool integrated = false;
+        if (SUCCEEDED(factory->GetAdapterByLuid(submissions.AdapterLuid(id), adapter.GetAddressOf())) &&
+            SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, &integrated)) && integrated)
+            journal.Config("IntegratedAdapter." + submissions.AdapterLabel(id), processor);
+    };
+    record(0);
+    for (const int index : submissions.BenchmarkAdapterIndices()) record(index + 1);
+}
+}
 
 BistroBenchmark::Pose BistroBenchmark::Shot::Sample(float time) const
 {
@@ -853,6 +888,7 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     _journal.Config("RouteId", _launch.Level->Route);
     _journal.Config("RequestedOutput", std::to_string(_launch.Output.first) + "x" + std::to_string(_launch.Output.second));
     _journal.Config("PrimaryAdapter", submissions.AdapterLabel(0));
+    RecordIntegratedAdapters(_journal, submissions);
     if (action == Action::MultiGPU)
     {
         _journal.Config("AllowUpscalers", _launch.AllowUpscalers ? "true" : "false");
