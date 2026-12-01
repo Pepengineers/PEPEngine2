@@ -28,8 +28,9 @@ namespace Engine::UI
 
     void BeginFrame();
 
-    void BeginDockspace();
+    bool BeginDockspace(bool canSave);
     void EndDockspace();
+    void DrawSaveStatus(bool saved, float elapsed);
 
     void Render(GDX12CommandList* cmdList, GDX12Texture* backBuffer);
 

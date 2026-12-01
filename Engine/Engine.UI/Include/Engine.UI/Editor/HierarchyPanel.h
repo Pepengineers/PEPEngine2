@@ -15,7 +15,7 @@ namespace Engine::UI
     class HierarchyPanel
     {
     public:
-        void Draw(SceneManagerModule* sceneManager);
+        void Draw(SceneManagerModule* sceneManager, bool saveRequested = false);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
         void LoadIcons(RenderModule& renderer);
 

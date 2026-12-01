@@ -15,7 +15,7 @@
 
 namespace Engine::UI
 {
-    void HierarchyPanel::Draw(SceneManagerModule* sceneManager)
+    void HierarchyPanel::Draw(SceneManagerModule* sceneManager, bool saveRequested)
     {
         using Placement = World::HierarchyPlacement;
         constexpr char dragType[] = "HIERARCHY_ENTITY";
@@ -72,13 +72,18 @@ namespace Engine::UI
             clearRename();
         };
 
+        const bool hasWorlds = sceneManager && sceneManager->GetWorldCount() > 0;
         if (!ImGui::Begin("Hierarchy"))
         {
+            if (saveRequested)
+            {
+                finishRename();
+            }
             ImGui::End();
             return;
         }
 
-        ImGui::BeginDisabled(!sceneManager || sceneManager->GetWorldCount() == 0);
+        ImGui::BeginDisabled(!hasWorlds);
 
         if (ImGui::Button("+"))
         {
@@ -121,7 +126,6 @@ namespace Engine::UI
             : std::string_view(_searchText).substr(first, _searchText.find_last_not_of(whitespace) - first + 1);
         const bool searching = !search.empty();
 
-        const bool hasWorlds = sceneManager && sceneManager->GetWorldCount() != 0;
         if (!hasWorlds)
         {
             _selectedWorld = nullptr;
@@ -611,7 +615,7 @@ namespace Engine::UI
             }
         }
 
-        if (!renameRowDrawn)
+        if (!renameRowDrawn || saveRequested)
         {
             finishRename();
         }
@@ -650,27 +654,42 @@ namespace Engine::UI
             auto deleteEntityChildren = deleteWorld->GetSubtree(deleteEntity);
 
             //we cannot delete something that has active camera in a subtree
-            auto activeCameraIt = std::find(deleteEntityChildren.begin(), deleteEntityChildren.end(), deleteWorld->ActiveCamera);
-            if (activeCameraIt == deleteEntityChildren.end())
+            const auto isDeleted = [&](Entity entity)
+            {
+                return std::find(deleteEntityChildren.begin(), deleteEntityChildren.end(), entity) != deleteEntityChildren.end();
+            };
+            if (!isDeleted(deleteWorld->ActiveCamera))
             {
                 for (Entity child : deleteEntityChildren)
                 {
                     ecs.DestroyEntity(child);
-                };
+                }
 
-                if (_cutWorld == deleteWorld && std::find(deleteEntityChildren.begin(), deleteEntityChildren.end(), _cutEntity) != deleteEntityChildren.end())
+                ecs.ForEachEntity([&](Entity entity)
+                {
+                    if (ecs.Has<SplineFollowComponent>(entity) && isDeleted(ecs.Get<SplineFollowComponent>(entity).CurveEntity))
+                    {
+                        ecs.Remove<SplineFollowComponent>(entity);
+                    }
+                    if (ecs.Has<LookAtTargetComponent>(entity) && isDeleted(ecs.Get<LookAtTargetComponent>(entity).TargetEntity))
+                    {
+                        ecs.Remove<LookAtTargetComponent>(entity);
+                    }
+                });
+
+                if (_cutWorld == deleteWorld && isDeleted(_cutEntity))
                 {
                     _cutWorld = nullptr;
                     _cutEntity = InvalidEntity;
                 }
 
-                if (_selectedWorld == deleteWorld && std::find(deleteEntityChildren.begin(), deleteEntityChildren.end(), _selectedEntity) != deleteEntityChildren.end())
+                if (_selectedWorld == deleteWorld && isDeleted(_selectedEntity))
                 {
                     _selectedWorld = nullptr;
                     _selectedEntity = InvalidEntity;
                 }
 
-                if (_worldToRename == deleteWorld && std::find(deleteEntityChildren.begin(), deleteEntityChildren.end(), _entityToRename) != deleteEntityChildren.end())
+                if (_worldToRename == deleteWorld && isDeleted(_entityToRename))
                 {
                     _entityToRename = InvalidEntity;
                     _worldToRename = nullptr;

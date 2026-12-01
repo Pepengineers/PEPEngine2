@@ -1,4 +1,6 @@
 #include <App.Base/App.h>
+#include <chrono>
+#include <optional>
 
 #include "Engine.UI/EditorUI.h"
 #include "Engine.UI/Editor/HierarchyPanel.h"
@@ -39,6 +41,8 @@ private:
     float _maxCameraSpeed = 10000.0f;
 
     Engine::UI::HierarchyPanel _hierarchyPanel;
+    std::optional<bool> _saveStatus;
+    std::chrono::steady_clock::time_point _saveTime;
 };
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prevInstance, PSTR cmdLine, int showCmd)
@@ -138,12 +142,24 @@ void EditorApp::Update(const GameTimer& gameTimer)
 
 void EditorApp::Render(const GameTimer& gameTimer)
 {
+    const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
     Engine::UI::BeginFrame();
-    Engine::UI::BeginDockspace();
+    const bool saveRequested = Engine::UI::BeginDockspace(sceneManager && sceneManager->GetWorldCount() > 0);
 
-    _hierarchyPanel.Draw(GetLocator().GetModule<SceneManagerModule>().get());
+    _hierarchyPanel.Draw(sceneManager.get(), saveRequested);
 
     Engine::UI::EndDockspace();
+
+    if (saveRequested)
+    {
+        _saveStatus = sceneManager->SaveScene();
+        _saveTime = std::chrono::steady_clock::now();
+    }
+    if (_saveStatus)
+    {
+        const auto elapsed = std::chrono::steady_clock::now() - _saveTime;
+        Engine::UI::DrawSaveStatus(*_saveStatus, std::chrono::duration<float>(elapsed).count());
+    }
     
     App::Render(gameTimer);
 }
@@ -254,7 +270,11 @@ void EditorApp::OnKeyboardInput(const GameTimer& gameTimer)
     bool moved = false;
 
     if (GetAsyncKeyState('W') & 0x8000) { camera.Location -= forward * speed * dt; moved = true; }
-    if (GetAsyncKeyState('S') & 0x8000) { camera.Location += forward * speed * dt; moved = true; }
+    if (!(GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState('S') & 0x8000))
+    {
+        camera.Location += forward * speed * dt;
+        moved = true;
+    }
     if (GetAsyncKeyState('A') & 0x8000) { camera.Location += right * speed * dt; moved = true; }
     if (GetAsyncKeyState('D') & 0x8000) { camera.Location -= right * speed * dt; moved = true; }
     if (GetAsyncKeyState('Q') & 0x8000) { camera.Location -= up * speed * dt * 0.5f; moved = true; }

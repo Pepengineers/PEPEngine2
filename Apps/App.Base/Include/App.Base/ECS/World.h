@@ -22,6 +22,11 @@ struct WorldDesc {
     // todo add obj count and some basic info
 };
 
+struct WorldEntityId
+{
+    std::string Value;
+};
+
 using WorldECS = ECSStorage<
     TransformComponent,
     VelocityComponent,
@@ -32,7 +37,8 @@ using WorldECS = ECSStorage<
     SplineCurveComponent,
     SplineFollowComponent,
     LookAtTargetComponent,
-    ParentComponent
+    ParentComponent,
+    WorldEntityId
 >;
 
 class World {
@@ -58,6 +64,7 @@ public:
     const WorldECS& GetECS() const;
 
     void SetName(std::string name);
+    const std::string& GetName() const { return _desc.Name; }
 
     const std::filesystem::path& GetPath() const;
     

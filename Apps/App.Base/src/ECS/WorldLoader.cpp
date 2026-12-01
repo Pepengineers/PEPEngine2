@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1927,6 +1928,7 @@ static bool CreateWorldEntity(WorldLoadContext& context, ryml::NodeRef entityNod
     auto entity = ecs.CreateEntity();
 
     context.EntitiesById.emplace(id, entity.GetId());
+    entity.AddComponent<WorldEntityId>(WorldEntityId{std::move(id)});
 
     return true;
 }
@@ -2244,6 +2246,35 @@ static bool LoadEntityComponentWithRefs(
 
         ryml::NodeRef components = entityNode["Components"];
 
+    if (components.has_child("Parent"))
+    {
+        ryml::NodeRef node = components["Parent"];
+        if (!node.is_map())
+        {
+            return false;
+        }
+
+        Entity parent = InvalidEntity;
+        if (node.has_child("Entity"))
+        {
+            std::string parentId;
+            node["Entity"] >> parentId;
+            parent = context.ResolveEntity(parentId);
+            if (parent == InvalidEntity || !context.World->CanSetParent(runtimeEntity, parent))
+            {
+                Logger::Error("Invalid parent '{}' for world entity '{}'", parentId, id);
+                return false;
+            }
+        }
+
+        size_t order = InvalidIndex;
+        if (node.has_child("SiblingOrder"))
+        {
+            node["SiblingOrder"] >> order;
+        }
+        entity.AddComponent<ParentComponent>(parent, order);
+    }
+
         if (components.has_child("LookAtTarget"))
         {
             ryml::NodeRef node = components["LookAtTarget"];
@@ -2357,10 +2388,273 @@ static bool LoadEntityComponentsWithRefs(
     return true;
 }
 
+namespace
+{
+    void WriteString(ryml::NodeRef node, const std::string& value)
+    {
+        node << value;
+        node.set_val_style(ryml::VAL_DQUO);
+    }
+
+    void WriteVector3(ryml::NodeRef node, const Vector3& value)
+    {
+        node |= ryml::SEQ;
+        node.set_container_style(ryml::FLOW_SL);
+        node.append_child() << value.x;
+        node.append_child() << value.y;
+        node.append_child() << value.z;
+    }
+
+    template<typename Component, typename Write>
+    void WriteComponent(ryml::NodeRef components, ryml::csubstr key, const WorldECS& ecs, Entity entity, Write write)
+    {
+        if (components.has_child(key))
+        {
+            components.remove_child(key);
+        }
+        if (ecs.Has<Component>(entity))
+        {
+            auto node = components[key];
+            node |= ryml::MAP;
+            write(node, ecs.Get<Component>(entity));
+        }
+    }
+
+    void WriteWorldEntity(ryml::NodeRef node, const World& world, Entity entity,
+        const std::unordered_map<Entity, std::string>& entityIds)
+    {
+        const auto& ecs = world.GetECS();
+        const auto& id = entityIds.at(entity);
+        WriteString(node["Id"], id);
+
+        auto components = node["Components"];
+        if (!node.has_child("Components"))
+        {
+            components |= ryml::MAP;
+        }
+
+        // Mesh and material IDs belong to the source document, while the ECS holds renderer handles.
+        if (ecs.Has<StaticMeshRenderComponent>(entity))
+        {
+            if (!components.has_child("StaticMeshRender"))
+            {
+                throw std::runtime_error("Missing mesh resource binding for entity '" + id + "'");
+            }
+        }
+        else if (components.has_child("StaticMeshRender"))
+        {
+            components.remove_child("StaticMeshRender");
+        }
+
+        WriteComponent<NameComponent>(components, "Name", ecs, entity, [](auto name, const auto& value)
+        {
+            WriteString(name["Value"], value.value);
+        });
+        WriteComponent<TransformComponent>(components, "Transform", ecs, entity, [](auto transform, const auto& value)
+        {
+            WriteVector3(transform["Location"], value.Location);
+            WriteVector3(transform["Rotation"], value.Rotation);
+            WriteVector3(transform["Scale"], value.Scale);
+        });
+        WriteComponent<CameraComponent>(components, "Camera", ecs, entity, [](auto camera, const auto& value)
+        {
+            camera["FOV"] << value.FOV;
+            camera["NearPlane"] << value.NearPlane;
+            camera["FarPlane"] << value.FarPlane;
+        });
+        if (components.has_child("Velocity"))
+        {
+            components.remove_child("Velocity");
+        }
+        if (ecs.Has<VelocityComponent>(entity))
+        {
+            WriteVector3(components["Velocity"], ecs.Get<VelocityComponent>(entity).Velocity);
+        }
+        WriteComponent<CircleMovementComponent>(components, "CircleMovement", ecs, entity, [](auto movement, const auto& value)
+        {
+            movement["Radius"] << value.Radius;
+            movement["Speed"] << value.Speed;
+        });
+        WriteComponent<SplineCurveComponent>(components, "SplineCurve", ecs, entity, [](auto curve, const auto& value)
+        {
+            curve["Loop"] << value.bLoop;
+            auto points = curve["Points"];
+            points |= ryml::SEQ;
+            for (const auto& valuePoint : value.Points)
+            {
+                auto point = points.append_child();
+                point |= ryml::MAP;
+                WriteVector3(point["Position"], valuePoint.Position);
+                WriteVector3(point["ArriveTangent"], valuePoint.ArriveTangent);
+                WriteVector3(point["LeaveTangent"], valuePoint.LeaveTangent);
+            }
+        });
+        WriteComponent<SplineFollowComponent>(components, "SplineFollow", ecs, entity, [&](auto follow, const auto& value)
+        {
+            WriteString(follow["Curve"], entityIds.at(value.CurveEntity));
+            follow["Duration"] << value.Duration;
+            follow["Loop"] << value.bLoop;
+            follow["Playing"] << value.bPlaying;
+            follow["Time"] << value.Time;
+        });
+        WriteComponent<LookAtTargetComponent>(components, "LookAtTarget", ecs, entity, [&](auto lookAt, const auto& value)
+        {
+            WriteString(lookAt["Target"], entityIds.at(value.TargetEntity));
+            WriteVector3(lookAt["TargetOffset"], value.TargetOffset);
+            WriteVector3(lookAt["LocalForward"], value.LocalForward);
+            WriteVector3(lookAt["WorldUp"], value.WorldUp);
+            lookAt["Enabled"] << value.bEnabled;
+        });
+        WriteComponent<ParentComponent>(components, "Parent", ecs, entity, [&](auto parent, const auto& value)
+        {
+            const Entity parentEntity = world.GetParent(entity);
+            if (parentEntity != InvalidEntity)
+            {
+                WriteString(parent["Entity"], entityIds.at(parentEntity));
+            }
+            if (value.SiblingOrder != InvalidIndex)
+            {
+                parent["SiblingOrder"] << value.SiblingOrder;
+            }
+        });
+    }
+
+    void WriteWorldFile(const std::filesystem::path& path, const std::string& contents)
+    {
+        wchar_t temporaryPath[MAX_PATH];
+        if (!GetTempFileNameW(path.parent_path().c_str(), L"pep", 0, temporaryPath))
+        {
+            throw std::system_error(GetLastError(), std::system_category(), "Could not create temporary world file");
+        }
+
+        try
+        {
+            std::ofstream file(temporaryPath, std::ios::binary);
+            file.write(contents.data(), contents.size());
+            file.close();
+            if (!file)
+            {
+                throw std::runtime_error("Could not write temporary world file");
+            }
+            if (!MoveFileExW(temporaryPath, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            {
+                throw std::system_error(GetLastError(), std::system_category(), "Could not replace world file");
+            }
+        }
+        catch (...)
+        {
+            DeleteFileW(temporaryPath);
+            throw;
+        }
+    }
+}
+
 bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
 {
-    // todo construct yaml and save
-    return true;
+    try
+    {
+        const auto extension = ToLowerAscii(path.extension().string());
+        if (extension != ".world" && extension != ".yaml")
+        {
+            throw std::runtime_error("Expected a .world or .yaml destination");
+        }
+
+        const auto& ecs = world.GetECS();
+        if (!ecs.IsAlive(world.ActiveCamera) || !ecs.Has<CameraComponent>(world.ActiveCamera) ||
+            !ecs.Has<TransformComponent>(world.ActiveCamera))
+        {
+            throw std::runtime_error("An active camera with a transform is required");
+        }
+
+        WorldDocument document;
+        auto worldNode = document.YamlTree.rootref();
+        if (world.GetPath().empty())
+        {
+            worldNode |= ryml::MAP;
+            worldNode = worldNode["World"];
+            worldNode |= ryml::MAP;
+        }
+        else
+        {
+            document = ParseWorldDocument(world.GetPath());
+            worldNode = document.GetWorldNode();
+        }
+
+        std::unordered_map<Entity, std::string> entityIds;
+        std::unordered_map<std::string, ryml::NodeRef> sourceNodes;
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            if (ecs.Has<WorldEntityId>(entity))
+            {
+                const auto& id = ecs.Get<WorldEntityId>(entity).Value;
+                entityIds.emplace(entity, id);
+                sourceNodes.try_emplace(id);
+            }
+        });
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            if (entityIds.find(entity) == entityIds.end())
+            {
+                std::string id = "Entity" + std::to_string(entity);
+                while (sourceNodes.find(id) != sourceNodes.end())
+                {
+                    id += '_';
+                }
+                entityIds.emplace(entity, std::move(id));
+            }
+        });
+
+        WriteString(worldNode["Name"], world.GetName());
+        WriteString(worldNode["ActiveCamera"], entityIds.at(world.ActiveCamera));
+        auto entities = worldNode["Entities"];
+        if (!worldNode.has_child("Entities"))
+        {
+            entities |= ryml::SEQ;
+        }
+
+        for (auto node = entities.first_child(); node.readable();)
+        {
+            auto next = node.next_sibling();
+            std::string id;
+            node["Id"] >> id;
+            const auto source = sourceNodes.find(id);
+            if (source != sourceNodes.end())
+            {
+                source->second = node;
+            }
+            else
+            {
+                document.YamlTree.remove(node.id());
+            }
+            node = next;
+        }
+        ryml::NodeRef previous;
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            const auto source = sourceNodes.find(entityIds.at(entity));
+            auto node = source != sourceNodes.end() ? source->second : ryml::NodeRef{};
+            if (!node.readable())
+            {
+                node = entities.append_child();
+                node |= ryml::MAP;
+            }
+            if (node.prev_sibling().id() != previous.id())
+            {
+                node.move(previous);
+            }
+            WriteWorldEntity(node, world, entity, entityIds);
+            previous = node;
+        });
+
+        WriteWorldFile(std::filesystem::absolute(path), ryml::emitrs_yaml<std::string>(document.YamlTree));
+        Logger::Info("Saved world: {}", path.string());
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        Logger::Error("Failed to save world '{}': {}", path.string(), exception.what());
+        return false;
+    }
 }
 
 #pragma endregion

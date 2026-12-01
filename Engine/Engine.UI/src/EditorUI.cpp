@@ -116,7 +116,7 @@ namespace Engine::UI
         ImGui::NewFrame();
     }
 
-    void BeginDockspace()
+    bool BeginDockspace(bool canSave)
     {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -145,6 +145,7 @@ namespace Engine::UI
         ImGui::Begin("EditorDockspace", nullptr, hostFlags);
         ImGui::PopStyleVar(3);
 
+        const bool saveShortcut = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal);
         const ImGuiID dockID = ImGui::GetID("HierarchyDockspace");
         if (!ImGui::DockBuilderGetNode(dockID))
         {
@@ -155,11 +156,57 @@ namespace Engine::UI
             ImGui::DockBuilderFinish(dockID);
         }
         ImGui::DockSpace(dockID, ImVec2(0.0f, 0.0f), dockFlags);
+
+        bool saveClicked = false;
+        if (const auto* sceneNode = ImGui::DockBuilderGetCentralNode(dockID))
+        {
+            ImGui::SetNextWindowViewport(viewport->ID);
+            ImGui::SetNextWindowPos({ sceneNode->Pos.x + 12.0f, sceneNode->Pos.y + 12.0f });
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 0.0f, 0.0f });
+            constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground
+                | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize
+                | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDocking;
+            if (ImGui::Begin("##SceneSaveControl", nullptr, flags))
+            {
+                ImGui::BeginDisabled(!canSave);
+                saveClicked = ImGui::Button("Save");
+                ImGui::SetItemTooltip("Ctrl+S");
+                ImGui::EndDisabled();
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+        }
+        return canSave && (saveClicked || saveShortcut);
     }
 
     void EndDockspace()
     {
         ImGui::End();
+    }
+
+    void DrawSaveStatus(bool saved, float elapsed)
+    {
+        const float holdTime = saved ? 1.5f : 4.0f;
+        constexpr float fadeTime = 0.75f;
+        if (elapsed >= holdTime + fadeTime)
+        {
+            return;
+        }
+
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowViewport(viewport->ID);
+        ImGui::SetNextWindowPos({ viewport->WorkPos.x + viewport->WorkSize.x - 12.0f, viewport->WorkPos.y + 12.0f },
+            ImGuiCond_Always, { 1.0f, 0.0f });
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImMin(1.0f, (holdTime + fadeTime - elapsed) / fadeTime));
+        constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs
+            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize
+            | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDocking;
+        if (ImGui::Begin("##SceneSaveStatus", nullptr, flags))
+        {
+            ImGui::TextUnformatted(saved ? "Scene saved" : "Scene save failed (see log)");
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
     }
 
     void Render(GDX12CommandList* cmdList, GDX12Texture* backBuffer)
