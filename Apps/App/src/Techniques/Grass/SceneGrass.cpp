@@ -727,7 +727,8 @@ void SceneGrass::AppendWindJobs(GDX12GrassRenderer& gpu, Graph& g, std::vector<I
 		}
 		if (job.Pressure)
 		{
-			accesses.push_back(access(job.Pressure, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+			accesses.push_back(job.PressureIterations ? access(job.Pressure, Mode::ReadWrite, UnorderedAccess) :
+			    access(job.Pressure, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 		}
 		work.Add(g, std::string(remote ? "GPU wind stage " : job.Async ? "linden wind stage " : "grass wind stage ") +
 		    std::to_string(job.Stage), std::move(accesses),
@@ -738,6 +739,25 @@ void SceneGrass::AppendWindJobs(GDX12GrassRenderer& gpu, Graph& g, std::vector<I
 			    cmd->SetPipelineState(pipeline.Get());
 			    cmd->SetComputeRootConstantBufferView(b, cb);
 			    cmd->SetComputeRootDescriptorTable(t, input);
+			    if (job.PressureIterations)
+			    {
+				    // Both Jacobi buffers enter and leave this packet in UAV state.
+				    const std::array buffers{job.Pressure, job.Output};
+				    for (UINT iteration = 0; iteration < job.PressureIterations; ++iteration)
+				    {
+					    const auto read = buffers[iteration % 2];
+					    const auto write = buffers[1 - iteration % 2];
+					    D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(read->GetResource().D3DResource.Get(),
+					        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+					    cmd->ResourceBarrier(1, &barrier);
+					    cmd->SetComputeRootDescriptorTable(t + 1, read->GetSRV()->GPUHandle);
+					    cmd->SetComputeRootDescriptorTable(u, write->GetUAV()->GPUHandle);
+					    cmd->Dispatch(groups, groups, 1);
+					    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+					    cmd->ResourceBarrier(1, &barrier);
+				    }
+				    return;
+			    }
 			    cmd->SetComputeRootDescriptorTable(t + 1, pressure);
 			    cmd->SetComputeRootDescriptorTable(u, output);
 			    cmd->Dispatch(groups, groups, 1);

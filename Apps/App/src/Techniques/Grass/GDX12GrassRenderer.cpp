@@ -431,14 +431,14 @@ const GDX12GrassRenderer::VelocityBuffers& GDX12GrassRenderer::Velocity(const Wi
 }
 
 void GDX12GrassRenderer::WindDispatch(const UINT stage, const WindParameters& parameters,
-    FieldBuffer* input, FieldBuffer* pressure, FieldBuffer* output)
+    FieldBuffer* input, FieldBuffer* pressure, FieldBuffer* output, UINT pressureIterations)
 {
     auto& frame = CurrentFrame();
     if (frame.WindCursor == frame.WindParametersBuffers.size())
         frame.WindParametersBuffers.push_back(std::make_unique<GDX12UploadBuffer<WindParameters>>(_resources->Device, 1));
     auto& constants = frame.WindParametersBuffers[frame.WindCursor++];
     constants->CopyData(0, parameters);
-    frame.WindJobs.push_back({ stage, parameters.Resolution, constants.get(), input, pressure, output });
+    frame.WindJobs.push_back({stage, parameters.Resolution, constants.get(), input, pressure, output, pressureIterations});
 }
 
 void GDX12GrassRenderer::UpdateWind(WindState& state, const bool reset)
@@ -498,13 +498,8 @@ void GDX12GrassRenderer::UpdateWind(WindState& state, const bool reset)
         WindDispatch(1, p, state.Velocity[0].get(), nullptr, state.Advected.get());
         WindDispatch(2, p, state.Advected.get(), nullptr, state.Divergence.get());
         WindDispatch(0, p, nullptr, nullptr, state.Pressure[0].get());
-        UINT read = 0;
-        for (UINT iteration = 0; iteration < s.PressureIterations; ++iteration)
-        {
-            WindDispatch(3, p, state.Divergence.get(), state.Pressure[read].get(), state.Pressure[read ^ 1].get());
-            read ^= 1;
-        }
-        WindDispatch(4, p, state.Advected.get(), state.Pressure[read].get(), state.Velocity[0].get());
+        WindDispatch(3, p, state.Divergence.get(), state.Pressure[0].get(), state.Pressure[1].get(), s.PressureIterations);
+        WindDispatch(4, p, state.Advected.get(), state.Pressure[s.PressureIterations % 2].get(), state.Velocity[0].get());
     }
 }
 

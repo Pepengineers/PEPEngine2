@@ -108,6 +108,7 @@ private:
         UINT Stage, Resolution;
         GDX12UploadBuffer<WindParameters>* Constants;
         FieldBuffer *Input, *Pressure, *Output;
+        UINT PressureIterations = 0;
         bool Async = false;
     };
     struct ViewInputs
@@ -151,7 +152,7 @@ private:
     const VelocityBuffers& Velocity(const WindState&);
     void UpdateWind(WindState& state, bool reset);
     void WindDispatch(UINT stage, const WindParameters& parameters,
-        FieldBuffer* input, FieldBuffer* pressure, FieldBuffer* output);
+        FieldBuffer* input, FieldBuffer* pressure, FieldBuffer* output, UINT pressureIterations = 0);
     void RetireWind(WindState& state);
     Frame& CurrentFrame();
     std::optional<ViewInputs> PrepareViewInputs(const GDX12GeometryContext&, UINT patch);
