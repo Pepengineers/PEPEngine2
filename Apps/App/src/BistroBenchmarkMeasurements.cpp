@@ -256,6 +256,8 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
     {
         t.PrimaryFrames += w.Frames;
         t.PrimarySeconds += w.Seconds;
+        if (!_trial.Full && _placementSearch.RemotePhase() && w.Frames && w.Seconds > 0)
+            _trialResult.CommonWindowFrameMs.push_back(1000 * w.Seconds / w.Frames);
         t.FullP95 = w.FullP95;
         t.PrimaryIntervals.insert(t.PrimaryIntervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
         for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.Activity[i] |= w.Activity[i];

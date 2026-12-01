@@ -183,6 +183,7 @@ struct Result
     bool Valid = false, Remote = false, EquivalentInactiveOwners = true;
     bool MixedOwners = false;
     bool CommonPlacementsConsumed = false, CoveredExtraWindows = false;
+    std::vector<double> CommonWindowFrameMs;
     bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
     std::int64_t PassId = 0;
@@ -302,9 +303,9 @@ public:
     bool HasStageControl() const { return _stageAnchor && MatchingControl(*_stageAnchor); }
     bool StageControlPending() const { return _stageAnchor && !HasStageControl() && (!_controlAttempts || _retryControl); }
     const Result* StageChallenger() const;
-    std::optional<Trial> NextUpscaledPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
+    std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
-    const Result* UpscaledFinalist(bool extraOnly) const;
+    const Result* FinalStageChallenger(bool extraOnly) const;
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
@@ -322,6 +323,8 @@ public:
     bool Upscaled() const { return IsUpscaled(_phase); }
     bool RemotePhase() const { return IsRemote(_phase); }
     bool RemoteUpscaled() const { return _phase == SearchPhase::RemoteUpscaled; }
+    bool SingleStageConfirmation() const { return RemoteUpscaled() || AddsThirdGpu(); }
+    bool StageFinalIssued() const { return _stageFinalIssued; }
 
 private:
     enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, RaiseDetail, Done };
@@ -366,6 +369,10 @@ private:
     std::optional<Trial> ProbeInheritedChallenger(bool canCompare, const Result*& best);
     std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
+    bool AddsThirdGpu() const
+    {
+        return _phase == SearchPhase::RemoteNative && _adapters.size() > 1 && _stagePeer == _adapters[1];
+    }
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool EligiblePlacement(const Result& result) const;
@@ -510,7 +517,7 @@ private:
     std::optional<Result> _transferAnchor;
     unsigned _controlAttempts = 0;
     bool _retryControl = false;
-    bool _upscaledFinalIssued = false;
+    bool _stageFinalIssued = false;
     size_t _nextPlacementImagePeer = 0;
     std::optional<Config> _inheritedLayout;
     std::optional<Result> _inheritedImageReference;

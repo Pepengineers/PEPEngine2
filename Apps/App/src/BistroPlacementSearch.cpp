@@ -332,7 +332,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _probeIndex = 0;
     _controlAttempts = 0;
     _retryControl = false;
-    _upscaledFinalIssued = false;
+    _stageFinalIssued = false;
     _nextPlacementImagePeer = 0;
     _inheritedLayout.reset();
     _inheritedImageReference.reset();
@@ -890,10 +890,11 @@ std::optional<Trial> Search::ProbeInheritedChallenger(bool canCompare, const Res
     return {};
 }
 
-std::optional<Trial> Search::NextUpscaledPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect,
+std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect,
     bool canProbe, bool canCompare)
 {
-    if (_upscaledFinalIssued) return {};
+    if (_stageFinalIssued) return {};
+    if (AddsThirdGpu()) return canProbe ? NextProbe(journal) : std::nullopt;
     if (_inheritedLayout)
     {
         if (auto trial = ProbeInheritedPlacement(journal, canInspect, canProbe, canCompare)) return trial;
@@ -916,15 +917,47 @@ std::optional<Trial> Search::NextUpscaledPlacement(BistroBenchmarkData::RunJourn
     return canProbe ? NextProbe(journal) : std::nullopt;
 }
 
-const Result* Search::UpscaledFinalist(bool extraOnly) const
+const Result* Search::FinalStageChallenger(bool extraOnly) const
 {
-    if (_upscaledFinalIssued || !HasStageControl()) return nullptr;
+    if (_stageFinalIssued || !_stageAnchor) return nullptr;
+    const auto* control = MatchingControl(*_stageAnchor);
+    if (!control) return nullptr;
+    const bool thirdGpu = AddsThirdGpu();
+    const auto& windows = control->CommonWindowFrameMs;
+    if (thirdGpu && windows.empty()) return nullptr;
     std::vector<const Result*> candidates;
     for (const auto& [settings, result] : _short)
         if (EligiblePlacement(result) && !result.Reused && result.CommonPlacementsConsumed && !FullRouteCovered(result) &&
+            (!thirdGpu || result.CommonWindowFrameMs.size() == windows.size()) &&
             (!extraOnly || (CanContinueWithExtra(result.ConfirmationSettings) &&
                 result.PresentOwner == ExtraPresentOwner(result.ConfirmationSettings))))
             candidates.push_back(&result);
+    if (thirdGpu)
+    {
+        const auto matched = [&](const Result* result) {
+            return std::any_of(_transfers.begin(), _transfers.end(), [&](const auto& transfer) {
+                return transfer.Trial == result->Id && transfer.ControlTrial == control->Id;
+            });
+        };
+        const auto threshold = Threshold[_profile];
+        const auto rank = [](const Result* result) { return std::pair{result->Fps, -result->P95}; };
+        std::array<const Result*, 2> consistent{};
+        for (const auto* result : candidates)
+        {
+            if (result->Fps <= control->Fps || !matched(result) ||
+                !std::equal(result->CommonWindowFrameMs.begin(), result->CommonWindowFrameMs.end(), windows.begin(),
+                    [](double candidate, double anchor) { return candidate < anchor; }))
+                continue;
+            auto& best = consistent[GateFps(*result) >= threshold];
+            if (!best || rank(result) > rank(best)) best = result;
+        }
+        // Keep the profile comparison between different presets and use measured time within a matched workload.
+        const auto weaker = std::remove_if(candidates.begin(), candidates.end(), [&](const Result* result) {
+            const auto* best = consistent[GateFps(*result) >= threshold];
+            return best && result != best && matched(result);
+        });
+        candidates.erase(weaker, candidates.end());
+    }
     return SelectBest(candidates, true);
 }
 
@@ -1096,7 +1129,7 @@ bool Search::FullRouteCovered(const Result& sample) const
 
 Trial Search::Confirm(const Result& result)
 {
-    if (RemoteUpscaled()) _upscaledFinalIssued = true;
+    if (SingleStageConfirmation()) _stageFinalIssued = true;
     if (GateFps(result) < Threshold[_profile]) _triedClosest = true;
     const auto source = _retryFullRoutes.count({result.ConfirmationSettings, result.Render, result.PresentOwner}) ?
         "retry finalist of trial " : "finalist of trial ";
@@ -1185,10 +1218,10 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     }
     if (trial.Full)
     {
-        if (RemoteUpscaled() && (!result.Valid || !result.Remote || !EligiblePlacement(result) ||
+        if (SingleStageConfirmation() && (!result.Valid || !result.Remote || !EligiblePlacement(result) ||
             !(trial.Settings == result.Settings)))
         {
-            journal.TrialField(trial.Id, "ComparisonEligibility", "upscaled finalist did not reproduce the selected route and placement");
+            journal.TrialField(trial.Id, "ComparisonEligibility", "finalist did not reproduce the selected route and placement");
             return;
         }
         const bool terminalFailure = rejection == TrialFailure::OutputUnavailable ||
@@ -2930,10 +2963,20 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
             work += _placements[role].Owner;
         }
         const auto controlMs = MeanFrameMs(sample), movedMs = MeanFrameMs(result);
+        std::string windows;
+        if (AddsThirdGpu() && !sample.CommonWindowFrameMs.empty() &&
+            sample.CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size())
+        {
+            size_t faster = 0;
+            for (size_t i = 0; i < sample.CommonWindowFrameMs.size(); ++i)
+                faster += result.CommonWindowFrameMs[i] < sample.CommonWindowFrameMs[i];
+            windows = " / faster in " + std::to_string(faster) + " of " +
+                std::to_string(sample.CommonWindowFrameMs.size()) + " windows";
+        }
         using Journal = BistroBenchmarkData::RunJournal;
         journal.TrialField(trial.Id, "MatchedTransfer", work + " @ GPU " + std::to_string(peer) +
             " / common windows vs trial " + std::to_string(sample.Id) + " / mean frame savings ms " +
-            Journal::Number(controlMs - movedMs));
+            Journal::Number(controlMs - movedMs) + windows);
         if (!sample.Reused && !result.Reused)
             _transfers.push_back({std::move(roles), sample.Settings, config, peer,
                 result.Id, sample.Id, controlMs, movedMs});
