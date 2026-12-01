@@ -20,7 +20,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
     BistroRenderPipeline& pipeline, const std::vector<int>& adapters, bool manual)
 {
     _manualPlacement = manual;
-    _manualGpuTimings = manual && !pipeline.BenchmarkSubmissions().BenchmarkAdapterIndices().empty();
+    _manualGpuTimings = manual && ManualPacketTimings.GetValue();
     _placementPhase = SearchPhase::LocalNative;
     _placementStages = {-1};
     if (_multiGPU) _placementStages.insert(_placementStages.end(), adapters.begin(), adapters.end());
@@ -46,9 +46,10 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         _journal.Config("MinimumFps", RunJournal::Number(BistroPlacement::Threshold[_placementProfile]));
     }
     _initialScene = CaptureScene(world, pipeline);
+    ConsoleVariablePatch patch{{L"Render.Sky.SunCycle.Enabled", "false"}};
     if (!manual)
     {
-        ConsoleVariablePatch patch{{L"Render.FrameGeneration.Provider", "0"}, {L"Render.Sky.SunCycle.Enabled", "false"}};
+        patch.emplace_back(L"Render.FrameGeneration.Provider", "0");
         if (world.GetECS().GetPool<RigidBodyComponent>().Size() != _startupBodies)
             throw std::runtime_error("Cannot replay the Bistro startup scene after changing its physics bodies");
         std::set<std::wstring> shadowNames;
@@ -186,7 +187,12 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             return;
         }
     }
-    else _trial = {1, {}, "current settings", true};
+    else
+    {
+        if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
+            throw std::runtime_error(result.Error);
+        _trial = {1, {}, "current settings", true};
+    }
     BeginPlacementTrial(world, console, pipeline, _trial, true);
 }
 

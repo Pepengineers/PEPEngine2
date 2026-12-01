@@ -4,6 +4,7 @@
 #include "App.Base/Window.h"
 #include "BistroArch.h"
 #include "BistroCharacters.h"
+#include "BistroIniMigration.h"
 #include "Common/RuntimePaths.h"
 #include "Engine.Core/Logging/Logger.h"
 #include "Engine.RendererDX12/GDX12LocalLights.h"
@@ -310,7 +311,7 @@ void BistroBenchmark::Update(World& world, ConsoleModule& console, RenderModule&
             pipeline.BenchmarkSubmissions().BeginBenchmarkWaits();
             _placementWaitsOpen = true;
         }
-        pipeline.SetBenchmarkTime(_routeTime, _warmup, _stage != Stage::Placement || !_manualPlacement,
+        pipeline.SetBenchmarkTime(_routeTime, _warmup, true,
             _stage == Stage::Placement && _placementInitialProbesReady && Measuring() && _routeTime < _window.End);
         const auto pose = Flight(float(_routeTime));
         auto& ecs = world.GetECS();
@@ -702,6 +703,28 @@ ConsoleVariablePatch BistroBenchmark::RenderConfig(ConsoleModule& console)
     return config;
 }
 
+bool BistroBenchmark::AppendMeasuredPresetSettings(ConsoleModule& console, BistroBenchmarkData::PassId pass,
+    ConsoleVariablePatch& patch)
+{
+    const auto fields = BistroBenchmarkData::LoadPassDetails(
+        Engine::Core::GetExecutableDirectory() / "BenchmarkResults", pass);
+    for (const auto& [key, value] : fields)
+    {
+        auto name = std::filesystem::u8path(key).wstring();
+        MigrateBistroConfigKey(name);
+        if (name.rfind(L"App.Benchmark.", 0) == 0 && name != FlightSeconds.GetName() &&
+            name != WarmupSeconds.GetName() && name != PaintingHoldSeconds.GetName()) continue;
+        if (const auto page = LocalShadowPageSettingsIndex(name)) RegisterLocalShadowPageSettings(*page);
+        IConsoleVariable* variable = nullptr;
+        if (console.TryFindConsoleVariable(name, variable) && !variable->HasFlag(EConsoleVariableFlags::ReadOnly) &&
+            std::none_of(patch.begin(), patch.end(), [&](const auto& entry) {
+                return _wcsicmp(entry.first.c_str(), name.c_str()) == 0;
+            }))
+            patch.emplace_back(variable->GetName(), value);
+    }
+    return !fields.empty();
+}
+
 ConsoleVariablePatch BistroBenchmark::SearchConfig(ConsoleModule& console)
 {
     auto config = RenderConfig(console);
@@ -928,7 +951,7 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     {
         if (_stage == Stage::Placement)
         {
-            const auto& restore = _trial.Full ? (_manualPlacement ? _initialScene : _replayScene) :
+            const auto& restore = _trial.Full ? _replayScene :
                 _placementWindows[window.Id].Restore;
             restore();
             pipeline.RetireLocalShadows();
@@ -1065,8 +1088,7 @@ BistroBenchmark::Stats BistroBenchmark::WriteLeg(const char* status, const Bistr
         pass.Fields.push_back({"WarmupSeconds", RunJournal::Number(window->Warmup)});
         pass.Fields.push_back({"RouteSeconds", RunJournal::Number(window->Route)});
         pass.Fields.push_back({"Source", _trial.Source});
-        if (!_manualPlacement)
-            pass.Fields.push_back({"ReplayScene", _trial.Full ? "placement full" : "placement window " + std::to_string(_window.Id)});
+        pass.Fields.push_back({"ReplayScene", _trial.Full ? "placement full" : "placement window " + std::to_string(_window.Id)});
         if (!_trialConfig.empty())
         {
             pass.Fields.push_back({"EffectivePostDevice", _trialResult.PostDevice});
@@ -1758,11 +1780,19 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
                     const auto extraBegin = preset.Settings.size();
                     preset.Settings.emplace_back(atlasCount, console.FindConsoleVariable(atlasCount).GetString());
                     preset.Settings.emplace_back(L"Render.FrameGeneration.Provider", "0");
+                    preset.Settings.emplace_back(L"Render.Sky.SunCycle.Enabled", "false");
+                    preset.Settings.emplace_back(ManualPacketTimings.GetName(), "false");
+                    const auto reportedSettings = preset.Settings.size();
+                    if (!AppendMeasuredPresetSettings(console, preset.SourcePass, preset.Settings))
+                    {
+                        _journal.Config(preset.Prefix + "PresetError", "The confirmed pass configuration is unavailable");
+                        continue;
+                    }
                     const auto saved = savePreset(path, preset.Settings);
                     if (saved.Error.empty())
                     {
                         _journal.Config(preset.Prefix + "PresetFile", path.filename().u8string());
-                        for (size_t i = extraBegin; i < preset.Settings.size(); ++i)
+                        for (size_t i = extraBegin; i < reportedSettings; ++i)
                             _journal.Config(preset.Prefix + "Preset." + std::filesystem::path(preset.Settings[i].first).u8string(),
                                 preset.Settings[i].second);
                     }

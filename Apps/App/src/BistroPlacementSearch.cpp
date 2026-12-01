@@ -1074,7 +1074,7 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
             }
         }
         else if (native && best) changes(prefix + "ChangeFromNative", *native, *best, false);
-        if (best) presets.push_back({upscaled, prefix, Patch(best->Settings)});
+        if (best) presets.push_back({upscaled, prefix, Patch(best->Settings), best->PassId});
         if (_remote)
         {
             for (const int peer : _adapters)

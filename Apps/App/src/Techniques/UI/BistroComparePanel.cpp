@@ -2399,7 +2399,7 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
     }
 }
 
-void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
+void BistroComparePanel::DrawRun(int index, PresetSelection& pendingPreset)
 {
     Run& run = _runs[index];
     LoadRunDetails(run);
@@ -2436,7 +2436,13 @@ void BistroComparePanel::DrawRun(int index, fs::path& pendingPreset)
     if (!preset.empty())
     {
         BistroPlot::ContinueRowIfFits(buttonWidth("Apply preset"));
-        if (ImGui::Button("Apply preset")) pendingPreset = preset;
+        if (ImGui::Button("Apply preset"))
+        {
+            const auto& candidate = *activePlacement();
+            const auto& output = Value(candidate.Fields, "Output");
+            const auto pass = candidate.PassIndex < 0 ? 0 : _runs[candidate.RunIndex].Passes[candidate.PassIndex].Id;
+            pendingPreset = {preset, output.empty() ? run.Output : output, pass};
+        }
     }
     BistroPlot::ContinueRowIfFits(buttonWidth("Compare passes") + style.ItemSpacing.x + closeSize);
     const bool compare = ImGui::Button("Compare passes");
@@ -2775,7 +2781,7 @@ size_t BistroComparePanel::PassCount() const
     });
 }
 
-void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, fs::path& pendingPreset, ImFont* headingFont)
+void BistroComparePanel::DrawHistory(const fs::path& latestCompleted, PresetSelection& pendingPreset, ImFont* headingFont)
 {
     _headingFont = headingFont;
     UpdateHistory(latestCompleted);

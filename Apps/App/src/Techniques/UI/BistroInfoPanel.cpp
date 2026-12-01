@@ -62,16 +62,33 @@ void BistroInfoPanel::ResetMeasurementSeries()
     _timingEpoch = _packetCursor = 0;
 }
 
-void BistroInfoPanel::ApplyPreset(const std::filesystem::path& path)
+void BistroInfoPanel::ApplyPreset(const BistroComparePanel::PresetSelection& preset)
 {
     ConsoleVariablePatch patch;
-    auto result = ConsoleModule::ReadPatchIni(path, patch, [](std::wstring& key) {
+    auto result = ConsoleModule::ReadPatchIni(preset.Path, patch, [](std::wstring& key) {
         MigrateBistroConfigKey(key);
         if (const auto page = LocalShadowPageSettingsIndex(key)) RegisterLocalShadowPageSettings(*page);
     });
     if (result.Error.empty())
-        result = BenchmarkEngine::GetLocator().GetModule<ConsoleModule>()->ApplyPatch(patch);
+    {
+        for (const auto* key : {L"Render.Sky.SunCycle.Enabled", L"App.Benchmark.ManualPacketTimings"})
+            if (std::none_of(patch.begin(), patch.end(), [key](const auto& entry) {
+                return _wcsicmp(entry.first.c_str(), key) == 0;
+            }))
+                patch.emplace_back(key, "false");
+        auto& console = *BenchmarkEngine::GetLocator().GetModule<ConsoleModule>();
+        try
+        {
+            if (preset.PassId) BistroBenchmark::AppendMeasuredPresetSettings(console, preset.PassId, patch);
+            result = console.ApplyPatch(patch);
+        }
+        catch (const std::exception& error) { result.Error = error.what(); }
+    }
     _displayError = result.Error.empty() ? "" : "Could not apply preset: " + result.Error;
+    unsigned width{}, height{};
+    if (result.Error.empty() && sscanf_s(preset.Output.c_str(), "%ux%u", &width, &height) == 2 &&
+        width && width <= UINT16_MAX && height && height <= UINT16_MAX)
+        _launch.Output = {uint16_t(width), uint16_t(height)};
 }
 
 namespace
@@ -440,9 +457,9 @@ void BistroInfoPanel::DrawSettings(RenderModule& render, BistroBenchmark& benchm
         if (_tab == Tab::Setup) DrawLaunchControls(benchmark);
         else
         {
-            std::filesystem::path preset;
+            BistroComparePanel::PresetSelection preset;
             _compare.DrawHistory(benchmark.PresetAnchor(), preset, _headingFont);
-            if (!preset.empty()) ApplyPreset(preset);
+            if (!preset.Path.empty()) ApplyPreset(preset);
         }
     }
     ImGui::End();

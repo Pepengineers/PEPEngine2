@@ -168,7 +168,12 @@ public:
         L"Seconds at each painting stop. Zero skips the pause. Flight time includes all painting stops.",
         EConsoleVariableFlags::IniOnly, [](float seconds) { return std::isfinite(seconds) && seconds >= 0; }};
 
+    inline static AutoConsoleVariable<bool> ManualPacketTimings{L"App.Benchmark.ManualPacketTimings", false,
+        L"Capture GPU packet timings during Manual benchmarks. Adds measurement overhead."};
+
     static const char* SectionName(size_t section);
+    static bool AppendMeasuredPresetSettings(ConsoleModule& console, BistroBenchmarkData::PassId pass,
+        ConsoleVariablePatch& patch);
 
     const auto& PresetAnchor() const { return _path; }
     const std::string& Message() const { return _message; }

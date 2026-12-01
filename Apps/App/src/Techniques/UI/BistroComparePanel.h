@@ -18,7 +18,13 @@ struct ImFont;
 class BistroComparePanel
 {
   public:
-    void DrawHistory(const std::filesystem::path& latestCompleted, std::filesystem::path& pendingPreset, ImFont* headingFont);
+    struct PresetSelection
+    {
+        std::filesystem::path Path;
+        std::string Output;
+        BistroBenchmarkData::PassId PassId = 0;
+    };
+    void DrawHistory(const std::filesystem::path& latestCompleted, PresetSelection& pendingPreset, ImFont* headingFont);
     void ShowRunList();
 
   private:
@@ -198,7 +204,7 @@ class BistroComparePanel
     static void DrawSearchDetails(const Run& run);
     static void DrawTechniques(const PlacementResult& before, const PlacementResult& after,
         const char* title, const char* left, const char* right);
-    void DrawRun(int index, std::filesystem::path& pendingPreset);
+    void DrawRun(int index, PresetSelection& pendingPreset);
     std::filesystem::path ExportHtml(const std::filesystem::path& directory, int runIndex,
         const Winner* placement, Selection& selected, bool showingSource, const std::string& queueSummary);
     void DrawReusedWindows(const Run& run);

@@ -213,6 +213,7 @@ struct PresetChoice
     bool Upscaled;
     std::string Prefix;
     ConsoleVariablePatch Settings;
+    std::int64_t SourcePass = 0;
 };
 
 struct Trial

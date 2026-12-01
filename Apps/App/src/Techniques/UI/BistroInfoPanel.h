@@ -37,7 +37,7 @@ private:
     std::map<int, int> _backgrounds;
     void DrawLaunchControls(BistroBenchmark& benchmark);
     void DrawPresentChart(float height) const;
-    void ApplyPreset(const std::filesystem::path& path);
+    void ApplyPreset(const BistroComparePanel::PresetSelection& preset);
 
     BistroRun::Launch _launch;
     std::optional<BistroRun::Launch> _requestedOpenMap;
