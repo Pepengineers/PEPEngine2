@@ -83,6 +83,27 @@ namespace Engine::UI
             return;
         }
 
+        const auto drawCreateItems = [&](World* world, Entity parent)
+        {
+            if (ImGui::MenuItem("Empty Object"))
+            {
+                _pendingCreate = {CreateKind::Empty, world, parent};
+            }
+
+            if (ImGui::MenuItem("Camera"))
+            {
+                _pendingCreate = {CreateKind::Camera, world, parent};
+            }
+
+            if (ImGui::MenuItem("Spline"))
+            {
+                _pendingCreate = {CreateKind::Spline, world, parent};
+            }
+
+            ImGui::Separator();
+            ImGui::MenuItem("Mesh (asset required)", nullptr, false, false);
+        };
+
         ImGui::BeginDisabled(!hasWorlds);
 
         if (ImGui::Button("+"))
@@ -92,24 +113,7 @@ namespace Engine::UI
 
         if (ImGui::BeginPopup("CreateObject"))
         {
-            if (ImGui::MenuItem("Empty Object"))
-            {
-                _pendingCreate = CreateKind::Empty;
-            }
-
-            if (ImGui::MenuItem("Camera"))
-            {
-                _pendingCreate = CreateKind::Camera;
-            }
-
-            if (ImGui::MenuItem("Spline"))
-            {
-                _pendingCreate = CreateKind::Spline;
-            }
-
-            ImGui::Separator();
-            ImGui::MenuItem("Mesh (asset required)", nullptr, false, false);
-
+            drawCreateItems(nullptr, InvalidEntity);
             ImGui::EndPopup();
         }
 
@@ -283,6 +287,14 @@ namespace Engine::UI
 
                 if (ImGui::BeginPopupContextItem())
                 {
+                    if (ImGui::BeginMenu("Create"))
+                    {
+                        drawCreateItems(world, entity);
+                        ImGui::EndMenu();
+                    }
+                    
+                    ImGui::Separator();
+
                     if (entity != InvalidEntity && ImGui::MenuItem("Cut", "Ctrl+X"))
                     {
                         markCut(entity);
@@ -309,6 +321,10 @@ namespace Engine::UI
                     }
 
                     ImGui::EndPopup();
+                    if (_pendingCreate.world == world && _pendingCreate.parent == entity)
+                    {
+                        ImGui::GetStateStorage()->SetInt(row, 1);
+                    }
                 }
             };
 
@@ -702,16 +718,26 @@ namespace Engine::UI
 
     void HierarchyPanel::ApplyPendingCreate(SceneManagerModule* sceneManager)
     {
-        const CreateKind kind = _pendingCreate;
-        _pendingCreate = CreateKind::None;
+        const CreateRequest request = _pendingCreate;
+        _pendingCreate = {};
+        const CreateKind kind = request.kind;
 
-        if (kind == CreateKind::None)
+        if (kind == CreateKind::None || !sceneManager)
         {
             return;
         }
 
-        World* world = sceneManager ? sceneManager->GetWorld() : nullptr;
-        if (!world)
+        World* world = nullptr;
+        for (size_t i = 0; i < sceneManager->GetWorldCount(); ++i)
+        {
+            World* candidate = sceneManager->GetWorld(i);
+            if (!request.world || request.world == candidate)
+            {
+                world = candidate;
+                break;
+            }
+        }
+        if (!world || (request.parent != InvalidEntity && !world->GetECS().IsAlive(request.parent)))
         {
             return;
         }
@@ -724,6 +750,11 @@ namespace Engine::UI
 
         auto& ecs = world->GetECS();
         auto entity = ecs.CreateEntity();
+        if (request.parent != InvalidEntity && !world->SetParent(entity.GetId(), request.parent))
+        {
+            ecs.DestroyEntity(entity.GetId());
+            return;
+        }
 
         const char* baseName = kind == CreateKind::Camera
             ? "Camera"
