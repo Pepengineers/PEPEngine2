@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "Common/EnumMetadata.h"
 
 enum class GDX12AOResolution : int { Full, Half, Count };
 
@@ -37,6 +38,10 @@ struct GDX12AOSettings
 GDX12AOSettings GetAmbientOcclusionSettings();
 GDX12AOSettings GetAmbientOcclusionSettings(int quality);
 
-// 0 after depth prepass, 1 before deferred lighting. Snapshotted by RenderModule.
+// Local AO execution point in Bistro.
 enum class GDX12AOExecutionPoint : std::uint8_t { AfterDepthPrepass, BeforeLighting, Auto, Count };
+PEP_ENUM_METADATA(GDX12AOExecutionPoint,
+    PEP_DISPLAY_NAME(AfterDepthPrepass, "After depth prepass")
+    PEP_DISPLAY_NAME(BeforeLighting, "Before lighting")
+)
 GDX12AOExecutionPoint GetAmbientOcclusionExecutionPoint();

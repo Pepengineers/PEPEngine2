@@ -880,7 +880,7 @@ void SceneAO::AppendRemoteDepth(Graph& graph, std::vector<ID3D12Resource*>& bind
     // Signal GPU1 before starting the G-buffer, without a DIRECT/COPY round trip on GPU0.
     _depthExport = _work.Add(graph, "HBAO GPU0 export half-depth",
         {plan.access(halfDepth, Mode::Read, CopyRead), {buffer, Mode::Write, CopyWrite}},
-        [=](auto* cmd) { remote->DepthTransfer.Export(cmd, 0, source); });
+        [=](auto* cmd) { remote->DepthTransfer.Export(cmd, 0, source); }, {}, RemoteInputExportQueue(_settings));
     graph.Operations[_depthExport].TransferBytes = remote->DepthTransfer.PayloadBytes;
 }
 
@@ -920,7 +920,7 @@ void SceneAO::AppendEarly(Graph& graph, std::vector<ID3D12Resource*>& bindings, 
         [=](auto* cmd) {
             remote->DepthTransfer.Export(cmd, 0, depthSource);
             remote->NormalTransfer.Export(cmd, 0, normalSource);
-        }, {}, Queue::Copy);
+        }, {}, RemoteInputExportQueue(_settings));
     graph.Operations[_depthExport].TransferBytes = remote->DepthTransfer.PayloadBytes + remote->NormalTransfer.PayloadBytes;
 }
 

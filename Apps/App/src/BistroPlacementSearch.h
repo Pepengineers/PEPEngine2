@@ -509,7 +509,7 @@ private:
         uint64_t Bytes;
         double DeliveryMs, MBps;
     };
-    enum class JointPacket { None, AOInput, AOResult, AOResultWithEdges, WboitDepth, WboitLayer };
+    enum class JointPacket { None, AOInput, AODirectInput, AOResult, AOResultWithEdges, WboitDepth, WboitLayer };
     struct JointSample
     {
         std::array<uint64_t, 2> Bytes;

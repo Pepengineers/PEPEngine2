@@ -20,6 +20,10 @@ class SceneAO
             GDX12Texture* depth, GDX12Texture* normals);
     ~SceneAO();
     static bool SupportsRemote(const GDX12AOSettings&, bool depthNormals);
+    static Queue RemoteInputExportQueue(const GDX12AOSettings& settings)
+    {
+        return settings.Implementation == 1 ? Queue::Direct : Queue::Copy;
+    }
     void Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* motion, UINT& temporalIndex,
                 const std::shared_ptr<QueueSubmission>& submit, Id remoteDevice, bool allowEarlyNormals, bool asyncQueues, History&);
     bool NeedsEarlyNormals() const;

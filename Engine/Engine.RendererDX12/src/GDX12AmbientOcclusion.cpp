@@ -10,10 +10,6 @@ namespace
     constexpr auto Runtime = EConsoleVariableFlags::Default;
     enum class AOImplementation : std::uint8_t { SSAO, HBAO, XeGTAO, CACAO, Count };
     enum class CacaoQuality : std::int8_t { Inherit = -1, Lowest, Low, Medium, High, Highest, Count, First = Inherit };
-    PEP_ENUM_METADATA(GDX12AOExecutionPoint,
-        PEP_DISPLAY_NAME(AfterDepthPrepass, "After depth prepass")
-        PEP_DISPLAY_NAME(BeforeLighting, "Before lighting")
-    )
     PEP_ENUM_METADATA(AOImplementation,
         PEP_DISPLAY_NAME(CACAO, "AMD CACAO")
     )

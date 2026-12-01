@@ -186,6 +186,9 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     };
     auto ao = GetAmbientOcclusionSettings(QualityValue(AO, High));
     ao.Enabled = true;
+    const auto aoExport = BistroRender::SceneAO::RemoteInputExportQueue(ao);
+    const auto aoInputKind = aoExport == Queue::Direct ? JointPacket::AODirectInput : JointPacket::AOInput;
+    const auto aoInputQueue = _calibratedAsyncQueues ? aoExport : Queue::Direct;
     const auto aoPackets = AOTransferShapes(ao, _output, false);
     const auto withEdges = AOTransferShapes(ao, _output, true).Result;
     const auto depth = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, _output.first, _output.second, 1, 1);
@@ -196,7 +199,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
             {{owner, -1}, JointPacket::WboitLayer, "WBOIT layer", {remote, 0, Queue::Direct, Queue::Direct, {shapes[2]}}}};
         if (BistroRender::SceneAO::SupportsRemote(ao, _aoDepthNormals))
         {
-            streams.push_back({{-1, owner}, JointPacket::AOInput, "AO input", {0, remote, mainCopyQueue, Queue::Compute, aoPackets.Input}});
+            streams.push_back({{-1, owner}, aoInputKind, "AO input", {0, remote, aoInputQueue, Queue::Compute, aoPackets.Input}});
             streams.push_back({{owner, -1}, JointPacket::AOResult, "AO result", {remote, 0, Queue::Compute, mainCopyQueue, aoPackets.Result}});
             if (ao.Implementation == 2)
                 streams.push_back({{owner, -1}, JointPacket::AOResultWithEdges, "AO result with edges",
@@ -232,16 +235,24 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
 
     if (!peer2.empty() && !_calibratedAsyncQueues)
         journal.Config("TransferCalibration.JointStatus", "uncovered: single DIRECT main graph");
+    const auto aoStream = [](JointPacket kind) {
+        return kind == JointPacket::AOInput || kind == JointPacket::AODirectInput ||
+            kind == JointPacket::AOResult || kind == JointPacket::AOResultWithEdges;
+    };
+    const auto primaryQueue = [](const Stream& stream) {
+        return stream.From == 0 ? stream.Export : stream.Import;
+    };
     if (_calibratedAsyncQueues)
         for (const auto& first : peer1)
             for (const auto& second : peer2)
             {
-                // Two streams only, one AO and one WBOIT. These use separate GPU0 queues.
-                const auto aoStream = [](JointPacket kind) {
-                    return kind == JointPacket::AOInput || kind == JointPacket::AOResult || kind == JointPacket::AOResultWithEdges;
-                };
                 if (aoStream(first.Kind) == aoStream(second.Kind)) continue;
                 const auto label = streamName(first) + " + " + streamName(second);
+                if (primaryQueue(first.Request) == primaryQueue(second.Request))
+                {
+                    journal.Config("TransferCalibration." + label + " / Status", "uncovered: shared GPU0 queue");
+                    continue;
+                }
                 if (const auto sample = measure(label, first.Request, &second.Request))
                     _jointTransfers.emplace(std::tuple{first.Path, second.Path, first.Kind, second.Kind},
                         JointSample{sample->Bytes, sample->TotalMBps});
@@ -260,7 +271,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
     journal.Config("TransferCalibration.Bundle", "16 bytes/pixel packed representative of an AO or Post input bundle. Its throughput covers the size class; delivery time is for the calibration texture.");
     journal.Config("TransferCalibration.Queues",
-        "Generic directional size classes use COPY/COPY and are advisory. Native directional samples use effective AO and WBOIT queues. Joint samples cover the async graph at one publication per flow per round.");
+        "Generic directional size classes use COPY/COPY and are advisory. Native directional samples use effective AO and WBOIT queues. Joint samples cover separate GPU0 queues at one publication per flow per round.");
     if (!_jointTransfers.empty())
         journal.Config("TransferCalibration.JointReference",
             "The modeled reference keeps the GPU1 flow at target FPS and adds the GPU2 flow at the same publication cadence. Candidate estimates use the search stage's measured anchor layout.");
@@ -438,9 +449,10 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
                     [&](uint64_t total, const auto& shape) { return total + payload(shape); });
             };
             const bool exact = mode(role) == 1;
+            const auto input = SceneAO::RemoteInputExportQueue(ao) == Queue::Direct ? JointPacket::AODirectInput : JointPacket::AOInput;
             const auto result = edges ? JointPacket::AOResultWithEdges : JointPacket::AOResult;
             exchange("AO", owner, packetBytes(packets.Input), packetBytes(packets.Result), exact,
-                exact ? JointPacket::AOInput : JointPacket::None, exact ? result : JointPacket::None);
+                exact ? input : JointPacket::None, exact ? result : JointPacket::None);
         }
         else if (role == Grid)
         {

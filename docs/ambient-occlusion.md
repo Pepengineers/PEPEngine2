@@ -100,4 +100,15 @@ Build/test commands and measured results are recorded in `ao-validation.md`.
 
 ## Execution point
 
-`Render.AO.ExecutionPoint` (runtime/INI, default 1) selects 0 immediately after the depth+normal prepass, or 1 immediately before deferred lighting. Early mode writes normal-mapped world normals in the prepass. Late mode runs a depth-only VS/PS with masked alpha-test, without normal/material G-buffer evaluation or color targets; normals are produced by the later G-buffer. Early mode does not read last frame's G-buffer. CSM and local shadows execute after the prepass (and early AO when selected). The G-buffer reuses prepass depth with Equal testing and no depth writes.
+Bistro defaults to `Render.AO.ExecutionPoint = 2` (Auto). Auto starts local AO
+after the complete opaque prepass when `Render.DepthNormals.PrepassEnabled`,
+`Render.Queues.AsyncEnabled`, and `Render.AO.AsyncCompute` are all enabled.
+Otherwise Auto uses the late path. Late AO runs after the G-buffer on COMPUTE
+when both Async switches are enabled and on DIRECT otherwise.
+
+Value `0` requests early AO on the selected queue and falls back to late AO
+when the normal prepass is disabled. Value `1` forces late AO on the selected
+queue. Early AO reads material normals from the current prepass. Late AO reads
+the current G-buffer normals, and the prepass produces a normal target only when
+an early consumer or the texture inspector requests it. See the
+[Bistro README for the early/late A/B setup](../Apps/App/README.md#remote-ambient-occlusion).
