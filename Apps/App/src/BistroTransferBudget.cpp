@@ -796,7 +796,19 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
     journal.TrialField(trial.Id, "Source", trial.Source);
     journal.TrialField(trial.Id, "RequestedImageMode", ImageModeName(trial.Settings.Mode()));
     const auto fps = TargetFps[_profile];
-    report("AddedGpu", GpuName(_stagePeer, _adapters));
+    std::set<int> destinations;
+    for (size_t role = 0; role < trial.Settings.Owners.size(); ++role)
+    {
+        const auto owner = trial.Settings.Owners[role];
+        if (owner >= 0 && owner != _transferAnchor->Settings.Owners[role]) destinations.insert(owner);
+    }
+    std::string added;
+    for (const int owner : destinations)
+    {
+        if (!added.empty()) added += ", ";
+        added += GpuName(owner, _adapters);
+    }
+    report("AddedGpu", added.empty() ? "no new destination" : std::move(added));
     report("Profile", ProfileName[_profile]);
     report("TargetFps", RunJournal::Number(fps));
     report("AnchorTrial", std::to_string(_transferAnchor->Id));

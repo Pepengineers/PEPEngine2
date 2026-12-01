@@ -235,6 +235,7 @@ struct Trial
     bool TransferDeferred = false;
     bool StageControl = false;
     bool InheritedPlacement = false;
+    bool PostComparison = false;
 
     TrialPurpose Purpose() const;
 };
@@ -288,10 +289,10 @@ public:
 
     Trial Calibration();
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
-    void BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal);
+    void BeginExtraPlacement(BistroBenchmarkData::RunJournal& journal);
     bool ExtraPlacementActive() const { return _extraPlacement; }
-    bool DiscoveringPlacementImage() const { return _tuningImage; }
-    bool CanContinueWithExtra(const Config& config, bool sameVendor) const;
+    bool CanContinueWithExtra(const Config& config) const;
+    int ExtraPresentOwner(const Config& config) const;
     bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
@@ -301,8 +302,9 @@ public:
     bool HasStageControl() const { return _stageAnchor && MatchingControl(*_stageAnchor); }
     bool StageControlPending() const { return _stageAnchor && !HasStageControl() && (!_controlAttempts || _retryControl); }
     const Result* StageChallenger() const;
-    std::optional<Trial> NextUpscaledPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe);
-    const Result* UpscaledFinalist() const;
+    std::optional<Trial> NextUpscaledPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
+        bool canCompare);
+    const Result* UpscaledFinalist(bool extraOnly) const;
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
@@ -359,9 +361,12 @@ private:
     void ClearProbeState();
     void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly = false);
     void PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal);
-    std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe);
+    std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
+        bool canCompare);
+    std::optional<Trial> ProbeInheritedChallenger(bool canCompare, const Result*& best);
     std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
+    bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool EligiblePlacement(const Result& result) const;
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
@@ -385,7 +390,7 @@ private:
     const Result* MatchingControl(const Result& full) const;
     const Result* ModeLeader(bool upscaled) const;
     const ImageSteps& Steps(int owner) const;
-    std::optional<std::pair<int, int>> ExtraPostMode(bool sameVendor) const;
+    std::optional<std::pair<int, int>> ExtraPostMode(int owner) const;
     bool ApplyLockedImage(Config& config) const;
     bool SupportsImage(const Config& config) const;
     bool FullRouteCovered(const Result& result) const;
@@ -480,7 +485,6 @@ private:
     std::map<int, ImageSteps> _images;
     std::map<int, int> _referenceProviders;
     bool _extraPlacement = false;
-    std::optional<std::pair<int, int>> _extraPostMode;
     int _imageOwner = -1;
     bool _tuningImage = false, _imageReferenceIssued = false;
     bool _imageNative = false;
@@ -509,6 +513,7 @@ private:
     bool _upscaledFinalIssued = false;
     size_t _nextPlacementImagePeer = 0;
     std::optional<Config> _inheritedLayout;
+    std::optional<Result> _inheritedImageReference;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;

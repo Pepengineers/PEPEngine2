@@ -277,12 +277,12 @@ private:
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
-    void AccountPlacementInspection(Clock::time_point now);
+    bool UsesPostOwnerBudget() const { return _placementSearch.RemoteUpscaled() && (_trial.InspectImage || _trial.PostComparison); }
+    void AccountPostOwnerTrial(Clock::time_point now);
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
     double AvailablePlacementExtra() const;
-    bool TryUsePlacementExtra(BistroRenderPipeline& pipeline, Clock::time_point now, double required,
-        const BistroPlacement::Config* inFlight = nullptr);
+    bool TryUsePlacementExtra(Clock::time_point now, double required, const BistroPlacement::Config* inFlight = nullptr);
     BistroBenchmarkData::TrialWindow PlacementLegTiming(Clock::time_point now) const;
     void RecordTransferRetirement(Clock::time_point now, bool retired);
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }

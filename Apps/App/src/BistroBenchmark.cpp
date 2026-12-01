@@ -1779,7 +1779,7 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             RecordTransferRetirement(Clock::now(), false);
             if (!_manualPlacement)
             {
-                AccountPlacementInspection(Clock::now());
+                AccountPostOwnerTrial(Clock::now());
                 SettlePlacementComparison(true);
                 if (_phaseStarted != Clock::time_point{})
                 {

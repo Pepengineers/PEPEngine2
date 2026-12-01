@@ -2115,7 +2115,7 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
     };
     add("Stage leader", summary("Leader"));
     add("Best measured transfer", summary("BestTransfer"));
-    add("Work on added GPU", value("BestTransfer.Work"));
+    add("Work by adapter", value("BestTransfer.Work"));
     add("Active techniques and levels", value("BestTransfer.ActiveLevels"));
     if (const auto seconds = Number(value("RemainingSeconds")))
     {
