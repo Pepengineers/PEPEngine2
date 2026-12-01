@@ -36,6 +36,7 @@ namespace Engine::UI
     void EnableApplicationUIInput();
     void SetDebugReconstructionStatusVisible(bool visible);
     void SetSettingsEditingEnabled(bool enabled);
+    void SetSettingsReset(std::function<std::string()> reset);
     std::string SetSceneTexturesVisible(bool visible);
     void SetLocalShadowDistribution(std::function<std::string()> layout);
     void HideSettings();

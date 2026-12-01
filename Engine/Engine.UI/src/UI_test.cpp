@@ -56,6 +56,8 @@ namespace Engine::UI
         bool ApplicationUIInput = false;
         bool DebugReconstructionStatusVisible = true;
         bool SettingsEditingEnabled = true;
+        std::function<std::string()> SettingsReset;
+        std::string SettingsResetStatus;
         std::function<std::string()> LocalShadowDistribution;
 #ifdef _DEBUG
         bool DebugEnabled = true;
@@ -761,6 +763,20 @@ namespace Engine::UI
         auto& filter = browser.Filter;
         auto& settings = browser.Settings;
         auto& editor = browser.Editor;
+        if (SettingsReset)
+        {
+            if (ImGui::Button("Reset to defaults"))
+            {
+                SettingsResetStatus = SettingsReset();
+                if (SettingsResetStatus.empty())
+                {
+                    SettingsResetStatus = "Render defaults restored. Startup-only settings take effect after restart.";
+                    IConsoleVariable* variable = nullptr;
+                    if (console.TryFindConsoleVariable(editor.Name, variable)) editor.Select(*variable);
+                }
+            }
+            if (!SettingsResetStatus.empty()) ImGui::TextWrapped("%s", SettingsResetStatus.c_str());
+        }
         const auto area = ImGui::GetContentRegionAvail();
         const float em = ImGui::GetFontSize();
         const bool sideBySide = area.x >= 29.f * em;
@@ -995,6 +1011,7 @@ namespace Engine::UI
         if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplDX12_Shutdown();
         if (ImGui::GetIO().BackendPlatformUserData) ImGui_ImplWin32_Shutdown();
         PepengineTheme::Reset();
+        SetSettingsReset({});
         ImGui::DestroyContext();
         FrameBegun = false;
         ScreenFrameReady = false;
@@ -1030,6 +1047,11 @@ namespace Engine::UI
     void SetLocalShadowDistribution(std::function<std::string()> layout) { LocalShadowDistribution = std::move(layout); }
     void SetDebugReconstructionStatusVisible(bool visible) { DebugReconstructionStatusVisible = visible; }
     void SetSettingsEditingEnabled(bool enabled) { SettingsEditingEnabled = enabled; }
+    void SetSettingsReset(std::function<std::string()> reset)
+    {
+        SettingsReset = std::move(reset);
+        SettingsResetStatus.clear();
+    }
     std::string SetSceneTexturesVisible(bool visible)
     {
         return ConsoleModule{}.ApplyPatch({{L"Render.Debug.SceneTextures", visible ? "true" : "false"}}).Error;

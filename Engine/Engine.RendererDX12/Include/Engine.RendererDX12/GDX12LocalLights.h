@@ -24,6 +24,8 @@ inline constexpr GDX12LocalShadowProfile LocalShadowProfiles[] = {
 inline constexpr UINT LocalShadowAtlasCount = 4;
 inline constexpr UINT MaxLocalShadowAtlasCount = D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
 enum class ShadowCrossSync : std::uint8_t { Exact = 1, Latest = 3 };
+inline constexpr int DefaultLocalShadowPageAdapter = -1;
+inline constexpr ShadowCrossSync DefaultLocalShadowPageCrossSync = ShadowCrossSync::Exact;
 
 inline std::wstring LocalShadowPageAdapterName(UINT page)
 {

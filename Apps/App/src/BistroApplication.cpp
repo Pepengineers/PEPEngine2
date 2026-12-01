@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <WindowsX.h>
 #include <shellapi.h>
@@ -111,14 +112,12 @@ bool IsLegacyLocalShadowPlacement(const std::wstring& key)
 
 constexpr float SunDiskScale = 2.5f;
 constexpr float DaylightSunElevation = 70.f;
-#if defined(_DEBUG) || defined(DEBUG)
 constexpr float MouseDegreesPerPixel = 0.15f;
 constexpr float CameraPitchLimit = 89.0f;
 constexpr float CameraSpeedStep = 1.25f;
 constexpr float MinCameraSpeed = 0.1f;
 constexpr float MaxCameraSpeed = 10000.0f;
 constexpr float CameraSpeedBoost = 4.0f;
-#endif
 const Vector3 InitialCameraPosition{400, 230, -370};
 const Vector3 InitialCameraRotation{8, 40, 0};
 
@@ -173,7 +172,9 @@ void ValidateStartupAdapters(ConsoleModule& console, const std::vector<DeviceDes
     if (!result.Error.empty()) throw ConsoleConfigError(result.Error);
 }
 
-std::vector<DeviceDesc> PrepareStartup()
+using RenderDefaults = std::map<std::wstring, std::string, std::less<>>;
+
+std::vector<DeviceDesc> PrepareStartup(RenderDefaults& renderDefaults)
 {
 	ConsoleModule console;
 	std::vector<DeviceDesc> adapters;
@@ -192,6 +193,10 @@ std::vector<DeviceDesc> PrepareStartup()
 		}
 		// Fixture placement has no stable mapping to a physical page.
 		if (IsLegacyLocalShadowPlacement(key)) key.clear();
+	}, [&]
+	{
+		for (const auto* variable : console.GetConsoleVariables(L"Render."))
+			renderDefaults.emplace(variable->GetName(), variable->GetString());
 	});
 	if (!overlay.empty())
 		Log::Info("BistroBenchmark", "Loaded startup queue defaults from ", overlay.u8string());
@@ -205,9 +210,11 @@ std::vector<DeviceDesc> PrepareStartup()
 
 class BistroApplication final : public App
 {
+	enum class MapMode { Benchmark, Open, Debug };
+
   public:
-	explicit BistroApplication(std::vector<DeviceDesc> adapters)
-	    : App(GetModuleHandleW(nullptr)), _adapters(std::move(adapters)) {}
+	BistroApplication(std::vector<DeviceDesc> adapters, RenderDefaults renderDefaults)
+	    : App(GetModuleHandleW(nullptr)), _adapters(std::move(adapters)), _renderDefaults(std::move(renderDefaults)) {}
 	bool AddModules() override
 	{
 		auto pipeline = std::make_unique<BistroRenderPipeline>();
@@ -225,6 +232,7 @@ class BistroApplication final : public App
 		_info.InitializeFont();
 		Engine::UI::EnableApplicationUIInput();
 		Engine::UI::HideSettings();
+		EnableLauncherSettingsReset();
 		Engine::UI::SetDebugReconstructionStatusVisible(false);
 #if !defined(_DEBUG) && !defined(DEBUG)
 		_autoBenchmarkPending = BistroBenchmark::AutoStart.GetValue() && !SkipAutomaticBenchmark();
@@ -272,15 +280,15 @@ class BistroApplication final : public App
 		_map->Bounds = std::make_unique<BistroBounds::Scene>(world);
 		_map->Bounds->UpdateEmitters(world);
 		BistroParticles::Update(world);
-		ReportLoading(_measurementMap ? L"Preparing the camera route and physics snapshots" : L"Preparing the free camera");
+		ReportLoading(_mapMode == MapMode::Benchmark ? L"Preparing the camera route and physics snapshots" : L"Preparing the free camera");
 		InitializeCamera(world);
-		if (_measurementMap) _benchmark.Initialize(world, _map->Characters, *_bistroPipeline);
+		if (_mapMode == MapMode::Benchmark) _benchmark.Initialize(world, _map->Characters, *_bistroPipeline);
 		_loadingPhase = BistroLoadingScreen::FirstFrame;
 		ReportLoading(L"Building draw commands for the first frame");
 		IndirectCommandBuildSystem commands;
 		commands.Schedule(GetJobs(), world, 0).Complete();
 		ReportLoading(L"Rendering the first frame");
-		Log::Info("Bistro", "Loaded ", map.Name, " / ", _measurementMap ? map.Route : "free camera");
+		Log::Info("Bistro", "Loaded ", map.Name, " / ", _mapMode == MapMode::Benchmark ? map.Route : "free camera");
 	}
 	void Update(const GameTimer& timer) override
 	{
@@ -296,13 +304,20 @@ class BistroApplication final : public App
 				_benchmark.Launch(std::move(launch), *console);
 			}
 		}
-		if (std::exchange(_resizePending, false) && !bMinimized) App::OnResize();
+		if (std::exchange(_resizePending, false) && !bMinimized)
+		{
+			_openMapLastPresent.reset();
+			App::OnResize();
+		}
+		if (std::exchange(_leaveMap, false)) ReturnToSettings();
+		if (auto launch = _info.TakeOpenMap(); !_map && launch)
+			StartMap(*launch->Level, MapMode::Open, launch->Output);
 #if defined(_DEBUG) || defined(DEBUG)
-		if (std::exchange(_leaveDebugMap, false)) ReturnToSettings();
-		if (const auto* level = _info.TakeDebugMap(); !_map && level) StartMap(*level);
+		if (const auto* level = _info.TakeDebugMap(); !_map && level) StartMap(*level, MapMode::Debug);
 #endif
-		if (const auto* launch = _benchmark.PendingLaunch(); !_map && launch) StartMap(*launch->Level, launch->Output);
-		if (_map && _measurementMap && !_loadingScreen)
+		if (const auto* launch = _benchmark.PendingLaunch(); !_map && launch)
+			StartMap(*launch->Level, MapMode::Benchmark, launch->Output);
+		if (_map && _mapMode == MapMode::Benchmark && !_loadingScreen)
 		{
 			auto& world = *Locator.GetModule<SceneManagerModule>()->GetWorld();
 			_benchmark.Update(world, *console, *render, *_bistroPipeline, *GetWindow());
@@ -331,12 +346,12 @@ class BistroApplication final : public App
 		BistroParticles::Update(world);
 		App::Update(timer);
 		_map->Reflections.DrawBounds(world, *render);
-		if (_measurementMap && !_loadingScreen)
+		if (_mapMode != MapMode::Debug && !_loadingScreen)
 		{
 			const auto window = GetWindow()->GetWindowHandle();
-			auto visible = VisibleClientOnMonitor(window, _measurementMonitor);
+			auto visible = VisibleClientOnMonitor(window, _mapMonitor);
 			if (!IsRectEmpty(&visible)) MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&visible), 2);
-			_info.DrawMeasurement(_benchmark, visible);
+			_info.DrawFrameTimings(visible, _mapMode == MapMode::Benchmark ? &_benchmark : nullptr);
 		}
 	}
 	void Render(const GameTimer& timer) override
@@ -358,14 +373,35 @@ class BistroApplication final : public App
 			Timer.Tick(0);
 			if (cancelled)
 			{
-				if (_measurementMap) _benchmark.AbortLaunch("Map loading cancelled", BistroBenchmark::Outcome::Cancelled);
+				if (_mapMode == MapMode::Benchmark)
+					_benchmark.AbortLaunch("Map loading cancelled", BistroBenchmark::Outcome::Cancelled);
 				ReturnToSettings("Map loading cancelled");
 			}
-			else if (!_measurementMap) RefreshWindowCaption();
+			else if (_mapMode != MapMode::Benchmark)
+			{
+				if (_mapMode == MapMode::Open)
+				{
+					auto& submissions = _bistroPipeline->BenchmarkSubmissions();
+					_openMapGpuTimings = !submissions.BenchmarkAdapterIndices().empty();
+					if (_openMapGpuTimings) submissions.BeginBenchmarkWaits();
+				}
+				RefreshWindowCaption();
+			}
 			return;
 		}
-		if (!_measurementMap) return;
 		const bool presented = _bistroPipeline->PresentedFrames() != framesBefore;
+		if (_mapMode == MapMode::Open)
+		{
+			auto& submissions = _bistroPipeline->BenchmarkSubmissions();
+			const auto previous = std::exchange(_openMapLastPresent,
+				presented ? std::optional{_bistroPipeline->PresentTime()} : std::nullopt);
+			if (previous && _openMapLastPresent)
+				_info.RecordPresent(*previous, *_openMapLastPresent, submissions, _openMapGpuTimings);
+			else if (_openMapGpuTimings)
+				submissions.TakeBenchmarkPackets();
+			return;
+		}
+		if (_mapMode != MapMode::Benchmark) return;
 		if (const auto interval = _benchmark.FrameRendered(*Locator.GetModule<SceneManagerModule>()->GetWorld(),
 			*Locator.GetModule<ConsoleModule>(), *render, *_bistroPipeline, presented))
 			_info.RecordPresent(interval->Begin, interval->End, _bistroPipeline->BenchmarkSubmissions(), _benchmark.ManualGpuTimings());
@@ -377,6 +413,7 @@ class BistroApplication final : public App
 		{
 			const auto result = App::Run();
 			StopBenchmark();
+			StopOpenMapTimings();
 			return result;
 		}
 		catch (...)
@@ -398,14 +435,18 @@ class BistroApplication final : public App
 	LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override
 	{
 		if (_loadingScreen && msg == WM_KEYUP && wParam == VK_ESCAPE) _loadingScreen->RequestCancel();
-#if defined(_DEBUG) || defined(DEBUG)
-		if (_map && !_measurementMap && !_loadingScreen && wParam == VK_ESCAPE)
+		if (_map && _mapMode != MapMode::Benchmark && !_loadingScreen && wParam == VK_ESCAPE)
 		{
-			using BistroRender::SceneTextureInspector;
 			const bool settings = Engine::UI::SettingsVisible();
+#if defined(_DEBUG) || defined(DEBUG)
+			using BistroRender::SceneTextureInspector;
 			const bool textures = SceneTextureInspector::Visible();
+#else
+			constexpr bool textures = false;
+#endif
 			if (msg == WM_KEYDOWN && !(lParam & (1L << 30)))
-				_escapeForWidget = (settings || textures) && Engine::UI::HasActiveToolInteraction();
+				_escapeForWidget = (_mapMode == MapMode::Debug || textures) &&
+					(settings || textures) && Engine::UI::HasActiveToolInteraction();
 			if (msg == WM_KEYUP)
 			{
 				const bool widget = std::exchange(_escapeForWidget, false);
@@ -414,19 +455,22 @@ class BistroApplication final : public App
 					Engine::UI::HandleMessage(hwnd, msg, wParam, lParam);
 					if (!widget)
 					{
-						if (textures && (SceneTextureInspector::Focused() || !settings)) SceneTextureInspector::SetVisible(false);
-						else Engine::UI::HideSettings();
+#if defined(_DEBUG) || defined(DEBUG)
+						if (textures && (SceneTextureInspector::Focused() || !settings))
+							SceneTextureInspector::SetVisible(false);
+						else
+#endif
+							Engine::UI::HideSettings();
 					}
 					return 0;
 				}
 			}
 		}
-#endif
 		_taskbar.OnMessage(hwnd, msg, wParam);
 		return App::MsgProc(hwnd, msg, wParam, lParam);
 	}
 
-	void SetMeasurementWindow(BistroPlacement::Size size)
+	void SetMapWindow(BistroPlacement::Size size)
 	{
 		const HWND hwnd = GetWindow()->GetWindowHandle();
 		_savedPlacement.length = sizeof(_savedPlacement);
@@ -434,32 +478,33 @@ class BistroApplication final : public App
 		_savedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
 		_windowChanged = true;
 		MONITORINFO monitor{sizeof(monitor)};
-		_measurementMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-		Require(GetMonitorInfoW(_measurementMonitor, &monitor), "Cannot locate benchmark monitor");
+		_mapMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+		Require(GetMonitorInfoW(_mapMonitor, &monitor), "Cannot locate the output monitor");
 		if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
 		SetLastError(0);
 		const auto previous = SetWindowLongPtrW(hwnd, GWL_STYLE, (_savedStyle & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
-		Require(previous || !GetLastError(), "Cannot switch to a borderless benchmark window");
+		Require(previous || !GetLastError(), "Cannot switch to a borderless map window");
 		const auto& rect = monitor.rcMonitor;
 		const int x = rect.left + (rect.right - rect.left - int(size.first)) / 2;
 		const int y = rect.top + (rect.bottom - rect.top - int(size.second)) / 2;
 		Require(SetWindowPos(hwnd, nullptr, x, y, int(size.first), int(size.second),
-		    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED), "Cannot set benchmark output size");
+		    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED), "Cannot set map output size");
 	}
-	void StartMap(const BistroRun::Map& map, std::optional<BistroPlacement::Size> measurementSize = {})
+	void StartMap(const BistroRun::Map& map, MapMode mode, std::optional<BistroPlacement::Size> output = {})
 	{
-		_measurementMap = measurementSize.has_value();
+		_mapMode = mode;
 		Engine::UI::HideSettings();
-		Engine::UI::SetSettingsEditingEnabled(!_measurementMap);
-		SetCaptionTimingEnabled(!_measurementMap);
+		Engine::UI::SetSettingsReset({});
+		Engine::UI::SetSettingsEditingEnabled(mode != MapMode::Benchmark);
+		SetCaptionTimingEnabled(mode == MapMode::Debug);
 		std::string error;
 		bool cancelled = false;
 		try
 		{
-			if (measurementSize) SetMeasurementWindow(*measurementSize);
+			if (output) SetMapWindow(*output);
 			_loadingPhase = BistroLoadingScreen::Renderer;
 			_loadingScreen.emplace(GetWindow()->GetWindowHandle(), std::filesystem::u8path(map.Name).wstring(),
-				measurementSize ? _measurementMonitor : nullptr);
+				output ? _mapMonitor : nullptr);
 			if (LoadWithProgress(L"Opening the map", [&] { LoadBistro(map); }))
 			{
 				// Loading pumps WM_SIZE without resizing a partially initialized scene.
@@ -475,7 +520,7 @@ class BistroApplication final : public App
 				}
 				Timer.Tick(0);
 #if defined(_DEBUG) || defined(DEBUG)
-				if (!_measurementMap) BistroRender::SceneTextureInspector::SetVisible(true);
+				if (mode == MapMode::Debug) BistroRender::SceneTextureInspector::SetVisible(true);
 #endif
 				return;
 			}
@@ -486,7 +531,8 @@ class BistroApplication final : public App
 		catch (const DxException& failure) { error = WStringToString(failure.ToString()); }
 		if (cancelled) Log::Info("Bistro", error);
 		else Log::Warning("Bistro", error);
-		if (_measurementMap) _benchmark.AbortLaunch(error, cancelled ? BistroBenchmark::Outcome::Cancelled : BistroBenchmark::Outcome::Failed);
+		if (mode == MapMode::Benchmark)
+			_benchmark.AbortLaunch(error, cancelled ? BistroBenchmark::Outcome::Cancelled : BistroBenchmark::Outcome::Failed);
 		ReturnToSettings(error);
 	}
 	void ReturnToSettings(const std::string& error = {})
@@ -495,17 +541,19 @@ class BistroApplication final : public App
 		const bool completed = outcome == BistroBenchmark::Outcome::Completed;
 		const bool failed = outcome == BistroBenchmark::Outcome::Failed;
 		auto* hwnd = GetWindow()->GetWindowHandle();
+		if (_mapMode != MapMode::Benchmark && GetCapture() == hwnd) ReleaseCapture();
 		_taskbar.Set(hwnd, completed ? BistroTaskbar::State::Completed : failed ? BistroTaskbar::State::Failed : BistroTaskbar::State::Idle);
-		if (_measurementMap) _benchmark.ReleaseScene();
+		if (_mapMode == MapMode::Benchmark) _benchmark.ReleaseScene();
+		StopOpenMapTimings();
 #if defined(_DEBUG) || defined(DEBUG)
-		else BistroRender::SceneTextureInspector::SetVisible(false);
+		if (_mapMode != MapMode::Benchmark) BistroRender::SceneTextureInspector::SetVisible(false);
 #endif
 		Engine::UI::HideSettings();
 		auto render = Locator.GetModule<RenderModule>();
 		render->BeginSettingsRendering();
 		Locator.GetModule<SceneManagerModule>()->Uninitialize();
 		_map.reset();
-		_measurementMap = false;
+		_mapMode = MapMode::Debug;
 		if (std::exchange(_windowChanged, false))
 		{
 			SetWindowLongPtrW(hwnd, GWL_STYLE, _savedStyle);
@@ -516,6 +564,7 @@ class BistroApplication final : public App
 		_resizePending = false;
 		_loadingScreen.reset();
 		Engine::UI::SetSettingsEditingEnabled(true);
+		EnableLauncherSettingsReset();
 		_info.ShowSettings(completed || (failed && error.empty()), error);
 		SetCaptionTimingEnabled(true);
 		RefreshWindowCaption();
@@ -524,37 +573,42 @@ class BistroApplication final : public App
 	std::wstring StatusCaption() const override
 	{
 		if (_benchmark.Active()) return _benchmark.Caption() + L" | Esc: cancel";
+		if (_map && _mapMode == MapMode::Open) return L"Open map";
 #if defined(_DEBUG) || defined(DEBUG)
-		if (_map && !_measurementMap) return L"Debug map | WASD + RMB: camera | F1: settings | F8: textures | Esc: launcher";
+		if (_map && _mapMode == MapMode::Debug) return L"Debug map | WASD + RMB: camera | F1: settings | F8: textures | Esc: launcher";
 #endif
 		return L"Benchmark settings";
 	}
 	bool OnKeyReleased(WPARAM key) override
 	{
-#if defined(_DEBUG) || defined(DEBUG)
-		if (_map && !_measurementMap)
+		if (_map && _mapMode != MapMode::Benchmark)
 		{
-			if (key == VK_ESCAPE) { _leaveDebugMap = true; return true; }
+			if (key == VK_ESCAPE)
+			{
+				if (!_loadingScreen) _leaveMap = true;
+				return true;
+			}
+#if defined(_DEBUG) || defined(DEBUG)
 			if (key == VK_F8)
 			{
 				using BistroRender::SceneTextureInspector;
 				SceneTextureInspector::SetVisible(!SceneTextureInspector::Visible());
 				return true;
 			}
+#endif
 			return false; // The engine settings window handles F1 and its own input.
 		}
-#endif
 		if (key == VK_ESCAPE && _map) { _benchmark.RequestCancel(); return true; }
 		return (key == VK_F1 && _map) || key == VK_F6 || key == VK_F7 || key == VK_F8;
 	}
 	uint64_t _legNumber = 0;
-#if defined(_DEBUG) || defined(DEBUG)
-	bool _escapeForWidget = false;
-#endif
+	bool _escapeForWidget = false, _leaveMap = false;
 	std::optional<BistroLoadingScreen> _loadingScreen;
-	HMONITOR _measurementMonitor = nullptr;
+	HMONITOR _mapMonitor = nullptr;
 	BistroLoadingScreen::Phase _loadingPhase = BistroLoadingScreen::Renderer;
-	bool _measurementMap = false;
+	MapMode _mapMode = MapMode::Debug;
+	std::optional<std::chrono::steady_clock::time_point> _openMapLastPresent;
+	bool _openMapGpuTimings = false;
 	bool _settingsPresented = false, _windowChanged = false;
 	WINDOWPLACEMENT _savedPlacement{};
 	LONG_PTR _savedStyle = 0;
@@ -565,10 +619,70 @@ class BistroApplication final : public App
 			_benchmark.Stop(*Locator.GetModule<SceneManagerModule>()->GetWorld(), *Locator.GetModule<ConsoleModule>(),
 			    *_bistroPipeline, status);
 	}
+	void StopOpenMapTimings()
+	{
+		_openMapLastPresent.reset();
+		if (!std::exchange(_openMapGpuTimings, false)) return;
+		auto& submissions = _bistroPipeline->BenchmarkSubmissions();
+		submissions.EndBenchmarkWaits();
+		submissions.TakeBenchmarkPackets();
+	}
+	void EnableLauncherSettingsReset()
+	{
+		Engine::UI::SetSettingsReset([this] { return ResetRenderParameters(); });
+	}
+	std::string ResetRenderParameters()
+	{
+		auto& console = *Locator.GetModule<ConsoleModule>();
+		const auto queues = BistroBenchmark::DefaultsPath();
+		auto backup = queues;
+		backup += L".reset.bak";
+		std::error_code error;
+		const bool hasQueueDefaults = std::filesystem::exists(queues, error);
+		if (error) return "Cannot read queue defaults: " + error.message();
+
+		ConsoleVariablePatch reset;
+		for (const auto* variable : console.GetConsoleVariables(L"Render."))
+		{
+			if (variable->HasFlag(EConsoleVariableFlags::ReadOnly)) continue;
+			const auto name = variable->GetName();
+			std::string value;
+			if (const auto preset = _renderDefaults.find(name); preset != _renderDefaults.end())
+				value = preset->second;
+			else if (LocalShadowPageAdapterIndex(name)) value = std::to_string(DefaultLocalShadowPageAdapter);
+			else if (LocalShadowPageCrossSyncIndex(name)) value = std::to_string(int(DefaultLocalShadowPageCrossSync));
+			else continue;
+			if (variable->GetString() != value) reset.emplace_back(name, std::move(value));
+		}
+		ConsoleVariablePatch previous;
+		if (const auto applied = console.ApplyPatch(reset, &previous); !applied.Error.empty())
+			return "Cannot apply render defaults: " + applied.Error;
+
+		if (hasQueueDefaults) std::filesystem::rename(queues, backup, error);
+		std::string failure;
+		if (error) failure = "Cannot archive queue defaults: " + error.message();
+		else if (const auto saved = console.RemoveIniPrefix(ConsoleModule::GetOverrideConfigPath(), L"Render.");
+		    !saved.Error.empty())
+		{
+			failure = "Cannot clear render overrides: " + saved.Error;
+			if (hasQueueDefaults)
+			{
+				std::filesystem::rename(backup, queues, error);
+				if (error) failure += ". Cannot restore queue defaults: " + error.message();
+			}
+		}
+		if (!failure.empty())
+		{
+			if (const auto restored = console.ApplyPatch(previous); !restored.Error.empty())
+				failure += ". Cannot restore render parameters: " + restored.Error;
+		}
+		return failure;
+	}
 	// WM_SIZE can arrive inside a benchmark patch. Resize once all requested settings are known.
 	void OnResize() override { _resizePending = true; }
 	bool _resizePending = false;
 	std::vector<DeviceDesc> _adapters;
+	const RenderDefaults _renderDefaults;
 	Entity _skyEntity = InvalidEntity;
 	double _sunCyclePhase = 0;
 	struct MapScene
@@ -645,18 +759,17 @@ class BistroApplication final : public App
 	{
 		if (paused && _map)
 		{
+			_openMapLastPresent.reset();
 			StopBenchmark();
 			_bistroPipeline->PauseIndependentClocks();
 		}
 	}
-#if defined(_DEBUG) || defined(DEBUG)
-	bool _leaveDebugMap = false;
 	POINT _lastMousePos{};
 	float _cameraSpeed = 500.f;
 	void OnMouseDown(WPARAM buttons, int x, int y) override
 	{
 		_lastMousePos = {x, y};
-		if (!_map || _measurementMap || !(buttons & MK_RBUTTON) || Engine::UI::WantsMouseInput())
+		if (!_map || _mapMode == MapMode::Benchmark || !(buttons & MK_RBUTTON) || Engine::UI::WantsMouseInput())
 		{
 			return;
 		}
@@ -665,12 +778,12 @@ class BistroApplication final : public App
 
 	void OnMouseUp(WPARAM buttons, int, int) override
 	{
-		if (_map && !_measurementMap && !(buttons & MK_RBUTTON) && GetCapture() == GetWindow()->GetWindowHandle()) ReleaseCapture();
+		if (_map && _mapMode != MapMode::Benchmark && !(buttons & MK_RBUTTON) && GetCapture() == GetWindow()->GetWindowHandle()) ReleaseCapture();
 	}
 
 	void OnMouseMove(WPARAM buttons, int x, int y) override
 	{
-		if (_map && !_measurementMap && !Engine::UI::WantsMouseInput() && (buttons & MK_RBUTTON))
+		if (_map && _mapMode != MapMode::Benchmark && !Engine::UI::WantsMouseInput() && (buttons & MK_RBUTTON))
 		{
 			auto* world = Locator.GetModule<SceneManagerModule>()->GetWorld();
 			auto& camera = world->GetECS().Get<TransformComponent>(world->ActiveCamera);
@@ -685,7 +798,7 @@ class BistroApplication final : public App
 
 	void OnMouseWheelMove(WPARAM rotation) override
 	{
-		if (!_map || _measurementMap || Engine::UI::WantsMouseInput())
+		if (!_map || _mapMode == MapMode::Benchmark || Engine::UI::WantsMouseInput())
 		{
 			return;
 		}
@@ -696,7 +809,7 @@ class BistroApplication final : public App
 
 	void OnKeyboardInput(const GameTimer& timer) override
 	{
-		if (!_map || _measurementMap)
+		if (!_map || _mapMode == MapMode::Benchmark)
 		{
 			return;
 		}
@@ -737,7 +850,6 @@ class BistroApplication final : public App
 			camera.DirtyFlag = true;
 		}
 	}
-#endif
 };
 } // namespace
 
@@ -750,9 +862,10 @@ int RunBistroApplication()
 	try
 	{
 		std::filesystem::current_path(Engine::Core::GetExecutableDirectory());
-		auto adapters = PrepareStartup();
+		RenderDefaults renderDefaults;
+		auto adapters = PrepareStartup(renderDefaults);
 		preparing = false;
-		BistroApplication app(std::move(adapters));
+		BistroApplication app(std::move(adapters), std::move(renderDefaults));
 		Require(app.Initialize(), "Application initialization failed");
 		return app.Run();
 	}

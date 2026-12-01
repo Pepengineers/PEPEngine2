@@ -257,9 +257,20 @@ bool IConsoleVariable::SaveConfigValue(std::string_view value) const
 
 ConsoleConfigResult ConsoleModule::UpdateIni(const std::filesystem::path& path, const ConsoleVariablePatch& patch) const
 {
+    return EditIni(path, patch, {});
+}
+
+ConsoleConfigResult ConsoleModule::RemoveIniPrefix(const std::filesystem::path& path, std::wstring_view prefix) const
+{
+    return EditIni(path, {}, prefix);
+}
+
+ConsoleConfigResult ConsoleModule::EditIni(const std::filesystem::path& path, const ConsoleVariablePatch& patch,
+    std::wstring_view removePrefix) const
+{
     std::vector<ResolvedValue> resolved;
     if (auto result = ResolvePatch(*this, patch, false, resolved); !result.Error.empty()) return result;
-    if (resolved.empty()) return {};
+    if (resolved.empty() && removePrefix.empty()) return {};
     std::scoped_lock lock(ConfigMutex);
     const auto fail = [](std::string message) { return ConsoleConfigResult{0, std::move(message)}; };
     std::error_code error;
@@ -273,18 +284,42 @@ ConsoleConfigResult ConsoleModule::UpdateIni(const std::filesystem::path& path, 
     }
     if (error) return fail(error.message());
 
+    const auto trim = [](std::string_view text)
+    {
+        const auto begin = text.find_first_not_of(" \t\r");
+        return begin == std::string_view::npos ? std::string_view{} :
+            text.substr(begin, text.find_last_not_of(" \t\r") - begin + 1);
+    };
+    if (!removePrefix.empty())
+    {
+        const std::wstring prefix(removePrefix);
+        const size_t bom = contents.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+        size_t kept = bom;
+        for (size_t start = bom; start < contents.size();)
+        {
+            const auto newline = contents.find('\n', start);
+            const size_t next = newline == std::string::npos ? contents.size() : newline + 1;
+            const std::string_view line(contents.data() + start, next - start);
+            const auto delimiter = line.find_first_of("=:");
+            const auto key = delimiter == std::string_view::npos ? std::string_view{} : trim(line.substr(0, delimiter));
+            if (key.empty() || key.front() == ';' || key.front() == '#' ||
+                _wcsnicmp(std::filesystem::u8path(key).c_str(), prefix.c_str(), prefix.size()) != 0)
+            {
+                if (kept != start) std::memmove(contents.data() + kept, line.data(), line.size());
+                kept += line.size();
+            }
+            start = next;
+        }
+        if (kept == contents.size()) return {};
+        contents.resize(kept);
+    }
+
     for (const auto& [variable, value] : resolved)
     {
         const std::wstring name(variable->GetName());
         const auto utf8Name = std::filesystem::path(name).u8string();
         bool replaced = false;
         bool hasSection = false;
-        const auto trim = [](std::string_view text)
-        {
-            const auto begin = text.find_first_not_of(" \t\r");
-            return begin == std::string_view::npos ? std::string_view{} :
-                text.substr(begin, text.find_last_not_of(" \t\r") - begin + 1);
-        };
         for (size_t start = 0; start < contents.size();)
         {
             const auto end = contents.find('\n', start);
@@ -482,17 +517,18 @@ void ConsoleModule::Initialize()
 }
 
 void ConsoleModule::InitializeWithOverlay(const std::filesystem::path& Overlay, const std::filesystem::path& Overrides,
-                                          const std::function<void()>& BeforeLock, IniKeyMigration migrate)
+    const std::function<void()>& BeforeLock, IniKeyMigration migrate, const std::function<void()>& AfterBase)
 {
     if (StartupComplete.load())
     {
-        if (!Overlay.empty() || !Overrides.empty() || BeforeLock)
+        if (!Overlay.empty() || !Overrides.empty() || BeforeLock || AfterBase)
             throw ConsoleConfigError("The startup overlay must be applied before initialization");
         return;
     }
     auto path = GetDefaultConfigPath();
     Log::Info("Config", "Loading INI: ", path);
     auto result = LoadIni(path, migrate);
+    if (result.Error.empty() && AfterBase) AfterBase();
     if (result.Error.empty() && (!Overlay.empty() || !Overrides.empty()))
     {
         ConsoleVariablePatch patch;

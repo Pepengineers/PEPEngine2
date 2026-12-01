@@ -296,6 +296,7 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
             if (!inlineOutput) bottom += 1.08f * em + gap;
             if (profile) bottom += ImGui::GetFrameHeightWithSpacing();
             if (manual && !inlineParameters) bottom += actionHeight + gap;
+            if (manual) bottom += ImGui::GetFrameHeightWithSpacing();
 #if defined(_DEBUG) || defined(DEBUG)
             bottom += ImGui::GetFrameHeightWithSpacing();
 #endif
@@ -326,6 +327,7 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
                 if (inlineParameters) ImGui::SameLine();
                 if (ImGui::Button(parametersLabel, {inlineParameters ? parametersWidth : -FLT_MIN, actionHeight}))
                     Engine::UI::OpenSettings();
+                if (ImGui::Button("Open map", {-FLT_MIN, 0})) _requestedOpenMap = _launch;
             }
 #if defined(_DEBUG) || defined(DEBUG)
             if (ImGui::Button("Explore map (Debug)", {-FLT_MIN, 0})) _requestedDebugMap = _launch.Level;
@@ -567,7 +569,7 @@ void BistroInfoPanel::DrawPresentChart(float height) const
     }
 }
 
-void BistroInfoPanel::DrawMeasurement(const BistroBenchmark& benchmark, RECT visibleClient) const
+void BistroInfoPanel::DrawFrameTimings(RECT visibleClient, const BistroBenchmark* benchmark) const
 {
     if (!ImGui::GetCurrentContext() || IsRectEmpty(&visibleClient)) return;
     const auto* vp = ImGui::GetMainViewport();
@@ -590,22 +592,26 @@ void BistroInfoPanel::DrawMeasurement(const BistroBenchmark& benchmark, RECT vis
         const auto top = ImGui::GetCursorScreenPos().y;
         const bool wide = right - left >= 37.f * em;
         Theme::DrawBrand(1.65f * em);
-        const auto phase = benchmark.HudPhase();
+        const auto phase = benchmark ? benchmark->HudPhase() : std::string("Open map");
         if (wide && ImGui::GetItemRectMax().x + ImGui::CalcTextSize(phase.c_str()).x + em < right)
         {
             ImGui::SameLine();
             ImGui::SetCursorScreenPos({ImGui::GetCursorScreenPos().x, top + .30f * em});
         }
         ImGui::TextWrapped("%s", phase.c_str());
-        const int seconds = int(std::ceil(std::max(0., benchmark.HudRemainingSeconds())));
         char clock[64];
-        if (const auto phaseTime = benchmark.HudPhaseRemainingSeconds())
+        if (benchmark)
         {
-            const int phaseSeconds = int(std::ceil(*phaseTime));
-            std::snprintf(clock, sizeof(clock), "%d:%02d phase  /  %d:%02d search  |  Esc to cancel",
-                phaseSeconds / 60, phaseSeconds % 60, seconds / 60, seconds % 60);
+            const int seconds = int(std::ceil(std::max(0., benchmark->HudRemainingSeconds())));
+            if (const auto phaseTime = benchmark->HudPhaseRemainingSeconds())
+            {
+                const int phaseSeconds = int(std::ceil(*phaseTime));
+                std::snprintf(clock, sizeof(clock), "%d:%02d phase  /  %d:%02d search  |  Esc to cancel",
+                    phaseSeconds / 60, phaseSeconds % 60, seconds / 60, seconds % 60);
+            }
+            else std::snprintf(clock, sizeof(clock), "%d:%02d remaining    |    Esc to cancel", seconds / 60, seconds % 60);
         }
-        else std::snprintf(clock, sizeof(clock), "%d:%02d remaining    |    Esc to cancel", seconds / 60, seconds % 60);
+        else std::snprintf(clock, sizeof(clock), "WASD/QE + RMB  |  F1: console  |  Esc: launcher");
         const float clockWidth = ImGui::CalcTextSize(clock).x;
         if (ImGui::GetItemRectMax().x + clockWidth + em < right)
         {
@@ -614,7 +620,7 @@ void BistroInfoPanel::DrawMeasurement(const BistroBenchmark& benchmark, RECT vis
         }
         ImGui::TextUnformatted(clock);
         ImGui::Separator();
-        if (benchmark.HudShowsMeasurements() && _count && _hudMeanMs > 0)
+        if ((!benchmark || benchmark->HudShowsMeasurements()) && _count && _hudMeanMs > 0)
         {
             ImGui::BeginGroup();
             ImGui::TextDisabled("Mean frame time");

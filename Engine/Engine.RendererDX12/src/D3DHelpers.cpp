@@ -12,10 +12,10 @@ namespace
     struct LocalShadowPageCVars
     {
         explicit LocalShadowPageCVars(UINT page)
-            : Adapter(LocalShadowPageAdapterName(page), -1,
+            : Adapter(LocalShadowPageAdapterName(page), DefaultLocalShadowPageAdapter,
                 L"Local shadow atlas page " + std::to_wstring(page) + L" owner. -1 uses the primary GPU.",
                 EConsoleVariableFlags::Default, [](int index) { return index >= -1; }),
-              CrossSync(LocalShadowPageCrossSyncName(page), int(ShadowCrossSync::Exact),
+              CrossSync(LocalShadowPageCrossSyncName(page), int(DefaultLocalShadowPageCrossSync),
                 L"Local shadow atlas page " + std::to_wstring(page) + L" synchronization. 1 Exact, 3 Latest.",
                 EConsoleVariableFlags::Default, [](int mode) {
                     return mode == int(ShadowCrossSync::Exact) || mode == int(ShadowCrossSync::Latest);

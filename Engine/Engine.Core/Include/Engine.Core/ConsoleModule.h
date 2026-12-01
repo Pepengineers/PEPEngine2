@@ -107,7 +107,8 @@ public:
     using IniKeyMigration = void (*)(std::wstring&);
     void Initialize() override;
     void InitializeWithOverlay(const std::filesystem::path& Overlay, const std::filesystem::path& Overrides = {},
-                               const std::function<void()>& BeforeLock = {}, IniKeyMigration migrate = nullptr);
+                                const std::function<void()>& BeforeLock = {}, IniKeyMigration migrate = nullptr,
+                                const std::function<void()>& AfterBase = {});
 
     static std::filesystem::path GetDefaultConfigPath();
     static std::filesystem::path GetOverrideConfigPath();
@@ -116,6 +117,7 @@ public:
     // Call between frames, with jobs quiescent. ReadOnly settings can only be patched during startup.
     ConsoleConfigResult ApplyPatch(const ConsoleVariablePatch& Patch, ConsoleVariablePatch* Previous = nullptr) const;
     ConsoleConfigResult UpdateIni(const std::filesystem::path&, const ConsoleVariablePatch&) const;
+    ConsoleConfigResult RemoveIniPrefix(const std::filesystem::path&, std::wstring_view Prefix) const;
     ConsoleConfigResult SavePatchIni(const std::filesystem::path& Path, const ConsoleVariablePatch& Patch) const;
 
     void Uninitialize() override
@@ -129,4 +131,7 @@ public:
     // Sorted snapshot and optional revision are captured together; owners must outlive iteration. Prefix ignores case.
     std::vector<IConsoleVariable*> GetConsoleVariables(std::wstring_view Prefix = {}, uint64_t* Revision = nullptr) const;
     uint64_t GetConsoleVariableRevision() const;
+
+private:
+    ConsoleConfigResult EditIni(const std::filesystem::path&, const ConsoleVariablePatch&, std::wstring_view removePrefix) const;
 };

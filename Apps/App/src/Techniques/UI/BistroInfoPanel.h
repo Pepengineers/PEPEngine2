@@ -21,11 +21,12 @@ class BistroInfoPanel
 public:
     void InitializeFont();
     BistroRun::Launch SelectedLaunch() const { return _launch; }
+    std::optional<BistroRun::Launch> TakeOpenMap() { return std::exchange(_requestedOpenMap, std::nullopt); }
 #if defined(_DEBUG) || defined(DEBUG)
     const BistroRun::Map* TakeDebugMap() { return std::exchange(_requestedDebugMap, nullptr); }
 #endif
     void DrawSettings(RenderModule&, BistroBenchmark&);
-    void DrawMeasurement(const BistroBenchmark&, RECT visibleClient) const;
+    void DrawFrameTimings(RECT visibleClient, const BistroBenchmark* benchmark) const;
     void ResetMeasurementSeries();
     void RecordPresent(std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end,
                        BistroRender::QueueSubmission&, bool manualGpuTimings);
@@ -39,6 +40,7 @@ private:
     void ApplyPreset(const std::filesystem::path& path);
 
     BistroRun::Launch _launch;
+    std::optional<BistroRun::Launch> _requestedOpenMap;
 #if defined(_DEBUG) || defined(DEBUG)
     const BistroRun::Map* _requestedDebugMap = nullptr;
 #endif
