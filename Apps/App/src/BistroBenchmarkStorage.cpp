@@ -263,9 +263,15 @@ constexpr auto CatalogFields = R"sql(
     ) ORDER BY rowid
 )sql";
 constexpr auto PassFields = R"sql(
-    SELECT name,value FROM pass_field WHERE pass_id=? AND name IN (
-        'Render.Display.OutputResolution','Render.Display.InternalResolution','Render.Upscaler.EffectiveProvider',
-        'Render.Upscaler.EffectiveQuality','Render.Display.ImageMode','EffectivePostDevice','PrimaryAdapter','Source') ORDER BY rowid
+    SELECT name,value FROM (
+        SELECT name,value,rowid FROM pass_field WHERE pass_id=?1 AND name IN (
+            'Render.Display.OutputResolution','Render.Display.InternalResolution','Render.Upscaler.EffectiveProvider',
+            'Render.Upscaler.EffectiveQuality','Render.Display.ImageMode','EffectivePostDevice','PrimaryAdapter','Source')
+        UNION ALL
+        SELECT t.name,t.value,t.rowid FROM pass p
+        JOIN trial_field t ON t.run_id=p.run_id AND t.trial_id=p.trial_id
+        WHERE p.id=?1 AND t.name='PacketTimingRequested'
+    ) ORDER BY rowid
 )sql";
 
 void WriteSaveTime(const Database& db, std::string_view run, double seconds)

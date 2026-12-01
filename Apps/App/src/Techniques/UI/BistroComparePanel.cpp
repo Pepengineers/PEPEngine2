@@ -50,7 +50,8 @@ std::string ReportSettingName(const std::string& name)
 void ReadSetting(Settings &settings, const std::string &field, const std::string &value)
 {
     const auto name = ReportSettingName(field);
-    static const std::array keys{"PaintingHoldSeconds", "RouteSeconds", "WarmupSeconds", "RouteVersion", "MeasurementVersion"};
+    static const std::array keys{"PaintingHoldSeconds", "RouteSeconds", "WarmupSeconds", "RouteVersion", "MeasurementVersion",
+        "PacketTimingRequested"};
     if (name.rfind("Render.", 0) == 0 || name.rfind("App.", 0) == 0 || name.rfind("Jobs.", 0) == 0 ||
         std::find(keys.begin(), keys.end(), name) != keys.end())
         settings[name] = value;
@@ -1301,8 +1302,13 @@ bool BistroComparePanel::ComparableFrames(const Selection& a, const Selection& b
         const auto& value = Value(a.Settings, key);
         return !value.empty() && value == Value(b.Settings, key);
     };
+    const auto packetTiming = [](const Selection& pass) -> std::string_view {
+        const auto& value = Value(pass.Settings, "PacketTimingRequested");
+        return value.empty() && pass.Range.Section == "Full route" ? "false" : std::string_view(value);
+    };
     return matches("MapId") && matches("RouteId") && matches("RouteVersion") &&
         matches("RouteSeconds") && matches("PaintingHoldSeconds") && matches("MeasurementVersion") &&
+        packetTiming(a) == packetTiming(b) &&
         !a.Range.Section.empty() && a.Range.Section == b.Range.Section &&
         a.Range.Begin >= 0 && a.Range.End > a.Range.Begin && a.Range.Begin == b.Range.Begin && a.Range.End == b.Range.End &&
         a.AfterRender == b.AfterRender;
@@ -2069,6 +2075,8 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
         if (!text.empty()) rows.emplace_back(label, text);
     };
     add("Stage status", value("Status"));
+    add("Comparison status", value("ComparisonStatus"));
+    add("Final confirmation", value("FinalStatus"));
     add("Selection", value("Selection"));
     add("Anchor trial", value("AnchorTrial"));
     add("Ranking criterion", value("RankingCriterion"));
@@ -2769,7 +2777,8 @@ void BistroComparePanel::DrawRunList()
             ImGui::TextDisabled("%.*s", int(std::min(timeStart, run.Timestamp.size())), run.Timestamp.c_str());
             ImGui::TableNextColumn();
             if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" ||
-                run.FinalStatus == "target reached" || run.FinalStatus == "reserve"))
+                run.FinalStatus == "target reached" || run.FinalStatus == "confirmed within tolerance" ||
+                run.FinalStatus == "reserve"))
                 ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%.1f", *run.SummaryFps);
             ImGui::PopID();
         }

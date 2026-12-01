@@ -273,10 +273,11 @@ private:
     bool RecordPlacementFrame(RenderModule& render, BistroRenderPipeline& pipeline, Clock::time_point now);
 
     void CompletePlacementLeg(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
-    void WritePlacementWaits(BistroRenderPipeline& pipeline);
+    void EndPlacementDiagnostics(BistroRenderPipeline& pipeline);
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
+    void AccountPlacementInspection(Clock::time_point now);
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
     double AvailablePlacementExtra() const;
@@ -431,7 +432,6 @@ private:
     };
     std::map<int, ComparisonBudget> _comparisonBudgets;
     bool _imageOwnerActive = false;
-    bool _imageOwnerPending = false;
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;
@@ -484,7 +484,6 @@ private:
         BistroPlacement::ProbeFreshness Freshness;
         std::map<std::tuple<std::string, BistroRender::Id, size_t>, SimulationStats> Simulations;
         std::array<bool, std::size(BistroPlacement::Techniques)> Activity{};
-        BistroPlacement::PlacementCosts Costs;
     };
     TrialMeasurements _trialMeasurements, _legMeasurements;
     std::vector<BistroBenchmarkData::Field> PlacementObservations(const BistroRenderPipeline& pipeline,

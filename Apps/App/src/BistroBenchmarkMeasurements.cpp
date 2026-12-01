@@ -153,11 +153,6 @@ BistroBenchmarkData::CachedWindow BistroBenchmark::PackPlacementWindow() const
     for (const auto& [source, sim] : w.Simulations)
         row << " S " << std::quoted(std::get<0>(source)) << ' ' << std::get<1>(source) << ' ' << std::get<2>(source)
             << ' ' << sim.Frames << ' ' << sim.UsedVersions << ' ' << sim.SimulatedSeconds;
-    for (const auto& [source, c] : w.Costs)
-        row << " C " << std::quoted(source.first) << ' ' << source.second << ' ' << c.ComputeVersions << ' ' << c.TimedVersions << ' ' << c.SlowVersions << ' '
-            << c.ImportedVersions << ' ' << c.ReadyIntervals << ' ' << c.SharedBufferBytes << ' ' << c.PrimaryTransferBytes
-            << ' ' << c.ComputeMs << ' ' << c.TransferMs << ' ' << c.PrimaryTransferMs << ' ' << c.PrimaryWaitMs << ' ' << c.ReadySpanMs
-            << ' ' << c.TransferPackets << ' ' << c.PrimaryTransferPackets << ' ' << c.PrimaryWaitSamples;
     row << " E";
     return {0, PackWindowObservation(*_windowObservation), row.str()};
 }
@@ -208,14 +203,6 @@ std::optional<BistroBenchmark::TrialMeasurements> BistroBenchmark::UnpackPlaceme
             if (!(row >> lane)) return {};
             auto& sim = w.Simulations[{role, owner, lane}];
             row >> sim.Frames >> sim.UsedVersions >> sim.SimulatedSeconds;
-            break;
-        }
-        case 'C':
-        {
-            auto& c = w.Costs[{role, owner}];
-            row >> c.ComputeVersions >> c.TimedVersions >> c.SlowVersions >> c.ImportedVersions >> c.ReadyIntervals >> c.SharedBufferBytes >>
-                c.PrimaryTransferBytes >> c.ComputeMs >> c.TransferMs >> c.PrimaryTransferMs >> c.PrimaryWaitMs >> c.ReadySpanMs >>
-                c.TransferPackets >> c.PrimaryTransferPackets >> c.PrimaryWaitSamples;
             break;
         }
         default: return {};
@@ -298,23 +285,4 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
     t.Freshness.MeanAgeSumMs += f.MeanAgeSumMs;
     t.Freshness.MaxAgeMs = std::max(t.Freshness.MaxAgeMs, f.MaxAgeMs);
     t.Freshness.MaxLatenessMs = std::max(t.Freshness.MaxLatenessMs, f.MaxLatenessMs);
-    for (const auto& [source, c] : w.Costs)
-    {
-        auto& cost = _trialResult.Costs[source];
-        cost.ComputeVersions += c.ComputeVersions;
-        cost.TimedVersions += c.TimedVersions;
-        cost.SlowVersions += c.SlowVersions;
-        cost.ImportedVersions += c.ImportedVersions;
-        cost.ReadyIntervals += c.ReadyIntervals;
-        cost.TransferPackets += c.TransferPackets;
-        cost.PrimaryTransferPackets += c.PrimaryTransferPackets;
-        cost.PrimaryWaitSamples += c.PrimaryWaitSamples;
-        cost.SharedBufferBytes += c.SharedBufferBytes;
-        cost.PrimaryTransferBytes += c.PrimaryTransferBytes;
-        cost.ComputeMs += c.ComputeMs;
-        cost.TransferMs += c.TransferMs;
-        cost.PrimaryTransferMs += c.PrimaryTransferMs;
-        cost.PrimaryWaitMs += c.PrimaryWaitMs;
-        cost.ReadySpanMs += c.ReadySpanMs;
-    }
 }

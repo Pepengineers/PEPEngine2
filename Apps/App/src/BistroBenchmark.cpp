@@ -340,7 +340,7 @@ void BistroBenchmark::Update(World& world, ConsoleModule& console, RenderModule&
             CaptureCheckpoint(world, pipeline);
         }
         if (_stage == Stage::Placement && _calibrating) CapturePlacementWindows(world, pipeline);
-        if (_stage == Stage::Placement && (ManualGpuTimings() || (!_trial.Full && _placementSearch.RemotePhase())) &&
+        if (ManualGpuTimings() &&
             _placementInitialProbesReady && !_placementWaitsOpen && Measuring() && _routeTime < _window.End)
         {
             pipeline.BenchmarkSubmissions().BeginBenchmarkWaits();
@@ -1779,6 +1779,7 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             RecordTransferRetirement(Clock::now(), false);
             if (!_manualPlacement)
             {
+                AccountPlacementInspection(Clock::now());
                 SettlePlacementComparison(true);
                 if (_phaseStarted != Clock::time_point{})
                 {
@@ -1794,7 +1795,7 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
                     }
                 }
             }
-            WritePlacementWaits(pipeline);
+            EndPlacementDiagnostics(pipeline);
             if (_legOpen)
             {
                 const auto window = PlacementLegTiming(Clock::now());
@@ -1839,7 +1840,12 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             const char* finalStatus = "no confirmed result";
             if (failed) finalStatus = _manualPlacement && std::string_view(status) != "error" ? "invalid measurement" : "error";
             else if (outcome == Outcome::Cancelled) finalStatus = "cancelled";
-            else if (winner) finalStatus = winner->Fps >= BistroPlacement::Threshold[_placementProfile] ? "target reached" : "reserve";
+            else if (winner)
+            {
+                if (winner->Fps >= BistroPlacement::TargetFps[_placementProfile]) finalStatus = "target reached";
+                else if (winner->Fps >= BistroPlacement::Threshold[_placementProfile]) finalStatus = "confirmed within tolerance";
+                else finalStatus = "reserve";
+            }
             else if (_manualPlacement)
                 finalStatus = outcome == Outcome::Completed && _trialResult.Valid && _trialCompletedPasses ?
                     "completed" : "invalid measurement";

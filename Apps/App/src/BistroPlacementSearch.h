@@ -1,6 +1,6 @@
 #pragma once
 
-#include "BistroPlacementMetrics.h"
+#include "Graph/QueueSubmission.h"
 #include "Engine.Core/ConsoleModule.h"
 #include "Engine.RendererDX12/GDX12ReflectionSchedule.h"
 #include "Engine.RendererDX12/GDX12Quality.h"
@@ -183,10 +183,8 @@ struct Result
     bool Valid = false, Remote = false, EquivalentInactiveOwners = true;
     bool MixedOwners = false;
     bool CommonPlacementsConsumed = false, CoveredExtraWindows = false;
-    PlacementCosts CommonCosts;
     bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
-    PlacementCosts Costs;
     std::int64_t PassId = 0;
     int PresentOwner = -1;
     std::string PostDevice, PresentDevice;
@@ -235,6 +233,8 @@ struct Trial
     CandidateClass Candidate = CandidateClass::Default;
     bool HasTransferEstimate = false;
     bool TransferDeferred = false;
+    bool StageControl = false;
+    bool InheritedPlacement = false;
 
     TrialPurpose Purpose() const;
 };
@@ -269,7 +269,7 @@ public:
     const Result* Winner() const;
     void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal);
     bool BeginImageSearch(int owner);
-    void EndImageSearch();
+    void EndImageSearch() { _tuningImage = false; }
     std::optional<Trial> NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canConfirm);
     bool Comparing() const { return _comparison.has_value(); }
@@ -290,13 +290,19 @@ public:
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
     void BeginExtraPlacement(bool sameVendor, BistroBenchmarkData::RunJournal& journal);
     bool ExtraPlacementActive() const { return _extraPlacement; }
+    bool DiscoveringPlacementImage() const { return _tuningImage; }
     bool CanContinueWithExtra(const Config& config, bool sameVendor) const;
     bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
     std::optional<Trial> RestorePerformanceTechnique(bool canProbe);
     bool CanReuseWinningControl() const;
+    std::optional<Trial> NextStageControl(BistroBenchmarkData::RunJournal& journal, bool canProbe);
+    bool HasStageControl() const { return _stageAnchor && MatchingControl(*_stageAnchor); }
+    bool StageControlPending() const { return _stageAnchor && !HasStageControl() && (!_controlAttempts || _retryControl); }
     const Result* StageChallenger() const;
+    std::optional<Trial> NextUpscaledPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe);
+    const Result* UpscaledFinalist() const;
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
@@ -313,6 +319,7 @@ public:
 
     bool Upscaled() const { return IsUpscaled(_phase); }
     bool RemotePhase() const { return IsRemote(_phase); }
+    bool RemoteUpscaled() const { return _phase == SearchPhase::RemoteUpscaled; }
 
 private:
     enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, RaiseDetail, Done };
@@ -351,6 +358,8 @@ private:
     std::optional<Trial> InspectNextImage(bool canInspect);
     void ClearProbeState();
     void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly = false);
+    void PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe);
     std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
     bool PreservesStageAssignments(const Config& config) const;
@@ -427,8 +436,8 @@ private:
     void CombinePlacements(const Result& result);
     static double MeanFrameMs(const Result& result) { return 1000. / result.Fps; }
 
-    void ExpandPolicies(const Trial& trial, const Result& result);
-    void Expand(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    void ExpandPolicies(size_t trialId, const Result& result);
+    void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal);
 
     bool HasQualityScale(size_t i) const;
     bool PerformanceScale(size_t i) const;
@@ -495,6 +504,11 @@ private:
     int _stagePeer = -1;
     std::optional<Result> _stageAnchor, _stageHandoffControl;
     std::optional<Result> _transferAnchor;
+    unsigned _controlAttempts = 0;
+    bool _retryControl = false;
+    bool _upscaledFinalIssued = false;
+    size_t _nextPlacementImagePeer = 0;
+    std::optional<Config> _inheritedLayout;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
