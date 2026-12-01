@@ -3,7 +3,6 @@
 #include "../../../Resources/Resource.h"
 #include <windows.h>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -112,6 +111,32 @@ void WriteSettings(std::ostream& html, const Settings& before, const Settings& a
 constexpr auto TimingUnits = R"html(<div class="switch timing-units" aria-label="Frame timing units" role="group">
   <button aria-pressed="true">Frame time (ms)</button><button aria-pressed="false">FPS</button>
 </div>)html";
+
+std::string CompactName(std::string_view name)
+{
+    std::string compact;
+    for (unsigned char c : name)
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80)
+            compact += char(c);
+    return compact;
+}
+
+std::string ShortGpuName(std::string label)
+{
+    if (const auto end = label.find("] "); !label.empty() && label.front() == '[' && end != label.npos)
+        label.erase(0, end + 2);
+    for (const std::string_view mark : {"(TM)", "(R)"})
+        if (const auto pos = label.find(mark); pos != label.npos) label.erase(pos, mark.size());
+    if (const auto pos = label.find("Radeon RX "); pos != label.npos) label.erase(pos, 7);
+
+    std::istringstream words(label);
+    std::string result;
+    for (std::string word; words >> word; )
+        if (word != "NVIDIA" && word != "GeForce" && word != "AMD" && word != "ATI" &&
+            word != "Intel" && word != "Qualcomm" && word != "GPU")
+            result += CompactName(word);
+    return result.empty() ? "GPU" : result;
+}
 
 fs::path SaveReport(const fs::path& directory, const std::wstring& name, const std::string& page)
 {
@@ -568,7 +593,13 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
     const auto body = page.find(marker);
     if (body == std::string::npos) throw std::runtime_error("The HTML report template has no body marker.");
     page.replace(body, marker.size(), html.str());
-    const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-    const auto name = L"bistro-" + std::to_wstring(stamp) + (selected.PassId ? L"-pass-" + std::to_wstring(selected.PassId) : L"");
-    return SaveReport(directory, name, page);
+    const auto mode = run.Mode == "Manual" ? "M" : run.Profile == "Performance" ? "P" :
+        run.Profile == "Quality" ? "Q" : CompactName(run.Mode);
+    const auto map = CompactName(run.MapName);
+    const auto& date = run.RunDate;
+    const bool hasDate = date.size() == 10 && date.find_first_not_of("0123456789-") == date.npos;
+    auto name = mode + "-" + (map.empty() ? "UnknownMap" : map) + "-" + (hasDate ? date : "UnknownDate") + "-";
+    name += run.Passes.empty() ? "NoGPU" : ShortGpuName(Value(run.Settings, "PrimaryAdapter"));
+    for (const auto& peer : run.MeasuredPeers) name += "_" + ShortGpuName(peer);
+    return SaveReport(directory, fs::u8path(name).native(), page);
 }

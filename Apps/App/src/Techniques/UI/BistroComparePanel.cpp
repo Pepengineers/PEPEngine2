@@ -564,6 +564,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
     run.ReconstructionDiscovery.clear();
     run.Reconstructions.clear();
     run.Winners = {};
+    run.MeasuredPeers.clear();
     Values adapterLabels;
     for (const auto& [key, value] : data.Fields)
     {
@@ -577,6 +578,8 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
         else if (key == "Profile")
             run.Profile = value;
         else if (key == "MapId") run.MapId = value;
+        else if (key == "RunDate") run.RunDate = value;
+        else if (key == "MeasuredPeer" && !value.empty()) run.MeasuredPeers.insert(value);
         else if (key == "RequestedOutput") run.Output = value;
         else if (key == "PrimaryAdapter")
         {

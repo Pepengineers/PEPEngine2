@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,7 +78,8 @@ class BistroComparePanel
     {
         std::filesystem::path PresetAnchor;
         std::string Id, Label, Mode, Profile, MapId, RouteId, FinalStatus, SelectedImage;
-        std::string MapName, DisplayMode, Output, Timestamp, DetailsError;
+        std::string MapName, DisplayMode, Output, Timestamp, RunDate, DetailsError;
+        std::set<std::string> MeasuredPeers;
         double SaveSeconds = 0;
         std::optional<double> PresetSaveSeconds;
         std::optional<double> SummaryFps, MinimumFps, TargetFps;
