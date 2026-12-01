@@ -103,15 +103,10 @@ void PackFullCS(uint3 id : SV_DispatchThreadID)
     PreparedNormals[id.xy] = float4(ViewNormal(Normals[id.xy].xyz) * 0.5f + 0.5f, 1);
 }
 
-[numthreads(8, 8, 1)]
-void PrepareHalfCS(uint3 id : SV_DispatchThreadID)
+uint NearestHalfSample(uint2 cell, out float nearest)
 {
-    uint w, h;
-    PreparedDepth.GetDimensions(w, h);
-    if (any(id.xy >= uint2(w, h))) return;
-    uint2 base = id.xy * 2;
-    uint2 representative = base;
-    float nearest = Depth[base];
+    uint2 base = cell * 2;
+    nearest = Depth[base];
     uint sampleIndex = 0;
     for (uint i = 1; i < 4; ++i)
     {
@@ -120,11 +115,49 @@ void PrepareHalfCS(uint3 id : SV_DispatchThreadID)
         float z = Depth[p];
         if (z <= nearest) continue;
         nearest = z;
-        representative = p;
         sampleIndex = i;
     }
+    return sampleIndex;
+}
+
+void WriteHalfNormal(uint2 p, uint sampleIndex)
+{
+    uint2 representative = p * 2 + uint2(sampleIndex & 1u, sampleIndex >> 1);
+    PreparedNormals[p] = float4(ViewNormal(Normals[representative].xyz) * 0.5f + 0.5f, sampleIndex);
+}
+
+[numthreads(8, 8, 1)]
+void PrepareHalfCS(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    PreparedDepth.GetDimensions(w, h);
+    if (any(id.xy >= uint2(w, h))) return;
+    float nearest;
+    uint sampleIndex = NearestHalfSample(id.xy, nearest);
     PreparedDepth[id.xy] = nearest;
-    PreparedNormals[id.xy] = float4(ViewNormal(Normals[representative].xyz) * 0.5f + 0.5f, sampleIndex);
+    WriteHalfNormal(id.xy, sampleIndex);
+}
+
+[numthreads(8, 8, 1)]
+void PrepareHalfDepthCS(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    PreparedDepth.GetDimensions(w, h);
+    if (any(id.xy >= uint2(w, h))) return;
+    float nearest;
+    NearestHalfSample(id.xy, nearest);
+    PreparedDepth[id.xy] = nearest;
+}
+
+[numthreads(8, 8, 1)]
+void PrepareHalfNormalsCS(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    PreparedNormals.GetDimensions(w, h);
+    if (any(id.xy >= uint2(w, h))) return;
+    float nearest;
+    uint sampleIndex = NearestHalfSample(id.xy, nearest);
+    WriteHalfNormal(id.xy, sampleIndex);
 }
 
 [numthreads(8, 8, 1)]

@@ -8,10 +8,9 @@
 namespace
 {
     constexpr auto Runtime = EConsoleVariableFlags::Default;
-    enum class AOExecutionPoint : std::uint8_t { AfterDepthPrepass, BeforeLighting, Count };
     enum class AOImplementation : std::uint8_t { SSAO, HBAO, XeGTAO, CACAO, Count };
     enum class CacaoQuality : std::int8_t { Inherit = -1, Lowest, Low, Medium, High, Highest, Count, First = Inherit };
-    PEP_ENUM_METADATA(AOExecutionPoint,
+    PEP_ENUM_METADATA(GDX12AOExecutionPoint,
         PEP_DISPLAY_NAME(AfterDepthPrepass, "After depth prepass")
         PEP_DISPLAY_NAME(BeforeLighting, "Before lighting")
     )
@@ -22,8 +21,8 @@ namespace
         PEP_DISPLAY_NAME(Inherit, "Inherit AO quality")
         PEP_DISPLAY_NAME(Highest, "Highest (adaptive)")
     )
-    static AutoConsoleVariable<AOExecutionPoint> ExecutionPoint(L"Render.AO.ExecutionPoint", AOExecutionPoint::BeforeLighting,
-        L"0 after depth prepass, 1 before lighting", Runtime);
+    static AutoConsoleVariable<GDX12AOExecutionPoint> ExecutionPoint(L"Render.AO.ExecutionPoint", GDX12AOExecutionPoint::Auto,
+        L"Bistro local AO: 0 after depth prepass, 1 before lighting, 2 auto (early on async COMPUTE).", Runtime);
 
     static AutoConsoleVariable<bool> Enabled(L"Render.AO.Enabled", true, L"Enable ambient occlusion", Runtime);
     static AutoConsoleVariable<GDX12Quality> Quality(L"Render.AO.Quality", GDX12Quality::Mid,
@@ -118,4 +117,4 @@ GDX12AOSettings GetAmbientOcclusionSettings(int quality)
     return s;
 }
 
-int GetAmbientOcclusionExecutionPoint() { return ExecutionPoint.GetInt(); }
+GDX12AOExecutionPoint GetAmbientOcclusionExecutionPoint() { return ExecutionPoint.GetValue(); }

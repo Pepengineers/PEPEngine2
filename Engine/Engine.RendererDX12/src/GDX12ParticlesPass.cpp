@@ -23,7 +23,7 @@ struct GDX12ParticlesPass::State
     std::unordered_map<std::string, ComPtr<ID3D12PipelineState>> Compute;
     ComPtr<ID3D12PipelineState> Weighted, Additive, Alpha, Motion;
     ComPtr<ID3D12PipelineState> MeshWeighted, MeshAdditive, MeshMotion;
-    std::array<ComPtr<ID3D12PipelineState>, 3> Opaque, MeshOpaque;
+    std::array<ComPtr<ID3D12PipelineState>, static_cast<UINT>(OpaqueStage::Count)> Opaque, MeshOpaque;
     std::unique_ptr<Buffer<GDX12ParticleMeshVertex>> FireflyVertices;
     std::unique_ptr<Buffer<GDX12ParticleMeshVertex>> FireflyUpload;
     bool MeshUploadPending = false;
@@ -72,16 +72,19 @@ struct GDX12ParticlesPass::State
         auto& compiler = GDX12ShaderCompiler::GetInstance();
         auto vs = compiler.CompileShader(resources->Device, SHADERS_FOLDER "ParticleRaster.hlsl", nullptr, mesh ? "MeshVS" : "VS", "vs");
         const bool normals = gbuffer && stage == OpaqueStage::DepthNormals;
+        const bool depthOnly = gbuffer && stage == OpaqueStage::Depth;
         const bool readOnly = gbuffer && stage == OpaqueStage::GBuffer;
         for (UINT mode = gbuffer ? 4u : 0u; mode < (gbuffer ? 5u : 4u); ++mode)
         {
             if (mesh && mode == 2) continue;
-            auto ps = compiler.CompileShader(resources->Device, SHADERS_FOLDER "ParticleRaster.hlsl", nullptr,
-                gbuffer ? (normals ? "OpaquePrepassPS" : "OpaquePS") : mode == 0 ? "WeightedPS" : mode == 3 ? "MotionPS" : "ColorPS", "ps");
+            ComPtr<ID3DBlob> ps;
+            if (!depthOnly)
+                ps = compiler.CompileShader(resources->Device, SHADERS_FOLDER "ParticleRaster.hlsl", nullptr,
+                    gbuffer ? (normals ? "OpaquePrepassPS" : "OpaquePS") : mode == 0 ? "WeightedPS" : mode == 3 ? "MotionPS" : "ColorPS", "ps");
             D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
             desc.pRootSignature = Root->GetRootSignature().Get();
             desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-            desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+            if (ps) desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
             if (mesh) desc.InputLayout = {layout, static_cast<UINT>(std::size(layout))};
             desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
             desc.RasterizerState.CullMode = mesh ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
@@ -115,7 +118,7 @@ struct GDX12ParticlesPass::State
                 desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
                 desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
                 std::fill(std::begin(desc.RTVFormats), std::end(desc.RTVFormats), DXGI_FORMAT_UNKNOWN);
-                desc.NumRenderTargets = normals ? 1 : static_cast<UINT>(gbuffer->size());
+                desc.NumRenderTargets = depthOnly ? 0 : normals ? 1 : static_cast<UINT>(gbuffer->size());
                 for (UINT i = 0; i < desc.NumRenderTargets; ++i)
                     desc.RTVFormats[i] = (*gbuffer)[normals ? 2 : i]->GetFormat();
             }
@@ -407,7 +410,7 @@ void GDX12ParticlesPass::BeginFrame(GDX12Texture* depth, const GDX12ParticleRend
     }
 }
 
-bool GDX12ParticlesPass::InitializeOpaque(const std::array<GDX12Texture*, 5>& gbuffer, bool depthNormals)
+bool GDX12ParticlesPass::InitializeOpaque(const std::array<GDX12Texture*, 5>& gbuffer, OpaqueStage firstStage)
 {
     if (!_state || !_state->Active) return false;
     auto& state = *_state;
@@ -417,13 +420,8 @@ bool GDX12ParticlesPass::InitializeOpaque(const std::array<GDX12Texture*, 5>& gb
         if (!state.Opaque[index]) state.InitializeRaster(_resources, false, &gbuffer, stage);
         if (state.Mesh && !state.MeshOpaque[index]) state.InitializeRaster(_resources, true, &gbuffer, stage);
     };
-    if (depthNormals)
-    {
-        prepare(OpaqueStage::DepthNormals);
-        prepare(OpaqueStage::GBuffer);
-    }
-    else
-        prepare(OpaqueStage::Combined);
+    prepare(firstStage);
+    if (firstStage != OpaqueStage::Combined) prepare(OpaqueStage::GBuffer);
     return true;
 }
 

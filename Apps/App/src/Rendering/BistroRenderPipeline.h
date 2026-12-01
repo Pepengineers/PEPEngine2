@@ -159,7 +159,6 @@ class BistroRenderPipeline final : public IRenderPipeline
 	uint64_t _frameNumber = 0;
 	std::array<BistroRender::Id, 5> _reportedDevices{
 	    BistroRender::Invalid, BistroRender::Invalid, BistroRender::Invalid, BistroRender::Invalid, BistroRender::Invalid};
-	int _aoAdapter = -1;
 	BistroRender::Id _transparencyOwner = 0;
 	UINT _executorSlot = 0;
 	bool _reportedDepthNormals = false;

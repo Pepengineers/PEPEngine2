@@ -1411,11 +1411,13 @@ void SceneParticles::PrepareOpaque(const SceneGeometry& geometry, UINT slot)
 	_height = depth->GetHeight();
 	_pass.BeginFrame(depth, _renderFrame);
 	_opaqueReady = _opaquePrepared = false;
-	_splitOpaque = geometry.PrepassNormals(slot) != nullptr;
+	_splitOpaque = geometry.HasCompletePrepass(slot);
 	if (!HasDrawSources(true)) return;
 	std::array<GDX12Texture*, 5> gbuffer;
 	for (UINT i = 0; i < gbuffer.size(); ++i) gbuffer[i] = geometry.GBuffer(slot, i);
-	_opaqueReady = _pass.InitializeOpaque(gbuffer, _splitOpaque);
+	using Stage = GDX12ParticlesPass::OpaqueStage;
+	const auto firstStage = geometry.PrepassNormals(slot) ? Stage::DepthNormals : _splitOpaque ? Stage::Depth : Stage::Combined;
+	_opaqueReady = _pass.InitializeOpaque(gbuffer, firstStage);
 }
 
 void SceneParticles::AppendEarlyOpaquePreparation(Graph& graph, std::vector<ID3D12Resource*>& bindings)
@@ -1436,7 +1438,8 @@ void SceneParticles::AppendOpaquePrepass(Graph& graph, std::vector<ID3D12Resourc
 {
 	if (!_opaqueReady || !_splitOpaque) return;
 	if (!_opaquePrepared) AppendPreparation(graph, bindings, true);
-	AppendOpaqueDraw(graph, bindings, geometry, slot, GDX12ParticlesPass::OpaqueStage::DepthNormals);
+	using Stage = GDX12ParticlesPass::OpaqueStage;
+	AppendOpaqueDraw(graph, bindings, geometry, slot, geometry.PrepassNormals(slot) ? Stage::DepthNormals : Stage::Depth);
 }
 
 void SceneParticles::AppendOpaque(Graph& graph, std::vector<ID3D12Resource*>& bindings, const SceneGeometry& geometry,
@@ -1455,7 +1458,7 @@ void SceneParticles::AppendOpaqueDraw(Graph& graph, std::vector<ID3D12Resource*>
 	auto* depth = geometry.Depth(slot);
 	const bool normals = stage == Stage::DepthNormals;
 	const bool readOnly = stage == Stage::GBuffer;
-	const UINT count = normals ? 1 : 5;
+	const UINT count = stage == Stage::Depth ? 0 : normals ? 1 : 5;
 	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 5> targets{};
 	auto accesses = DrawReads(graph, bindings, true);
 	AddAccesses(graph, bindings, accesses, _pass.NativeRasterAccesses(false));
@@ -1469,7 +1472,7 @@ void SceneParticles::AppendOpaqueDraw(Graph& graph, std::vector<ID3D12Resource*>
 	accesses.push_back(ResourceAccess(graph, bindings, depth->GetResource(), readOnly ? Mode::Read : Mode::ReadWrite,
 	                                  readOnly ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE));
 	const auto dsv = readOnly ? geometry.ReadOnlyDepthDSV(slot) : geometry.DepthDSV(slot);
-	const char* name = normals ? "opaque particles DepthNormals" :
+	const char* name = stage == Stage::Depth ? "opaque particles depth prepass" : normals ? "opaque particles DepthNormals" :
 	                   readOnly ? "opaque particles G-buffer (read-only depth)" : "opaque particles G-buffer and depth";
 	Packet(graph, bindings, name, std::move(accesses),
 	       [this, depth, dsv, targets, count, stage](auto* cmd) { _pass.DrawOpaque(cmd, depth, dsv, targets.data(), count, stage); });

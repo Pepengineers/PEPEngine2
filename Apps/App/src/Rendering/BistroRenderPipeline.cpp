@@ -76,17 +76,6 @@ void BistroRenderPipeline::UpdateFrameSettings(RenderPipelineContext& c)
 
 void BistroRenderPipeline::PrepareMaterialBindings(RenderPipelineContext& c)
 {
-	const auto ao = GetAmbientOcclusionSettings();
-	const int requestedAdapter = AOAdapter.GetValue();
-	_aoAdapter = BistroRender::SceneAO::SupportsRemote(ao, _geometry->DepthNormalsEnabled()) ? requestedAdapter : -1;
-	if (requestedAdapter >= 0 && _aoAdapter < 0 && ao.IsActive())
-	{
-		if (!_reportedLocalAO)
-			Log::Warning("RenderGraph", "Using local AO: the selected algorithm, grid or prepass does not support MGPU");
-		_reportedLocalAO = true;
-	}
-	else
-		_reportedLocalAO = false;
 	_cloudPicture->UpdateSettings(*_executor);
 	++_frameNumber;
 	const UINT slot = c.Primary.CurrFrameConstantsIndex;
@@ -138,9 +127,31 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 	_environment->Freeze(world && !world->IsPaused() ? delta * world->GetTimeScale() : 0,
 	    _benchmarkTime, *_executor, _frameNumber);
 	_lighting->UpdateLocalShadowProfile(*_executor);
-	_lighting->Freeze(*_geometry, slot, submissions, submissions->SelectAdapter(_aoAdapter));
+	const bool allowEarlyNormals = _geometry->DepthNormalsEnabled();
+	const bool singleDirect = !AsyncQueues.GetValue();
+	const auto ao = GetAmbientOcclusionSettings();
+	const int requestedAdapter = AOAdapter.GetValue();
+	const bool supportsRemoteAO = BistroRender::SceneAO::SupportsRemote(ao, allowEarlyNormals);
+	const bool unsupportedAO = requestedAdapter >= 0 && ao.IsActive() && !supportsRemoteAO;
+	if (unsupportedAO && !_reportedLocalAO)
+		Log::Warning("RenderGraph", "Using local AO: the selected algorithm, grid or prepass does not support MGPU");
+	_reportedLocalAO = unsupportedAO;
+	const auto aoOwner = submissions->SelectAdapter(supportsRemoteAO ? requestedAdapter : -1);
+	_lighting->Freeze(*_geometry, slot, submissions, aoOwner, allowEarlyNormals, !singleDirect);
 	const auto transparencyOwner = _transparencyOwner = _lighting->Transparency().Begin(submissions, slot, _frameNumber,
 	    requestedTransparency);
+	_post->BeginPlan(*_executor, _frameNumber);
+	auto& textures = _post->Textures();
+	using View = BistroRender::SceneTextureInspector::View;
+	constexpr auto earlyDepthName = "Scene.DepthNormals.Depth";
+	constexpr auto earlyNormalsName = "Scene.DepthNormals.Normals";
+	const bool readEarlyDepth = textures.RequestsTexture(earlyDepthName);
+	const bool needsNormals = _lighting->AONeedsEarlyNormals() ||
+	    (allowEarlyNormals && textures.RequestsTexture(earlyNormalsName));
+	_geometry->PrepareOpaquePrepass(slot, needsNormals,
+	    readEarlyDepth || _lighting->AOExecutionDevice() != 0 || (allowEarlyNormals && transparencyOwner != 0));
+	const bool completePrepass = _geometry->HasCompletePrepass(slot);
+	auto* earlyNormals = _geometry->PrepassNormals(slot);
 	auto& particles = _lighting->Particles();
 	auto& water = _lighting->Water();
 	auto& grass = _geometry->Grass();
@@ -149,16 +160,13 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 	particles.BeginSimulation(_geometry->InteractionField(), depth, *_executor, submissions->SelectAdapter(BistroRender::SceneParticles::SecondaryAdapter()),
 	    world && !world->IsPaused() ? world->GetTimeScale() : 0.f, transparencyOwner != 0);
 	particles.PrepareOpaque(*_geometry, slot);
-	_post->BeginPlan(*_executor, _frameNumber);
-	auto& textures = _post->Textures();
-	using View = BistroRender::SceneTextureInspector::View;
 	const bool inspect = textures.PreviewsVisible();
-	if ((inspect || textures.NeedsReadback()) && _geometry->PrepassNormals(slot))
+	if (inspect || textures.NeedsReadback())
 	{
 		textures.Name("Scene.Depth", depth, View::Depth);
-		if (textures.NeedsReadback("Scene.DepthNormals.Depth"))
-			textures.Name("Scene.DepthNormals.Depth", depth, View::Depth);
-		textures.Name("Scene.DepthNormals.Normals", _geometry->PrepassNormals(slot), View::Normals);
+		if (readEarlyDepth) textures.Name(earlyDepthName, depth, View::Depth);
+		if (earlyNormals) textures.Name(earlyNormalsName, earlyNormals, View::Normals);
+		else if (inspect && allowEarlyNormals) textures.Offer(earlyNormalsName, View::Normals);
 	}
 	water.Prepare(float(delta), *_executor, submissions->SelectAdapter(BistroRender::SceneWater::SecondaryAdapter()));
 	const std::array placements{
@@ -173,13 +181,11 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 	}
 	water.SetSceneInputs(depth, _geometry->GBuffer(slot, 1));
 	auto* target = c.BackBuffer->GetCurrentBuffer();
-	const bool singleDirect = !AsyncQueues.GetValue();
 	const bool earlyEnvironment = !singleDirect && _environment->AsyncComputeEnabled();
 	const auto append = [&](BistroRender::Graph& graph, std::vector<ID3D12Resource*>& resources)
 	{
 		if (inspect || textures.NeedsReadback())
 		{
-			if (!_geometry->PrepassNormals(slot)) textures.Name("Scene.Depth", depth, View::Depth);
 			textures.Name("Scene.AO", _lighting->AOTexture(slot), View::Scalar);
 			textures.Name("Scene.AO.Reprojected", _lighting->ReprojectedAOTexture(slot), View::Scalar);
 			textures.Name("GBuffer.AlbedoMetallic", _geometry->GBuffer(slot, 0));
@@ -191,7 +197,7 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 		}
 		particles.AppendOpaque(graph, resources, *_geometry, slot);
 		// In the combined path opaque particles finish writing depth with their G-buffer draw.
-		if (!_geometry->PrepassNormals(slot)) _lighting->Transparency().PrepareOpaqueDepth(graph, resources, slot, depth);
+		if (!completePrepass) _lighting->Transparency().PrepareOpaqueDepth(graph, resources, slot, depth);
 		if (!earlyEnvironment)
 		{
 			_environment->Append(graph, resources);
@@ -240,19 +246,18 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 	{
 		particles.AppendSimulation(graph, resources, ParticleInputs::Depth, depth);
 		particles.AppendOpaquePrepass(graph, resources, *_geometry, slot);
-		if (_geometry->PrepassNormals(slot)) _lighting->Transparency().PrepareOpaqueDepth(graph, resources, slot, depth);
 	};
-	const auto afterDepthNormals = [&](auto& graph, auto& resources, BistroRender::Id ready)
+	const auto afterOpaqueDepth = [&](auto& graph, auto& resources, BistroRender::Id ready)
 	{
-		_lighting->AppendEarlyAO(graph, resources, ready);
-		if (!textures.NeedsReadback("Scene.DepthNormals.Normals") &&
-		    !textures.NeedsReadback("Scene.DepthNormals.Depth")) return;
+		_lighting->AppendEarlyAO(graph, resources, ready, earlyNormals);
+		_lighting->Transparency().PrepareOpaqueDepth(graph, resources, slot, depth);
+		if (!readEarlyDepth && !(earlyNormals && textures.NeedsReadback(earlyNormalsName))) return;
 		const auto first = graph.Operations.size();
 		_post->AppendTextureReadback(graph, resources, *target);
 		if (graph.Operations.size() != first)
 			graph.Operations.back().Dependencies.push_back(ready);
 	};
-	_schedule = _geometry->Plan(slot, append, prelude, singleDirect, afterInteraction, afterDepth, afterDepthNormals);
+	_schedule = _geometry->Plan(slot, append, prelude, singleDirect, afterInteraction, afterDepth, afterOpaqueDepth);
 	// Effects on either post adapter can request a reset while preparing this frame.
 	c.BackBuffer->GetFrameGeneration().PublishFrameConstants(c.Common);
 	const auto& schedule = *_schedule;

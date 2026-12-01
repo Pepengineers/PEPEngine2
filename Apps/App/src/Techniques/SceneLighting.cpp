@@ -281,7 +281,8 @@ void SceneLighting::Reset()
 {
 	_pendingReset = true;
 }
-void SceneLighting::Freeze(SceneGeometry& geometry, UINT slot, const std::shared_ptr<QueueSubmission>& submissions, Id aoDevice)
+void SceneLighting::Freeze(SceneGeometry& geometry, UINT slot, const std::shared_ptr<QueueSubmission>& submissions, Id aoDevice,
+                           bool allowEarlyNormals, bool asyncQueues)
 {
 	_submissions = submissions;
 	if (_pendingReset)
@@ -303,8 +304,8 @@ void SceneLighting::Freeze(SceneGeometry& geometry, UINT slot, const std::shared
 	{
 		frame.AO = std::make_unique<SceneAO>(_resources, _common, _aoPipelines, scene.DepthView.get(), normals);
 	}
-	frame.AO->Freeze(scene.DepthView.get(), normals, scene.Color[1].get(), geometry.PrepassNormals(slot), _aoTemporalIndex,
-	                 submissions, aoDevice, _aoHistory);
+	frame.AO->Freeze(scene.DepthView.get(), normals, scene.Color[1].get(), _aoTemporalIndex,
+	                 submissions, aoDevice, allowEarlyNormals, asyncQueues, _aoHistory);
 
 	auto& constants = *_resources.FrameConstants.at(slot);
 	auto vegetation = geometry.VegetationPrimitives();
@@ -525,7 +526,6 @@ GDX12Texture* SceneLighting::Append(Graph& graph, std::vector<ID3D12Resource*>& 
                                     SceneEnvironment& environment)
 {
 	_work.Commands.clear();
-	_frames.at(_slot).AO->AppendRemoteDepth(graph, bindings);
 	AppendShadows(graph, bindings, geometry, environment);
 	PrepareDeferred(geometry, environment);
 	AppendAO(graph, bindings);

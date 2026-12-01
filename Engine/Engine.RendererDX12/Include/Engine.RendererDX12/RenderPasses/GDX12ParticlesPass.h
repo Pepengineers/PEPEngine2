@@ -14,8 +14,8 @@ public:
     void Initialize() override;
     void BeginFrame(GDX12Texture* depth, const GDX12ParticleRenderFrame& frame,
         D3D12_GPU_VIRTUAL_ADDRESS camera = 0, bool transmittanceTarget = false);
-    enum class OpaqueStage : UINT { Combined, DepthNormals, GBuffer };
-    bool InitializeOpaque(const std::array<GDX12Texture*, 5>& gbuffer, bool depthNormals);
+    enum class OpaqueStage : UINT { Combined, Depth, DepthNormals, GBuffer, Count };
+    bool InitializeOpaque(const std::array<GDX12Texture*, 5>& gbuffer, OpaqueStage firstStage);
     // Configure before BeginFrame; merged fluid depth is an SRV/UAV, not a DSV.
     void SetReadOnlyDepthEnabled(bool enabled) { _readOnlyDepth = enabled; }
     void SetMotionOutputEnabled(bool enabled) { _motionOutputEnabled = enabled; }

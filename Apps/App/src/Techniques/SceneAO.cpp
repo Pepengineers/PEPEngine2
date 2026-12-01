@@ -571,13 +571,14 @@ bool SceneAO::SupportsRemote(const GDX12AOSettings& settings, bool depthNormals)
 }
 
 UINT SceneAO::GridResources(const GDX12AOSettings& settings, UINT width, UINT height,
-                            bool remote, bool delayed, bool secondaryBlur)
+                            bool remote, bool delayed, bool secondaryBlur, bool earlyLocal)
 {
     using Grid = GDX12AmbientOcclusionPass;
     const bool half = settings.Resolution == GDX12AOResolution::Half;
     const bool packDepth = remote && (delayed || settings.Implementation != 1);
     const bool reproject = remote && delayed;
-    UINT resources = half ? Grid::HalfVisibility | (packDepth ? 0u : Grid::HalfDepth) : 0u;
+    UINT resources = half ? Grid::HalfVisibility : 0u;
+    if (!packDepth && (half || earlyLocal)) resources |= Grid::PreparedDepth;
     if (settings.Implementation == 2)
     {
         const bool localDenoise = settings.DenoisePasses && (!remote || !secondaryBlur);
@@ -603,12 +604,12 @@ UINT SceneAO::GridResources(const GDX12AOSettings& settings, UINT width, UINT he
 }
 
 void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* motion,
-                     GDX12Texture* earlyNormals, UINT& temporalIndex,
-                     const std::shared_ptr<QueueSubmission>& submit, Id remoteDevice, History& history)
+                     UINT& temporalIndex, const std::shared_ptr<QueueSubmission>& submit, Id remoteDevice,
+                     bool allowEarlyNormals, bool asyncQueues, History& history)
 {
     _import.reset();
     _motion = motion;
-    _earlyNormals = earlyNormals;
+    _queue = asyncQueues && AsyncAO.GetValue() ? Queue::Compute : Queue::Direct;
     _work.Commands.clear();
     _depthExport = _visibilityImport = _reproject = _importPacket = _reprojectPacket = Invalid;
     auto& p = _pass;
@@ -628,7 +629,7 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
     const bool neutral = UsesNeutralOutput();
     if (p.SetOutputSize(neutral ? 1 : fullWidth, neutral ? 1 : fullHeight))
         _outputIsNeutral = false;
-    const Id device = (remoteDevice && SupportsRemote(s, earlyNormals != nullptr) && (_width > 1 || _height > 1))
+    const Id device = (remoteDevice && SupportsRemote(s, allowEarlyNormals) && !neutral)
         ? remoteDevice : 0;
     const bool delayed = CrossSync.GetValue() == 0;
     const bool secondaryBlur = s.Implementation != 3 && BlurOnSecondary.GetValue();
@@ -691,6 +692,12 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
         history.Last.reset();
     if (_offload != bool(_remote)) _common.ResetUpscalerHistory = true;
     _offload = bool(_remote);
+    const auto point = GetAmbientOcclusionExecutionPoint();
+    const bool earlyLocal = !neutral && !_offload && allowEarlyNormals &&
+        (point == GDX12AOExecutionPoint::AfterDepthPrepass ||
+         (point == GDX12AOExecutionPoint::Auto && _queue == Queue::Compute));
+    if (_earlyLocal != earlyLocal) _common.ResetUpscalerHistory = true;
+    _earlyLocal = earlyLocal;
     if (neutral)
     {
         p.ResetGrid();
@@ -698,7 +705,7 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
     }
     _outputIsNeutral = false;
     // Begin retired this primary slot; publications read by other slots are owned by Remote.
-    p.PrepareGrid(_width, _height, GridResources(s, _width, _height, _offload, delayed, secondaryBlur));
+    p.PrepareGrid(_width, _height, GridResources(s, _width, _height, _offload, delayed, secondaryBlur, _earlyLocal));
     auto& grid = *p._grid;
     if (grid.Cacao && (s.Implementation != 3 || _offload)) p.DestroyCACAO(grid);
     const UINT slot = _resources.CurrFrameConstantsIndex;
@@ -760,7 +767,7 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
     // owns imported textures and the entire dispatch is one exclusive packet.
     if (s.Implementation == 3 && !_offload)
     {
-        auto& inputDepth = _half ? grid.Depth : *depth;
+        auto& inputDepth = _half || _earlyLocal ? grid.Depth : *depth;
         const bool pad = PadCacao(_width, _height);
         auto& cacaoDepth = pad ? grid.CacaoDepth : inputDepth;
         auto& cacaoNormals = pad ? grid.CacaoNormals : grid.Normals;
@@ -857,27 +864,50 @@ struct SceneAO::Plan
     }
 };
 
-void SceneAO::AppendRemoteDepth(Graph& graph, std::vector<ID3D12Resource*>& bindings)
+void SceneAO::AppendRemoteDepth(Graph& graph, std::vector<ID3D12Resource*>& bindings, Id ready)
 {
-    if (!_offload || _remote->UsesNormals()) return;
     auto& pass = _pass;
-    Plan plan{*this, graph, bindings, AsyncAO.GetValue() ? Queue::Compute : Queue::Direct};
-    const auto inputs = AppendPreparation(plan, pass._inputs[0]->GetTexture(), pass._inputs[1]->GetTexture());
-    auto* source = inputs.Depth->GetResource()->D3DResource.Get();
     auto* remote = _remote.get();
+    auto* sceneDepth = pass._inputs[0]->GetTexture();
+    auto* halfDepth = remote->InputDepth.IsInitialized() ? &remote->InputDepth : &pass._grid->Depth;
+    Plan plan{*this, graph, bindings, Queue::Direct};
+    plan.dispatch("HBAO prepare half-depth", pass.PrepareHalfDepth, _width, _height,
+        {plan.access(sceneDepth, Mode::Read, Read), plan.access(halfDepth, Mode::Write, UnorderedAccess)},
+        {sceneDepth}, {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, halfDepth->GetUAV()});
+    graph.Operations.back().Dependencies.push_back(ready);
+    auto* source = halfDepth->GetResource()->D3DResource.Get();
     const Id buffer = NativeWork::ResourceFor(graph, bindings, remote->DepthTransfer.Resource(0), "HBAO shared half-depth");
+    // Signal GPU1 before starting the G-buffer, without a DIRECT/COPY round trip on GPU0.
     _depthExport = _work.Add(graph, "HBAO GPU0 export half-depth",
-        {plan.access(inputs.Depth, Mode::Read, CopyRead), {buffer, Mode::Write, CopyWrite}},
-        [=](auto* cmd) { remote->DepthTransfer.Export(cmd, 0, source); }, {}, Queue::Copy);
+        {plan.access(halfDepth, Mode::Read, CopyRead), {buffer, Mode::Write, CopyWrite}},
+        [=](auto* cmd) { remote->DepthTransfer.Export(cmd, 0, source); });
     graph.Operations[_depthExport].TransferBytes = remote->DepthTransfer.PayloadBytes;
 }
 
-void SceneAO::AppendEarlyInputs(Graph& graph, std::vector<ID3D12Resource*>& bindings, Id ready)
+bool SceneAO::NeedsEarlyNormals() const
 {
-    if (!_offload || !_remote->UsesNormals()) return;
-    Plan plan{*this, graph, bindings, AsyncAO.GetValue() ? Queue::Compute : Queue::Direct};
-    auto inputs = AppendPreparation(plan, _pass._inputs[0]->GetTexture(), _earlyNormals);
+    return _earlyLocal || (_offload && _remote->UsesNormals());
+}
+
+void SceneAO::AppendEarly(Graph& graph, std::vector<ID3D12Resource*>& bindings, Id ready, GDX12Texture* earlyNormals)
+{
+    if (_offload && !_remote->UsesNormals())
+    {
+        AppendRemoteDepth(graph, bindings, ready);
+        return;
+    }
+    if (!NeedsEarlyNormals()) return;
+    assert(earlyNormals);
+    // Keep scene depth on DIRECT. COMPUTE can continue on the packed textures while DIRECT draws the G-buffer.
+    Plan plan{*this, graph, bindings, _earlyLocal ? Queue::Direct : _queue};
+    auto inputs = AppendPreparation(plan, _pass._inputs[0]->GetTexture(), earlyNormals);
     graph.Operations.back().Dependencies.push_back(ready);
+    if (_earlyLocal)
+    {
+        plan.target = _queue;
+        AppendVisibility(plan, inputs);
+        return;
+    }
     auto* remote = _remote.get();
     if (remote->CacaoPadded()) inputs = AppendCacaoPadding(plan, inputs);
     const auto sharedDepth = NativeWork::ResourceFor(graph, bindings, remote->DepthTransfer.Resource(0), "AO shared depth");
@@ -945,7 +975,7 @@ void SceneAO::AppendVisibilityImport(Plan& plan, GDX12Texture& visibility)
 void SceneAO::Append(Graph& graph, std::vector<ID3D12Resource*>& bindings)
 {
     auto& p = _pass;
-    Plan plan{*this, graph, bindings, AsyncAO.GetValue() ? Queue::Compute : Queue::Direct};
+    Plan plan{*this, graph, bindings, _queue};
     if (UsesNeutralOutput())
     {
         if (_outputIsNeutral) return;
@@ -953,12 +983,18 @@ void SceneAO::Append(Graph& graph, std::vector<ID3D12Resource*>& bindings)
                  {plan.access(&p._output, Mode::Write, UnorderedAccess)}, {}, {p._output.GetUAV()});
         return;
     }
+    if (_earlyLocal && !_half) return;
     auto* fullDepth = p._inputs[0]->GetTexture();
     auto* fullNormals = p._inputs[1]->GetTexture();
-    const auto inputs = !_offload ? AppendPreparation(plan, fullDepth, fullNormals)
-        : PreparedInputs{_remote->InputDepth.IsInitialized() ? &_remote->InputDepth : &p._grid->Depth,
-                         &p._grid->Normals};
-    auto* resolved = AppendVisibility(plan, inputs);
+    auto& grid = *p._grid;
+    const auto inputs = _offload ? PreparedInputs{_remote->InputDepth.IsInitialized() ? &_remote->InputDepth : &grid.Depth, &grid.Normals}
+        : _earlyLocal ? PreparedInputs{&grid.Depth, &grid.Normals} : AppendPreparation(plan, fullDepth, fullNormals);
+    if (_offload && !_remote->UsesNormals())
+        plan.dispatch("HBAO prepare half-grid material normals", p.PrepareHalfNormals, _width, _height,
+            {plan.access(fullDepth, Mode::Read, Read), plan.access(fullNormals, Mode::Read, Read),
+             plan.access(inputs.Normals, Mode::Write, UnorderedAccess)},
+            {fullDepth, fullNormals}, {nullptr, inputs.Normals->GetUAV()});
+    auto* resolved = _earlyLocal ? &grid.Visibility : AppendVisibility(plan, inputs);
     if (_half)
     {
         plan.dispatch("AO depth/normal aware upsample", p.Upsample, p._output.GetWidth(), p._output.GetHeight(),
@@ -973,8 +1009,9 @@ SceneAO::PreparedInputs SceneAO::AppendPreparation(Plan& plan, GDX12Texture* ful
 {
     auto& p = _pass;
     auto& grid = *p._grid;
-    const bool packDepth = _offload && _remote->InputDepth.IsInitialized();
-    auto* depth = packDepth ? &_remote->InputDepth : _half ? &grid.Depth : fullDepth;
+    const bool remoteDepth = _offload && _remote->InputDepth.IsInitialized();
+    const bool packDepth = remoteDepth || _earlyLocal;
+    auto* depth = remoteDepth ? &_remote->InputDepth : (_half || _earlyLocal) ? &grid.Depth : fullDepth;
     std::vector<Access> prepare{plan.access(fullDepth, Mode::Read, Read), plan.access(fullNormals, Mode::Read, Read),
                                 plan.access(&grid.Normals, Mode::Write, UnorderedAccess)};
     if (_half || packDepth)
@@ -1069,7 +1106,8 @@ GDX12Texture* SceneAO::AppendVisibility(Plan& plan, const PreparedInputs& inputs
                       plan.access(&grid.XeDepth, Mode::Write, UnorderedAccess)},
                      {depth, normals}, uavs);
             plan.dispatch("XeGTAO main", p.XeMain, _width, _height,
-                     {plan.access(&grid.XeDepth, Mode::Read, Read), plan.access(normals, Mode::Read, Read),
+                      {plan.access(depth, Mode::Read, Read), plan.access(&grid.XeDepth, Mode::Read, Read),
+                       plan.access(normals, Mode::Read, Read),
                       plan.access(&grid.XeTerms[0], Mode::Write, UnorderedAccess),
                       plan.access(&grid.XeEdges, Mode::Write, UnorderedAccess)},
                      {depth, normals, &grid.XeDepth},

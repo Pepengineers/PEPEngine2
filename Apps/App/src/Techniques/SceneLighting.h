@@ -18,9 +18,11 @@ class SceneLighting
   public:
 	SceneLighting(GDX12DeviceResources&, RenderPipelineCommonData&);
 	~SceneLighting();
-	void Freeze(SceneGeometry&, UINT slot, const std::shared_ptr<QueueSubmission>&, Id aoDevice);
+	void Freeze(SceneGeometry&, UINT slot, const std::shared_ptr<QueueSubmission>&, Id aoDevice,
+	            bool allowEarlyNormals, bool asyncQueues);
 	void RetireShadowSkinInputs(UINT slot);
 	Id AOExecutionDevice() const { return _frames.at(_slot).AO->ExecutionDevice(); }
+	bool AONeedsEarlyNormals() const { return _frames.at(_slot).AO->NeedsEarlyNormals(); }
 	UINT BenchmarkLightCount() const { return _frames.at(_slot).LightCount; }
 	std::array<unsigned, 2> BenchmarkSunCascades() const;
 	std::optional<Executor::PacketExchange> AOExchange(const Schedule& schedule)
@@ -46,9 +48,9 @@ class SceneLighting
 	{
 		_frames.at(_slot).AO->Presented(frame, completions);
 	}
-	void AppendEarlyAO(Graph& graph, std::vector<ID3D12Resource*>& bindings, Id ready)
+	void AppendEarlyAO(Graph& graph, std::vector<ID3D12Resource*>& bindings, Id ready, GDX12Texture* earlyNormals)
 	{
-		_frames.at(_slot).AO->AppendEarlyInputs(graph, bindings, ready);
+		_frames.at(_slot).AO->AppendEarly(graph, bindings, ready, earlyNormals);
 	}
 	void UpdateLightGridOwner(Executor& primary);
 	Id LightGridDevice() const;

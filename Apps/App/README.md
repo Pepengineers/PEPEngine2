@@ -74,13 +74,12 @@ Render.Shadows.Local.Page0.CrossSync = 3
 
 ### Early camera DepthNormals
 
-DepthNormals is enabled by default. Set `Render.DepthNormals.PrepassEnabled = false`
-in Engine.ini or the CVar editor to use the depth-only path. The packet
-`scene DepthNormals ready` publishes depth and a separate world-space
-normal/roughness target before the G-buffer. Opaque particles share one set of
-culled draws across both passes. Their depth/normal draw follows actual readers
-of the original scene depth, including particle depth collision. World canvases
-remain late overlays with read-only depth.
+With `Render.DepthNormals.PrepassEnabled = true` (default), an early AO consumer
+or a selected inspector preview/readback can request a world-space normal target.
+The opaque prepass can also publish complete depth by itself. Opaque particles
+in a complete prepass share one set of culled draws with the G-buffer. Their
+prepass draw follows particle simulation that reads the mesh and vegetation depth.
+World canvases overlay the G-buffer after the prepass and can affect late AO.
 
 Use `--read-texture=Scene.DepthNormals.Normals` or
 `--read-texture=Scene.DepthNormals.Depth` to read at the early graph boundary.
@@ -160,6 +159,25 @@ imports its velocity grids. Local and Analytic wind keep evaluation on GPU0.
 
 ### Remote ambient occlusion
 
+For a local early/late A/B comparison, fix `Render.AO.Implementation`,
+`Render.AO.Resolution` and `Render.AO.Quality`, then use these settings in
+`Config/EngineOverride.ini` or the CVar editor.
+
+```ini
+Render.AO.Adapter = -1
+Render.Queues.AsyncEnabled = true
+Render.AO.AsyncCompute = true
+Render.DepthNormals.PrepassEnabled = true
+Render.AO.ExecutionPoint = 2
+```
+
+`ExecutionPoint = 2` (Auto) selects early AO when both Async switches are on.
+Otherwise Auto selects the late DIRECT path. Set `ExecutionPoint = 1` with
+both switches on to run late AO on COMPUTE. `ExecutionPoint = 0` explicitly
+requests early AO and uses the selected queue. Disabling the normal prepass
+makes local AO use the late path. Early Half AO uses the final G-buffer normals
+for its full-resolution upsample.
+
 Set `Render.AO.Adapter` to a secondary DXGI index from the same list as
 `Render.Device.PrimaryAdapter`. The default `-1` runs AO locally. An unavailable
 adapter, an unsupported grid, or a missing required prepass falls back to local AO.
@@ -167,12 +185,15 @@ adapter, an unsupported grid, or a missing required prepass falls back to local 
 | `Render.AO.Implementation` | Remote grids (`Render.AO.Resolution`) | GPU0 в†’ GPU1 | Filter |
 | --- | --- | --- | --- |
 | `0` SSAO | Full (`0`), Half (`1`) | Early depth and material normals | Bilateral on GPU0 or GPU1 |
-| `1` HBAO | Half (`1`) | Half-depth | Bilateral on GPU0 or GPU1 |
+| `1` HBAO | Half (`1`) | Early half-depth | Bilateral on GPU0 or GPU1 |
 | `2` XeGTAO | Full (`0`) | Early depth and material normals | XeGTAO denoise on GPU0 or GPU1 |
 | `3` CACAO | Full (`0`), Half (`1`) | Early depth and material normals | CACAO SDK on GPU1 |
 
 SSAO, XeGTAO and CACAO require `Render.DepthNormals.PrepassEnabled = true`. GPU0 prepares
 and exports their inputs at the DepthNormals boundary, before the G-buffer.
+HBAO Half exports the nearest reversed-Z sample per 2×2 block at the opaque
+depth boundary. Its local filter and upsample get the representative pixel's
+material normal from the completed G-buffer.
 Half-resolution preparation preserves the representative pixel used by SSAO
 and by the GPU0 depth/normal-aware upsample. CACAO retains its SDK settings
 and the existing padding for small grids.

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 enum class GDX12AOResolution : int { Full, Half, Count };
 
@@ -37,4 +38,5 @@ GDX12AOSettings GetAmbientOcclusionSettings();
 GDX12AOSettings GetAmbientOcclusionSettings(int quality);
 
 // 0 after depth prepass, 1 before deferred lighting. Snapshotted by RenderModule.
-int GetAmbientOcclusionExecutionPoint();
+enum class GDX12AOExecutionPoint : std::uint8_t { AfterDepthPrepass, BeforeLighting, Auto, Count };
+GDX12AOExecutionPoint GetAmbientOcclusionExecutionPoint();

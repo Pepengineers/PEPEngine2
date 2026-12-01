@@ -34,6 +34,7 @@ public:
 	void RetireReadback(Id owner, UINT slot);
 	void BeginPlan() { _named.clear(); }
 	void Name(const char* name, GDX12Texture* texture, View view = View::Color);
+	void Offer(const char* name, View view) { _named.push_back({name, nullptr, DXGI_FORMAT_UNKNOWN, view}); }
 	using Atlases = std::array<GDX12Texture*, 2>;
 	Atlases Append(const Input&, const Input* post, UINT slot, float nearPlane, float farPlane);
 	static constexpr auto AtlasId(UINT index) { return Engine::UI::UITextureId(0x424953544558494eull + index); }

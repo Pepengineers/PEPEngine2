@@ -55,6 +55,7 @@ class SceneGeometry
 	void Resize(UINT width, UINT height); // caller has drained all slots
 	void Freeze(UINT slot, UINT camera, std::vector<GDX12SkinningWork> skin,
 	            const std::shared_ptr<QueueSubmission>&);
+	void PrepareOpaquePrepass(UINT slot, bool normals, bool completeDepth);
 	void SubmitSkinning(UINT slot, const Schedule&, std::vector<PacketWait>&);
 	void SkinningSubmitted(UINT slot, uint64_t order, CompletionToken);
 	void RetireSkinning(UINT slot, const QueueSubmission&);
@@ -67,20 +68,17 @@ class SceneGeometry
 			if (!remote.Ranges.empty()) owners.emplace_back("Skinning", id);
 	}
 	using AppendTechnique = std::function<void(Graph&, std::vector<ID3D12Resource*>&)>;
-	using AppendDepthNormals = std::function<void(Graph&, std::vector<ID3D12Resource*>&, Id ready)>;
+	using AppendOpaqueDepth = std::function<void(Graph&, std::vector<ID3D12Resource*>&, Id ready)>;
 	void AppendWorldCanvases(Graph&, UINT slot, const std::vector<CanvasRead>&);
 	std::shared_ptr<const Schedule> Plan(UINT slot, const AppendTechnique& append = {}, const AppendTechnique& prelude = {},
 	              bool singleDirect = true, const AppendTechnique& afterInteraction = {},
-	              const AppendTechnique& afterDepth = {}, const AppendDepthNormals& afterDepthNormals = {});
+	              const AppendTechnique& afterDepth = {}, const AppendOpaqueDepth& afterOpaqueDepth = {});
 	const std::vector<ID3D12Resource*>& PlannedResources(UINT slot) const { return _slots.at(slot).PlannedBindings; }
 	// Frame-slot inputs for future graph consumers; access declarations and the
 	// frame completion fence still govern their lifetime and readiness.
 	GDX12Texture* Depth(UINT slot) const { return _slots.at(slot).DepthView.get(); }
-	GDX12Texture* PrepassNormals(UINT slot) const
-	{
-		const auto& frame = _slots.at(slot);
-		return frame.DepthNormals ? frame.EarlyNormals.get() : nullptr;
-	}
+	GDX12Texture* PrepassNormals(UINT slot) const { return _slots.at(slot).EarlyNormals.get(); }
+	bool HasCompletePrepass(UINT slot) const { return _slots.at(slot).CompletePrepass; }
 	D3D12_CPU_DESCRIPTOR_HANDLE ReadOnlyDepthDSV(UINT slot) const { return _slots.at(slot).ReadDepth.CPUHandle; }
 	D3D12_CPU_DESCRIPTOR_HANDLE DepthDSV(UINT slot) const { return _slots.at(slot).Dsv.CPUHandle; }
 	GDX12Texture* GBuffer(UINT slot, UINT attachment) const { return _slots.at(slot).Color.at(attachment).get(); }
@@ -133,8 +131,8 @@ class SceneGeometry
 		std::array<UINT, 2> FrameStrides{};
 		std::array<std::unique_ptr<GDX12Texture>, 5> Color;
 		std::unique_ptr<GDX12Texture> DepthView, EarlyNormals;
-		Id DepthNormalsReady = Invalid;
-		bool DepthNormals = false;
+		Id OpaqueDepthReady = Invalid;
+		bool CompletePrepass = false;
 		GDX12ResourceHandle Depth;
 		GDX12Descriptor Dsv, ReadDepth;
 		GDX12GeometryBuffer::RecordingBinding Geometry{};

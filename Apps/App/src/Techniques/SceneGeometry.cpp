@@ -21,7 +21,7 @@ namespace
 constexpr DXGI_FORMAT Formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 AutoConsoleVariable<bool> DepthNormalsPrepass(L"Render.DepthNormals.PrepassEnabled", true,
-    L"Write camera depth and material normals (including opaque particles) before the G-buffer.");
+    L"Allow consumers to request camera material normals before the G-buffer.");
 constexpr UINT UploadBucketCount = 4;
 constexpr UINT CounterBytes = sizeof(UINT);
 constexpr UINT EmptyGeometryBytes = 64;
@@ -228,18 +228,24 @@ void SceneGeometry::Resize(UINT width, UINT height)
 		                      s.ReadDepth.HeapIndex == UINT_MAX ? heap->GetAvailableIndex() : s.ReadDepth.HeapIndex);
 	}
 }
-void SceneGeometry::Freeze(UINT index, UINT camera, std::vector<GDX12SkinningWork> skin,
-                           const std::shared_ptr<QueueSubmission>& submit)
+void SceneGeometry::PrepareOpaquePrepass(UINT index, bool normals, bool completeDepth)
 {
 	auto& s = _slots.at(index);
-	auto& f = *_resources.FrameConstants.at(index);
-	s.DepthNormals = DepthNormalsEnabled();
-	if (s.DepthNormals && !s.EarlyNormals)
+	s.CompletePrepass = normals || completeDepth;
+	if (!normals)
+		s.EarlyNormals.reset();
+	else if (!s.EarlyNormals)
 	{
 		s.EarlyNormals = std::make_unique<GDX12Texture>();
 		GDX12RenderHelpers::InitializeRenderTarget(*s.EarlyNormals, _resources, _width, _height, Formats[2],
 		                                           {0, 0, 0, 0});
 	}
+}
+void SceneGeometry::Freeze(UINT index, UINT camera, std::vector<GDX12SkinningWork> skin,
+                           const std::shared_ptr<QueueSubmission>& submit)
+{
+	auto& s = _slots.at(index);
+	auto& f = *_resources.FrameConstants.at(index);
 	// CPU preparation is complete. These per-frame uploads cannot change until
 	// the returned frame fence; workers only record copies of assigned ranges.
 	auto input = [&](Buffer& destination, auto& buffer, bool frameLocal = false)
@@ -716,7 +722,7 @@ Graph SceneGeometry::BuildBasePlan(Slot& s)
 	g.Operations[ClearCountsOperation].Target = Queue::Compute;
 	g.Operations[ClearCountsOperation].FrameSlotLocal = true;
 	g.Operations.push_back(cull);
-	Operation depth{s.DepthNormals ? "scene DepthNormals ExecuteIndirect" : "scene depth ExecuteIndirect"};
+	Operation depth{s.EarlyNormals ? "scene DepthNormals ExecuteIndirect" : "scene depth ExecuteIndirect"};
 	for (UINT i : {0u, 2u, 3u})
 	{
 		depth.Accesses.push_back({i, Mode::Read, ShaderRead});
@@ -797,7 +803,7 @@ Graph SceneGeometry::BuildBasePlan(Slot& s)
 }
 std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTechnique& append, const AppendTechnique& prelude,
                              bool singleDirect, const AppendTechnique& afterInteraction,
-                             const AppendTechnique& afterDepth, const AppendDepthNormals& afterDepthNormals)
+                             const AppendTechnique& afterDepth, const AppendOpaqueDepth& afterOpaqueDepth)
 {
 	auto& s = _slots.at(index);
 	s.PlannedBindings.clear();
@@ -807,12 +813,12 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 	auto& base = _basePlan;
 	// Skin IDs encode the first use (and hence the heap/state declaration) of each input.
 	if (base.Template.Operations.empty() || base.UploadMask != uploadMask || base.Batched != bool(s.Batches) ||
-	    base.DepthNormals != s.DepthNormals || base.SkinIds != s.SkinIds)
+	    base.DepthNormals != bool(s.EarlyNormals) || base.SkinIds != s.SkinIds)
 	{
 		base.Template = BuildBasePlan(s);
 		base.UploadMask = uploadMask;
 		base.Batched = bool(s.Batches);
-		base.DepthNormals = s.DepthNormals;
+		base.DepthNormals = bool(s.EarlyNormals);
 		base.SkinIds = s.SkinIds;
 		base.BatchIds = s.BatchIds;
 		base.FrameIds = s.FrameIds;
@@ -821,7 +827,7 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 	s.FrameIds = base.FrameIds;
 	Graph g = base.Template;
 	GeometryTarget depthTarget;
-	depthTarget.View = {s.DepthNormals ? GDX12GeometryStage::DepthNormals : GDX12GeometryStage::Depth, _common.CameraView * _common.CameraProjection,
+	depthTarget.View = {s.EarlyNormals ? GDX12GeometryStage::DepthNormals : GDX12GeometryStage::Depth, _common.CameraView * _common.CameraProjection,
 	                    _common.CameraView.Invert().Translation(), s.Camera};
 	depthTarget.View.Key = 1;
 	depthTarget.View.FrameSlot = index;
@@ -849,8 +855,8 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 	const Id sceneDepth = DepthOperation + (s.Batches ? BatchingOperationCount : 0);
 	const Id sceneGBuffer = GBufferOperation + (s.Batches ? BatchingOperationCount : 0);
 	Id normals = Invalid;
-	s.DepthNormalsReady = Invalid;
-	if (s.DepthNormals)
+	s.OpaqueDepthReady = Invalid;
+	if (s.EarlyNormals)
 	{
 		normals = NativeWork::ResourceFor(g, s.PlannedBindings, s.EarlyNormals->GetResource()->D3DResource.Get(),
 		                                  "Scene.DepthNormals.Normals");
@@ -880,17 +886,19 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 	    [&]
 	    {
 		    if (afterDepth) afterDepth(g, s.PlannedBindings);
-		    if (s.DepthNormals)
+		    if (s.CompletePrepass)
 		    {
-			    s.DepthNormalsReady = Id(g.Operations.size());
-			    g.Operations.push_back({"scene DepthNormals ready",
-			        {{DepthResource, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
-			         {normals, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}}});
-			    g.Operations[sceneGBuffer].Dependencies.push_back(s.DepthNormalsReady);
-			    if (afterDepthNormals) afterDepthNormals(g, s.PlannedBindings, s.DepthNormalsReady);
+			    s.OpaqueDepthReady = Id(g.Operations.size());
+			    Operation ready{s.EarlyNormals ? "scene DepthNormals ready" : "scene opaque depth ready",
+			        {{DepthResource, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}}};
+			    if (s.EarlyNormals)
+				    ready.Accesses.push_back({normals, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+			    g.Operations.push_back(std::move(ready));
+			    g.Operations[sceneGBuffer].Dependencies.push_back(s.OpaqueDepthReady);
+			    if (afterOpaqueDepth) afterOpaqueDepth(g, s.PlannedBindings, s.OpaqueDepthReady);
 		    }
 		    firstGrassGBuffer = Id(g.Operations.size());
-		    if (s.DepthNormals && s.Linden)
+		    if (s.CompletePrepass && s.Linden)
 			    _lindenDraw.Append(g, s.PlannedBindings, s.LindenWork, index, gbufferTarget, s.Buffers[2].Srv,
 			                       s.Linden, s.LindenPose);
 	    },
@@ -901,7 +909,7 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 		    _lindenDraw.Append(g, s.PlannedBindings, s.LindenWork, index, depthTarget, s.Buffers[2].Srv,
 		                      s.Linden, s.LindenPose);
 	    });
-	if (s.Linden && !s.DepthNormals)
+	if (s.Linden && !s.CompletePrepass)
 	{
 		_lindenDraw.Append(g, s.PlannedBindings, s.LindenWork, index, gbufferTarget, s.Buffers[2].Srv,
 		                   s.Linden, s.LindenPose);
@@ -1013,10 +1021,10 @@ std::shared_ptr<const Schedule> SceneGeometry::Plan(UINT index, const AppendTech
 		remap[original] = packet;
 	}
 	schedule.PacketByOperation = std::move(remap);
-	if (s.DepthNormals)
+	if (s.CompletePrepass)
 	{
-		if (schedule.PacketFor(s.DepthNormalsReady) >= schedule.PacketFor(sceneGBuffer))
-			throw std::logic_error("DepthNormals publication must precede the scene G-buffer");
+		if (schedule.PacketFor(s.OpaqueDepthReady) >= schedule.PacketFor(sceneGBuffer))
+			throw std::logic_error("Opaque depth publication must precede the scene G-buffer");
 	}
 	s.CompiledGraph = std::move(reordered);
 	s.CompiledOrder = std::move(order);
@@ -1242,7 +1250,7 @@ void SceneGeometry::Record(UINT index, Id op, UINT bucket, ID3D12GraphicsCommand
 {
 	const auto& s = _slots.at(index);
 	const auto& b = s.Buffers;
-	if (op == s.DepthNormalsReady) return;
+	if (op == s.OpaqueDepthReady) return;
 	if (op == s.CanvasOperation)
 	{
 		auto* heap = _resources.SRV_UAV_Heap->GetHeap().Get();
@@ -1359,7 +1367,7 @@ void SceneGeometry::RecordGeometry(const Slot& s, GeometryPass pass, ID3D12Graph
 	const auto& b = s.Buffers;
 	const bool depth = pass == GeometryPass::Depth;
 	cmd->SetGraphicsRootSignature(_drawRoot->GetRootSignature().Get());
-	cmd->SetPipelineState(depth ? (s.DepthNormals ? _depthNormals.Get() : _depth.Get())
+	cmd->SetPipelineState(depth ? (s.EarlyNormals ? _depthNormals.Get() : _depth.Get())
 	                            : pass == GeometryPass::GBuffer ? _gbuffer.Get() : _worldCanvas.Get());
 	cmd->SetGraphicsRootConstantBufferView(_drawRoot->GetBRootParamIndex(1), s.Main);
 	cmd->SetGraphicsRootConstantBufferView(_drawRoot->GetBRootParamIndex(2), s.Camera);
@@ -1386,11 +1394,11 @@ void SceneGeometry::RecordGeometry(const Slot& s, GeometryPass pass, ID3D12Graph
 		rt[i] = s.Color[i]->GetRTV()->CPUHandle;
 	}
 	const auto dsv = depth ? s.Dsv.CPUHandle : s.ReadDepth.CPUHandle;
-	const auto normals = depth && s.DepthNormals ? s.EarlyNormals->GetRTV()->CPUHandle : D3D12_CPU_DESCRIPTOR_HANDLE{};
-	cmd->OMSetRenderTargets(depth ? UINT(s.DepthNormals) : 5, depth ? &normals : rt, FALSE, &dsv);
+	const auto normals = depth && s.EarlyNormals ? s.EarlyNormals->GetRTV()->CPUHandle : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	cmd->OMSetRenderTargets(depth ? UINT(bool(s.EarlyNormals)) : 5, depth ? &normals : rt, FALSE, &dsv);
 	if (depth)
 	{
-		if (s.DepthNormals)
+		if (s.EarlyNormals)
 		{
 			const float clear[4] = {};
 			cmd->ClearRenderTargetView(normals, clear, 0, nullptr);

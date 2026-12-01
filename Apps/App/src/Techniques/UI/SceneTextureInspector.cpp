@@ -121,7 +121,7 @@ std::vector<SceneTextureInspector::Source> SceneTextureInspector::Collect(Graph&
 	auto catalog = _named;
 	if (!raw)
 		catalog.erase(std::remove_if(catalog.begin(), catalog.end(),
-		    [](const Source& item) { return item.Format == DXGI_FORMAT_UNKNOWN; }), catalog.end());
+		    [](const Source& item) { return item.Resource && item.Format == DXGI_FORMAT_UNKNOWN; }), catalog.end());
 	const auto namedCount = catalog.size();
 	std::vector<const Operation*> writers(bindings.size(), nullptr);
 	for (const auto& pass : graph.Operations)
@@ -163,7 +163,7 @@ void SceneTextureInspector::AppendReadback(const Input& input, UINT slot, bool f
 	const auto catalog = inspector.Collect(graph, bindings, backBuffer, true);
 	const auto found = std::find_if(catalog.begin(), catalog.end(),
 	    [&](const Source& source) { return source.Name == _readbackName; });
-	if (found == catalog.end() || graph.FindBinding(bindings, found->Resource) == Invalid)
+	if (found == catalog.end() || !found->Resource || graph.FindBinding(bindings, found->Resource) == Invalid)
 	{
 		if (finalAttempt && !_loggedMissing)
 		{
@@ -311,7 +311,7 @@ SceneTextureInspector::Atlases SceneTextureInspector::Append(const Input& scene,
 		}
 		std::unordered_set<ID3D12Resource*> listed;
 		catalog.erase(std::remove_if(catalog.begin(), catalog.end(),
-		    [&](const Source& source) { return !listed.insert(source.Resource).second; }), catalog.end());
+		    [&](const Source& source) { return source.Resource && !listed.insert(source.Resource).second; }), catalog.end());
 
 		const auto area = ImGui::GetContentRegionAvail();
 		const bool split = area.x >= 34.f * em;
@@ -370,7 +370,7 @@ SceneTextureInspector::Atlases SceneTextureInspector::Append(const Input& scene,
 			ImGui::BeginChild("viewer", {}, ImGuiChildFlags_Borders);
 			const int count = static_cast<int>(_selected.size());
 			const bool hasPreview = std::any_of(catalog.begin(), catalog.end(), [&](const Source& source) {
-				return std::find(_selected.begin(), _selected.end(), source.Name) != _selected.end();
+				return source.Resource && std::find(_selected.begin(), _selected.end(), source.Name) != _selected.end();
 			});
 			const bool hasDepth = std::any_of(catalog.begin(), catalog.end(), [&](const Source& source) {
 				return source.Visualization == View::Depth && std::find(_selected.begin(), _selected.end(), source.Name) != _selected.end();
@@ -420,7 +420,7 @@ SceneTextureInspector::Atlases SceneTextureInspector::Append(const Input& scene,
 					ImGui::PopFont();
 					const auto source = std::find_if(catalog.begin(), catalog.end(),
 					                                 [&name](const auto& item) { return item.Name == name; });
-					if (source == catalog.end())
+					if (source == catalog.end() || !source->Resource)
 					{
 						ImGui::PushID(name.c_str());
 						const float button = ImGui::GetFrameHeight();

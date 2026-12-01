@@ -37,7 +37,8 @@ GDX12AmbientOcclusionPass::Pipelines::Pipelines(GDX12Device* device)
     Root = std::make_unique<GDX12RootSignature>(device, root);
     const char* entries[PipelineCount] = { "PrepareNormalsCS", "SSAOCS", "HBAOCS", "BlurCS", "ResolveCS",
         "XePrefilterCS", "XeMainCS", "XeDenoiseCS", "NeutralCS", "PrepareHalfCS", "UpsampleCS",
-        "PadCACAOCS", "ReprojectCS", "PackFullCS", "ReprojectXeCS", "ResolveXeCS" };
+        "PadCACAOCS", "ReprojectCS", "PackFullCS", "ReprojectXeCS", "ResolveXeCS",
+        "PrepareHalfDepthCS", "PrepareHalfNormalsCS" };
     for (UINT i = 0; i < PipelineCount; ++i)
     {
         States[i] = GDX12RenderHelpers::CreateComputePipeline(device, Root.get(),
@@ -85,7 +86,7 @@ void GDX12AmbientOcclusionPass::PrepareGrid(UINT width, UINT height, UINT resour
     grid.Width = width;
     grid.Height = height;
     grid.Resources = resources;
-    if (resources & HalfDepth) CreateTexture(grid.Depth, DXGI_FORMAT_R32_FLOAT, width, height);
+    if (resources & PreparedDepth) CreateTexture(grid.Depth, DXGI_FORMAT_R32_FLOAT, width, height);
     if (resources & HalfVisibility) CreateTexture(grid.Visibility, DXGI_FORMAT_R32_FLOAT, width, height);
     CreateTexture(grid.Normals, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height);
     if (resources & VisibilityScratch) CreateTexture(grid.Scratch[0], DXGI_FORMAT_R32_FLOAT, width, height);

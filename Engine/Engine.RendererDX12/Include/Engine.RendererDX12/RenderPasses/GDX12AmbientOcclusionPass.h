@@ -33,7 +33,7 @@ private:
     enum Pipeline : std::uint8_t
     {
         PrepareNormals, SSAO, HBAO, Blur, Resolve, XePrefilter, XeMain, XeDenoise, Neutral, PrepareHalf, Upsample,
-        PadCACAO, Reproject, PackFull, ReprojectXe, ResolveXe, PipelineCount
+        PadCACAO, Reproject, PackFull, ReprojectXe, ResolveXe, PrepareHalfDepth, PrepareHalfNormals, PipelineCount
     };
 public:
     struct Pipelines
@@ -46,7 +46,7 @@ public:
 private:
     enum GridResource : UINT
     {
-        HalfDepth = 1u << 0, HalfVisibility = 1u << 1, VisibilityScratch = 1u << 2,
+        PreparedDepth = 1u << 0, HalfVisibility = 1u << 1, VisibilityScratch = 1u << 2,
         FilterScratch = 1u << 3, XePyramid = 1u << 4, XeTerm = 1u << 5, XeFilter = 1u << 6,
         XeEdge = 1u << 7, PaddedInputs = 1u << 8, PaddedVisibility = 1u << 9
     };
