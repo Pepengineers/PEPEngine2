@@ -257,13 +257,17 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
         const bool extra = _window.Role == WindowRole::ThresholdRecheck;
         auto& windows = extra ? _trialResult.ExtraWindowFrameMs : _trialResult.CommonWindowFrameMs;
         auto& intervals = extra ? _trialResult.ExtraIntervals : _trialResult.CommonIntervals;
+        auto& evidence = extra ? _trialResult.ExtraEvidence : _trialResult.CommonEvidence;
         windows.push_back(1000 * w.Seconds / w.Frames);
         intervals.insert(intervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
-        if (extra)
+        auto& sample = evidence.emplace_back(BistroPlacement::Result::WindowEvidence{_window.Id, w.Activity});
+        const auto& placements = _placementSearch.Candidates();
+        for (size_t i = 0; i < placements.size(); ++i)
         {
-            for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.ExtraActivity[i] |= w.Activity[i];
-            for (size_t i = 0; i < _extraPlacementsSeen.size(); ++i)
-                if (!_extraPlacementsSeen[i]) _extraPlacementsSeen[i] = PlacementPublicationConsumed(w, i);
+            const bool consumed = PlacementPublicationConsumed(w, i);
+            sample.ActiveRoles.push_back(w.ActiveOwners.count(placements[i].Owner) != 0);
+            sample.ConsumedRemoteRoles.push_back(_trial.Settings.Owners[i] >= 0 && consumed);
+            if (extra && consumed) _extraPlacementsSeen[i] = true;
         }
     }
     if (primary)

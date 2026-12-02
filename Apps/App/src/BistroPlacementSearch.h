@@ -185,7 +185,13 @@ struct Result
     bool CommonPlacementsConsumed = false, CoveredExtraWindows = false, ExtraPlacementsConsumed = false;
     std::vector<double> CommonWindowFrameMs;
     std::vector<double> ExtraWindowFrameMs, CommonIntervals, ExtraIntervals;
-    std::array<bool, std::size(Techniques)> ExtraActivity{};
+    struct WindowEvidence
+    {
+        size_t Index;
+        std::array<bool, std::size(Techniques)> Activity;
+        std::vector<bool> ActiveRoles, ConsumedRemoteRoles;
+    };
+    std::vector<WindowEvidence> CommonEvidence, ExtraEvidence;
     bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
     std::int64_t PassId = 0;
@@ -313,7 +319,8 @@ public:
     std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     const Result* FinalStageChallenger(bool extraOnly) const;
-    std::optional<Trial> NextPlacementRecheck(double available, double cost, BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> NextPlacementRecheck(double available, double cost, double nextProbeCost,
+        BistroBenchmarkData::RunJournal& journal);
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
@@ -382,6 +389,7 @@ private:
     const Result* TransferControl(const Result& result) const;
     const Result& WithExtraWindows(const Result& result) const;
     std::vector<const Result*> StageFinalists(bool extraOnly) const;
+    const Result* RankPlacementFinalists(std::vector<const Result*> candidates) const;
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;

@@ -1161,7 +1161,7 @@ void BistroBenchmark::AdvancePlacementPhase()
     const auto remaining = std::max(0., std::min(_remoteModeBudget - _stageSpent,
         Seconds(Clock::now(), _placementDeadline)));
     _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(remaining));
-    const auto nextStageReserve = PlacementProbeAndFullReserve() + (reuseControl ? 0 : PlacementProbeCost());
+    const auto nextStageReserve = PlacementStageMinimum(reuseControl);
     const bool hasNextStage = comparable && !lost && _placementStage + 1 < _placementStages.size();
     const auto withExtra = std::min(remaining + AvailablePlacementExtra(), Seconds(Clock::now(), _placementDeadline));
     if (hasNextStage && withExtra >= nextStageReserve)
@@ -1197,12 +1197,14 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
         if (_phaseStarted == Clock::time_point{}) _phaseStarted = now;
         const bool remote = _placementStage != 0;
+        const auto peer = _placementStages[_placementStage];
+        const bool active = _placementSearch.BeginPhase(_placementPhase, peer, _journal);
         const auto available = remote ? _remoteModeBudget : _stageBaseSeconds;
         auto budget = std::max(0., remote || upscaled ? available - _stageSpent :
             available / (_launch.AllowUpscalers ? 2. : 1.));
         if (_placementPhase == SearchPhase::RemoteNative)
         {
-            const auto minimum = PlacementProbeAndFullReserve() + PlacementProbeCost();
+            const auto minimum = PlacementStageMinimum(_placementSearch.HasStageControl());
             budget = std::min(budget, std::max(minimum, budget / (_placementStages.size() - _placementStage)));
         }
         if (_placementPhase == SearchPhase::LocalNative)
@@ -1211,8 +1213,6 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
             std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(budget)));
         const auto prefix = PlacementPhasePrefix(_placementStage);
         _journal.Config(prefix + "BudgetSeconds", RunJournal::Number(budget));
-        const auto peer = _placementStages[_placementStage];
-        const bool active = _placementSearch.BeginPhase(_placementPhase, peer, _journal);
         if (!active)
         {
             _journal.Config(prefix + "Status", "no confirmed anchor");
@@ -1365,12 +1365,13 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         const bool canInspect = canUsePostReserve && Seconds(now, _placementDeadline) >= inspectAndMeasure;
         const bool canCompare = canUsePostReserve && Seconds(now, _placementDeadline) >= probeAndFull;
         const auto recheckCost = PlacementSupplementalCost();
-        const auto recheck = [&] {
+        const auto recheck = [&](double nextProbeCost) {
             const auto available = Seconds(Clock::now(), baseEnd) - fullReserve;
-            return available >= 0 ? _placementSearch.NextPlacementRecheck(available, recheckCost, _journal) : std::nullopt;
+            return available >= 0 ? _placementSearch.NextPlacementRecheck(available, recheckCost, nextProbeCost, _journal) :
+                std::nullopt;
         };
-        if (!_placementSearch.SingleTransfersPending() && remaining < probeAndFull + 3 * recheckCost)
-            if (auto trial = recheck())
+        if (!_placementSearch.SingleTransfersPending())
+            if (auto trial = recheck(PlacementProbeCost()))
             {
                 start(std::move(*trial));
                 return;
@@ -1398,7 +1399,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
             start(std::move(*trial));
             return;
         }
-        if (auto trial = recheck())
+        if (auto trial = recheck(0))
         {
             start(std::move(*trial));
             return;

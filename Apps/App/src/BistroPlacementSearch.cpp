@@ -595,7 +595,8 @@ void Search::BeginExtraPlacement(BistroBenchmarkData::RunJournal& journal)
 void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly)
 {
     const auto& reference = *_transferAnchor;
-    const auto moveTo = [&](const std::vector<size_t>& roles, int peer)
+    using Proposals = std::vector<std::pair<Config, std::string>>;
+    const auto moveTo = [&](const std::vector<size_t>& roles, int peer, Proposals& proposals)
     {
         if (roles.empty()) return;
         auto next = reference.Settings;
@@ -629,7 +630,7 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool post
                     (pendingPost ? " / waiting for image mode discovery" : " / skipped: image mode unavailable on post adapter"));
                 return;
             }
-            Schedule(config, label, false, reference.PassId, reference.Id, roles.size() == 1);
+            proposals.emplace_back(std::move(config), label);
         };
         schedule(next, source);
         if (RemoteUpscaled() && !postOnly && next.Owners[Post] != reference.Settings.Owners[Post])
@@ -653,8 +654,22 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool post
             }
     };
     const auto move = [&](const std::vector<size_t>& roles) {
+        std::vector<Proposals> byPeer;
+        size_t rounds = 0;
         for (const int peer : _adapters)
-            if (CanAddWorkOn(peer)) moveTo(roles, peer);
+            if (CanAddWorkOn(peer))
+            {
+                auto& proposals = byPeer.emplace_back();
+                moveTo(roles, peer, proposals);
+                rounds = std::max(rounds, proposals.size());
+            }
+        for (size_t round = 0; round < rounds; ++round)
+            for (auto& proposals : byPeer)
+                if (round < proposals.size())
+                {
+                    auto& [config, label] = proposals[round];
+                    Schedule(std::move(config), label, false, reference.PassId, reference.Id, roles.size() == 1);
+                }
     };
     if (postOnly)
     {
@@ -874,6 +889,39 @@ auto PlacementWindowRank(const Result& sample, const Result& control)
     const auto wins = WonWindows(sample.CommonWindowFrameMs, control.CommonWindowFrameMs);
     return std::tuple{wins && sample.Fps > control.Fps, wins, sample.Fps, -sample.P95};
 }
+
+bool ComparablePlacementWindows(const Result& sample, const Result& control, bool extra)
+{
+    const auto& samples = extra ? sample.ExtraEvidence : sample.CommonEvidence;
+    const auto& controls = extra ? control.ExtraEvidence : control.CommonEvidence;
+    if (samples.empty() || samples.size() != controls.size()) return false;
+    for (size_t i = 0; i < samples.size(); ++i)
+    {
+        const auto& a = samples[i];
+        const auto& b = controls[i];
+        if (a.Index != b.Index || a.Activity != b.Activity || a.ActiveRoles != b.ActiveRoles) return false;
+        for (size_t role = 0; role < a.ActiveRoles.size(); ++role)
+        {
+            if (sample.Settings.Owners[role] == control.Settings.Owners[role])
+            {
+                if (a.ConsumedRemoteRoles[role] != b.ConsumedRemoteRoles[role]) return false;
+            }
+            else if (a.ActiveRoles[role] && !a.ConsumedRemoteRoles[role]) return false;
+        }
+    }
+    return true;
+}
+
+Result PlacementSampleWithEightWindows(Result result)
+{
+    result.CommonWindowFrameMs.insert(result.CommonWindowFrameMs.end(), result.ExtraWindowFrameMs.begin(), result.ExtraWindowFrameMs.end());
+    auto& intervals = result.CommonIntervals;
+    intervals.insert(intervals.end(), result.ExtraIntervals.begin(), result.ExtraIntervals.end());
+    result.Fps = result.ThresholdFps = 1000. * intervals.size() / std::accumulate(intervals.begin(), intervals.end(), 0.);
+    result.P95 = BistroBenchmarkData::MeasureP95(intervals);
+    return result;
+}
+
 }
 
 const Result* Search::PlacementSample(size_t id) const
@@ -886,7 +934,8 @@ const Result* Search::TransferControl(const Result& result) const
 {
     const auto match = std::find_if(_transfers.begin(), _transfers.end(), [&](const auto& t) { return t.Trial == result.Id; });
     const auto* control = match == _transfers.end() ? nullptr : PlacementSample(match->ControlTrial);
-    return control && control->CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size() ? control : nullptr;
+    return control && control->CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size() &&
+        ComparablePlacementWindows(result, *control, false) ? control : nullptr;
 }
 
 std::vector<const Result*> Search::StageFinalists(bool extraOnly) const
@@ -910,12 +959,10 @@ const Result& Search::WithExtraWindows(const Result& result) const
     return found == _rechecks.end() ? result : found->second;
 }
 
-const Result* Search::FinalStageChallenger(bool extraOnly) const
+const Result* Search::RankPlacementFinalists(std::vector<const Result*> candidates) const
 {
-    auto candidates = StageFinalists(extraOnly);
-    using Group = std::pair<size_t, bool>;
     const auto threshold = Threshold[_profile];
-    std::map<Group, const Result*> faster;
+    std::map<std::pair<size_t, bool>, const Result*> faster;
     for (const auto* result : candidates)
         if (const auto* control = TransferControl(*result); control && std::get<0>(PlacementWindowRank(*result, *control)))
         {
@@ -930,55 +977,72 @@ const Result* Search::FinalStageChallenger(bool extraOnly) const
         return best != faster.end() && best->second != result;
     });
     candidates.erase(weaker, candidates.end());
-    const auto* best = SelectBest(candidates, true);
-    if (!best || _recheckGroup[1] != best) return best;
-    const auto* challenger = _recheckGroup[2];
-    if (extraOnly && (!CanContinueWithExtra(challenger->ConfirmationSettings) ||
-        challenger->PresentOwner != ExtraPresentOwner(challenger->ConfirmationSettings))) return best;
-
-    auto control = WithExtraWindows(*_recheckGroup[0]);
-    auto first = WithExtraWindows(*best);
-    auto second = WithExtraWindows(*challenger);
-    const auto count = control.CommonWindowFrameMs.size();
-    if (first.ExtraWindowFrameMs.size() != count || second.ExtraWindowFrameMs.size() != count ||
-        control.ExtraWindowFrameMs.size() != count || first.ExtraActivity != control.ExtraActivity ||
-        second.ExtraActivity != control.ExtraActivity || first.ExtraIntervals.empty() ||
-        second.ExtraIntervals.empty() || control.ExtraIntervals.empty() || !first.ExtraPlacementsConsumed ||
-        !second.ExtraPlacementsConsumed || !control.ExtraPlacementsConsumed) return best;
-
-    const auto extend = [](Result& result) {
-        result.CommonWindowFrameMs.insert(result.CommonWindowFrameMs.end(), result.ExtraWindowFrameMs.begin(), result.ExtraWindowFrameMs.end());
-        auto& intervals = result.CommonIntervals;
-        intervals.insert(intervals.end(), result.ExtraIntervals.begin(), result.ExtraIntervals.end());
-        result.Fps = result.ThresholdFps = 1000. * intervals.size() / std::accumulate(intervals.begin(), intervals.end(), 0.);
-        result.P95 = BistroBenchmarkData::MeasureP95(intervals);
-    };
-    extend(control);
-    extend(first);
-    extend(second);
-    if (GateFps(*best) >= threshold && GateFps(first) < threshold && GateFps(second) < threshold)
-    {
-        const auto below = std::remove_if(candidates.begin(), candidates.end(),
-            [&](const Result* result) { return result == best || GateFps(*result) < threshold; });
-        candidates.erase(below, candidates.end());
-        if (const auto* passing = SelectBest(candidates, true)) return passing;
-    }
-    if ((GateFps(first) >= threshold) != (GateFps(second) >= threshold))
-        return GateFps(second) >= threshold ? challenger : best;
-    const auto firstRank = PlacementWindowRank(first, control);
-    const auto secondRank = PlacementWindowRank(second, control);
-    if (!std::get<0>(firstRank) && !std::get<0>(secondRank))
-        return SelectBest({&first, &second}, true) == &second ? challenger : best;
-    return secondRank > firstRank ? challenger : best;
+    return SelectBest(candidates, true);
 }
 
-std::optional<Trial> Search::NextPlacementRecheck(double available, double cost, BistroBenchmarkData::RunJournal& journal)
+const Result* Search::FinalStageChallenger(bool extraOnly) const
 {
-    if (!_recheckGroup.front())
+    auto candidates = StageFinalists(extraOnly);
+    if (!_recheckGroup.front()) return RankPlacementFinalists(std::move(candidates));
+
+    const auto& control = WithExtraWindows(*_recheckGroup.front());
+    const auto count = control.CommonWindowFrameMs.size();
+    const auto complete = [count](const Result& sample) {
+        return sample.ExtraPlacementsConsumed && sample.ExtraWindowFrameMs.size() == count && !sample.ExtraIntervals.empty();
+    };
+    const auto comparable = [&](const Result& sample) {
+        return complete(sample) && ComparablePlacementWindows(sample, control, true);
+    };
+    if (!complete(control) || !comparable(WithExtraWindows(*_recheckGroup[1])) ||
+        !comparable(WithExtraWindows(*_recheckGroup[2])))
+        return RankPlacementFinalists(std::move(candidates));
+
+    // Rank the cohort with eight comparable windows together. Compare its representatives with
+    // the rest of the pool on the original four windows, retaining their updated FPS qualification.
+    const auto extendedControl = PlacementSampleWithEightWindows(control);
+    const auto threshold = Threshold[_profile];
+    std::array<std::vector<Result>, 2> cohorts;
+    const auto extended = std::remove_if(candidates.begin(), candidates.end(), [&](const Result* candidate) {
+        if (TransferControl(*candidate) != _recheckGroup.front()) return false;
+        const auto& sample = WithExtraWindows(*candidate);
+        if (!comparable(sample)) return false;
+        auto measured = PlacementSampleWithEightWindows(sample);
+        cohorts[GateFps(measured) >= threshold].push_back(std::move(measured));
+        return true;
+    });
+    candidates.erase(extended, candidates.end());
+
+    std::array<std::optional<Result>, 2> representatives;
+    for (size_t i = 0; i < cohorts.size(); ++i)
+    {
+        std::vector<const Result*> measured;
+        const Result* faster = nullptr;
+        for (const auto& result : cohorts[i])
+        {
+            measured.push_back(&result);
+            const auto rank = PlacementWindowRank(result, extendedControl);
+            if (std::get<0>(rank) && (!faster || rank > PlacementWindowRank(*faster, extendedControl))) faster = &result;
+        }
+        if (const auto* best = faster ? faster : SelectBest(measured, true))
+        {
+            auto& representative = representatives[i].emplace(*PlacementSample(best->Id));
+            representative.ThresholdFps = best->ThresholdFps;
+            candidates.push_back(&representative);
+        }
+    }
+    const auto* best = RankPlacementFinalists(std::move(candidates));
+    return best ? PlacementSample(best->Id) : nullptr;
+}
+
+std::optional<Trial> Search::NextPlacementRecheck(double available, double cost, double nextProbeCost,
+    BistroBenchmarkData::RunJournal& journal)
+{
+    auto group = _recheckGroup;
+    if (!group.front())
     {
         const auto* best = FinalStageChallenger(false);
         const auto* control = best ? TransferControl(*best) : nullptr;
-        if (!control || !std::get<0>(PlacementWindowRank(*best, *control))) return {};
+        if (!control) return {};
         const auto bestWins = WonWindows(best->CommonWindowFrameMs, control->CommonWindowFrameMs);
         const auto threshold = Threshold[_profile];
         const Result* second = nullptr;
@@ -993,19 +1057,18 @@ std::optional<Trial> Search::NextPlacementRecheck(double available, double cost,
                 second = candidate;
         }
         if (!second) return {};
-        _recheckGroup = {control, best, second};
+        group = {control, best, second};
     }
 
     const auto needsExtra = [&](const Result* result) {
         const auto& extended = WithExtraWindows(*result);
         return !extended.ExtraPlacementsConsumed || extended.ExtraWindowFrameMs.size() != result->CommonWindowFrameMs.size();
     };
-    if (available < cost * std::count_if(_recheckGroup.begin(), _recheckGroup.end(), needsExtra))
-    {
-        if (_recheckAttempts.empty()) _recheckGroup = {};
+    const auto required = cost * std::count_if(group.begin(), group.end(), needsExtra);
+    if (available < required || (!_recheckGroup.front() && nextProbeCost > 0 && available >= required + nextProbeCost))
         return {};
-    }
-    for (const auto* source : _recheckGroup)
+    _recheckGroup = group;
+    for (const auto* source : group)
     {
         if (!needsExtra(source)) continue;
         if (!_recheckAttempts.insert(source->Id).second) return {};
@@ -1233,7 +1296,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             auto extended = *source;
             extended.ExtraWindowFrameMs = result.ExtraWindowFrameMs;
             extended.ExtraIntervals = result.ExtraIntervals;
-            extended.ExtraActivity = result.ExtraActivity;
+            extended.ExtraEvidence = result.ExtraEvidence;
             extended.ExtraPlacementsConsumed = true;
             _rechecks.emplace(source->Id, std::move(extended));
         }
@@ -3060,8 +3123,8 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
         }
         const auto controlMs = MeanFrameMs(sample), movedMs = MeanFrameMs(result);
         std::string windows;
-        if (!sample.CommonWindowFrameMs.empty() &&
-            sample.CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size())
+        if (sample.CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size() &&
+            ComparablePlacementWindows(result, sample, false))
         {
             size_t faster = 0;
             for (size_t i = 0; i < sample.CommonWindowFrameMs.size(); ++i)

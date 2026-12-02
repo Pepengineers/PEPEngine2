@@ -266,6 +266,8 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
                     directional({from, to}, shapes[i]);
     for (auto& [path, samples] : _transferPaths)
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
+    if (Clock::now() >= deadline)
+        journal.Config("TransferCalibration.Coverage", "remaining paths or packet classes unmeasured: warmup budget exhausted");
     journal.Config("TransferCalibration.Seconds", RunJournal::Number(std::chrono::duration<double>(Clock::now() - start).count()));
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
     journal.Config("TransferCalibration.Bundle", "16 bytes/pixel packed representative of an AO or Post input bundle. Its throughput covers the size class; delivery time is for the calibration texture.");
@@ -1024,12 +1026,17 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
                 entireMixMatched |= complete;
                 const auto* isolatedFirst = nativeSample(a, firstPacket, firstStream.PacketBytes);
                 const auto* isolatedSecond = nativeSample(b, secondPacket, secondStream.PacketBytes);
+                // Compare equal work to the slower isolated stream. Small timing differences leave the path unproven.
+                const bool contention = capacity > 0 && isolatedFirst && isolatedSecond &&
+                    isolatedFirst->MBps > 0 && isolatedSecond->MBps > 0 &&
+                    (double(firstStream.PacketBytes) + secondStream.PacketBytes) / capacity > 1.05 * (std::max)(
+                        double(firstStream.PacketBytes) / isolatedFirst->MBps,
+                        double(secondStream.PacketBytes) / isolatedSecond->MBps);
                 if (complete && retainsTraffic && baseline == _transferAnchor->Settings && render == _transferAnchor->Render &&
                     anchorPresent == _transferAnchor->PresentOwner &&
                     baseFirst.MBps == occupiedFirst && baseSecond.MBps == occupiedSecond &&
                     firstStream.MBps >= occupiedFirst && secondStream.MBps >= occupiedSecond &&
-                    demand > occupied && isolatedFirst && isolatedSecond &&
-                    capacity < isolatedFirst->MBps + isolatedSecond->MBps &&
+                    demand > occupied && contention &&
                     occupied * (std::min)(fps, _transferAnchor->Fps) / fps >= capacity)
                 {
                     trial.SharedBandwidthSaturated = true;

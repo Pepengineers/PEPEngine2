@@ -293,6 +293,10 @@ private:
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
+    double PlacementStageMinimum(bool hasControl) const
+    {
+        return PlacementProbeAndFullReserve() + (hasControl ? 0 : PlacementProbeCost());
+    }
     static constexpr double SdkCheckCost = 2.;
 
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
