@@ -481,17 +481,11 @@ private:
     bool QualityComplete(const Result& result) const;
     auto QualityImageRank(const Result& result) const;
     bool QualityOutranks(const Result& full, const Result& sample) const;
-    using ShadowGroup = std::tuple<bool, bool, ImageMode, Size, Size, decltype(Config::Levels),
-        decltype(Result::Activity), Frequency, int, int>;
-    using ShadowMaxima = std::map<ShadowGroup, double>;
-    ShadowGroup ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold = true) const;
-    ShadowMaxima EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const;
-    std::optional<double> ShadowRank(const Result& result, bool shortWindow, std::optional<double> highest) const;
     const Result* SelectBest(const std::vector<const Result*>& candidates, bool shortWindow = false,
         bool preferDetail = false) const;
 
     bool Better(const Result& a, const Result& b, bool preferDetail = false, bool shortWindow = false,
-        const char** criterion = nullptr, const ShadowMaxima* maxima = nullptr) const;
+        const char** criterion = nullptr) const;
     static bool Dominates(const Result& a, const Result& b);
     const Result* Best(bool upscaled, bool remote) const;
 
@@ -620,12 +614,6 @@ private:
     std::set<Config> _scheduled;
     std::multimap<Config, Result> _short;
     std::vector<TransferObservation> _transfers;
-    struct ShadowCoverage
-    {
-        std::optional<double> Spread;
-        std::map<std::pair<Config, int>, std::pair<double, double>> Repeats;
-    };
-    std::map<ShadowGroup, ShadowCoverage> _shadowCoverage;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
     using FullAttempt = std::tuple<Config, Size, int>;

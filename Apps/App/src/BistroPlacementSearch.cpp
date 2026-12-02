@@ -153,10 +153,6 @@ void Search::LinkBaseline(const std::vector<ReferenceSeed>& references)
             !std::isfinite(reference.P95) || reference.P95 <= 0 ||
             std::any_of(reference.Levels.begin(), reference.Levels.end(), [](Level level) { return level < Off || level > Epic; }))
             continue;
-        if (reference.ShadowTexels && (!std::isfinite(*reference.ShadowTexels) || *reference.ShadowTexels < 0 ||
-            std::any_of(reference.SectionShadowTexels.begin(), reference.SectionShadowTexels.end(), [](double texels) {
-                return !std::isfinite(texels) || (texels < 0 && texels != -1);
-            }))) continue;
 
         Result result;
         result.Id = reference.TrialId;
@@ -166,8 +162,14 @@ void Search::LinkBaseline(const std::vector<ReferenceSeed>& references)
         result.Fps = reference.Fps;
         result.P95 = reference.P95;
         result.Activity = reference.Activity;
-        result.ShadowTexels = reference.ShadowTexels;
-        if (reference.ShadowTexels) result.SectionShadowTexels = reference.SectionShadowTexels;
+        if (reference.ShadowTexels && std::isfinite(*reference.ShadowTexels) && *reference.ShadowTexels >= 0 &&
+            std::all_of(reference.SectionShadowTexels.begin(), reference.SectionShadowTexels.end(), [](double texels) {
+                return std::isfinite(texels) && (texels >= 0 || texels == -1);
+            }))
+        {
+            result.ShadowTexels = reference.ShadowTexels;
+            result.SectionShadowTexels = reference.SectionShadowTexels;
+        }
         result.Valid = true;
         result.Settings.Provider = reference.Provider;
         result.Settings.Preset = reference.Preset;
@@ -423,14 +425,7 @@ Search::StageSelection Search::SelectStage() const
         selection.Transfer = SelectBest(transfers);
     }
     if (selection.Transfer)
-    {
-        if (_profile == Quality && ShadowGroupKey(*selection.Transfer, false) == ShadowGroupKey(*anchor, false))
-        {
-            const auto maxima = EligibleShadowMaxima(candidates, false);
-            Better(*selection.Transfer, *anchor, false, false, &selection.Criterion, &maxima);
-        }
-        else Better(*selection.Transfer, *anchor, false, false, &selection.Criterion);
-    }
+        Better(*selection.Transfer, *anchor, false, false, &selection.Criterion);
     return selection;
 }
 
@@ -1337,19 +1332,6 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             rejection == TrialFailure::ImageModeUnavailable))
         _unavailableModes.emplace(post, trial.Settings.Provider, trial.Settings.Preset);
 
-    if (_profile == Quality && result.Valid && !result.Reused && !result.MixedOwners && result.ShadowTexels)
-    {
-        const auto value = *result.ShadowTexels;
-        auto& group = _shadowCoverage[ShadowGroupKey(result, !trial.Full, false)];
-        auto [it, inserted] = group.Repeats.try_emplace({result.Settings, result.PresentOwner}, value, value);
-        if (!inserted)
-        {
-            auto& range = it->second;
-            range.first = std::min(range.first, value);
-            range.second = std::max(range.second, value);
-            group.Spread = std::max(group.Spread.value_or(0.), range.second - range.first);
-        }
-    }
     if (RemotePhase())
         for (size_t i = 0; i < trial.Settings.Owners.size(); ++i)
         {
@@ -1617,7 +1599,7 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
                 }
                 else
                 {
-                    journal.Config(prefix + "Comparison", "compare measured render size, technique levels and local-shadow coverage");
+                    journal.Config(prefix + "Comparison", "compare measured render size and technique levels");
                     changes(prefix + "ImprovedSetting", *reference, *remote, true);
                 }
             }
@@ -3351,7 +3333,7 @@ bool Search::HighMajority(const Config& config, const std::array<bool, std::size
 {
     size_t high = 0, medium = 0;
     for (size_t i = 0; i < active.size(); ++i)
-        if (i != LocalShadowQuality && active[i] && PerformanceScale(i))
+        if (active[i] && PerformanceScale(i))
         {
             high += config.Levels[i] >= High;
             medium += config.Levels[i] == Medium || config.Levels[i] == Low;
@@ -3377,8 +3359,6 @@ auto Search::QualityImageRank(const Result& result) const
         ++active;
         if (!PerformanceScale(i)) continue;
         const auto level = result.Settings.Levels[i];
-        // Adaptive local shadows are compared using rendered texel coverage, not the ceiling alone.
-        if (i == LocalShadowQuality) continue;
         allHigh &= level >= High;
         high += level >= High;
         medium += level >= Medium;
@@ -3399,65 +3379,15 @@ bool Search::QualityOutranks(const Result& full, const Result& sample) const
     return QualityImageRank(full) > QualityImageRank(sample);
 }
 
-Search::ShadowGroup Search::ShadowGroupKey(const Result& result, bool shortWindow, bool groupByThreshold) const
-{
-    const auto& settings = result.Settings;
-    const bool meetsThreshold = groupByThreshold && (shortWindow ? GateFps(result) : result.Fps) >= Threshold[_profile];
-    // Moving shadow pages between GPUs does not change the requested image quality.
-    return {shortWindow, meetsThreshold, settings.Mode(), result.Output, result.Render, settings.Levels, result.Activity,
-        settings.ProbeFrequency, settings.ProbeCapture, settings.ProbeDelivery};
-}
-
-Search::ShadowMaxima Search::EligibleShadowMaxima(const std::vector<const Result*>& candidates, bool shortWindow) const
-{
-    ShadowMaxima maxima;
-    if (_profile != Quality) return maxima;
-    for (const auto* result : candidates)
-        if (result->ShadowTexels)
-        {
-            const auto [it, inserted] = maxima.try_emplace(ShadowGroupKey(*result, shortWindow), *result->ShadowTexels);
-            if (!inserted) it->second = std::max(it->second, *result->ShadowTexels);
-        }
-    return maxima;
-}
-
-std::optional<double> Search::ShadowRank(const Result& result, bool shortWindow, std::optional<double> highest) const
-{
-    if (!highest) return result.ShadowTexels;
-    const auto observed = _shadowCoverage.find(ShadowGroupKey(result, shortWindow, false));
-    if (!result.ShadowTexels || observed == _shadowCoverage.end() || !observed->second.Spread ||
-        *highest - *result.ShadowTexels <= *observed->second.Spread)
-        return highest;
-    return result.ShadowTexels;
-}
-
 const Result* Search::SelectBest(const std::vector<const Result*>& candidates, bool shortWindow, bool preferDetail) const
 {
     const Result* best = nullptr;
-    if (_profile != Quality || candidates.size() < 2)
-    {
-        for (const auto* result : candidates)
-            if (!best || Better(*result, *best, preferDetail, shortWindow)) best = result;
-        return best;
-    }
-
-    const auto maxima = EligibleShadowMaxima(candidates, shortWindow);
-    std::map<ShadowGroup, const Result*> representatives;
     for (const auto* result : candidates)
-    {
-        const auto [it, inserted] = representatives.try_emplace(ShadowGroupKey(*result, shortWindow), result);
-        if (!inserted && Better(*result, *it->second, preferDetail, shortWindow, nullptr, &maxima))
-            it->second = result;
-    }
-    for (const auto* result : candidates)
-        if (representatives.at(ShadowGroupKey(*result, shortWindow)) == result &&
-            (!best || Better(*result, *best, preferDetail, shortWindow)))
-            best = result;
+        if (!best || Better(*result, *best, preferDetail, shortWindow)) best = result;
     return best;
 }
 
-bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow, const char** criterion,
-    const ShadowMaxima* maxima) const
+bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool shortWindow, const char** criterion) const
 {
     const auto decides = [criterion](bool preferred, const char* name)
     {
@@ -3489,16 +3419,8 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
     if (!meetsA && !preferDetail && fpsA != fpsB) return decides(fpsA > fpsB, "FPS below minimum");
     if (_profile == Quality)
     {
-        std::optional<double> highest;
-        const auto group = ShadowGroupKey(a, shortWindow);
-        if (group == ShadowGroupKey(b, shortWindow))
-        {
-            highest = std::max(a.ShadowTexels, b.ShadowTexels);
-            if (maxima)
-                if (const auto it = maxima->find(group); it != maxima->end()) highest = it->second;
-        }
         const auto rank = [&](const Result& result) {
-            return std::tuple{QualityImageRank(result), ShadowRank(result, shortWindow, highest), result.Fps, -result.P95};
+            return std::tuple{QualityImageRank(result), result.Fps, -result.P95};
         };
         const auto left = rank(a), right = rank(b);
         if (criterion)
@@ -3509,15 +3431,14 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
                 {"complete High composition", "active techniques", "all active techniques at High",
                  "internal resolution at High", "High technique count", "Medium technique count",
                  "internal resolution", "Epic technique count", "reflection probe level", "reflection probe frequency"}) :
-                RankCriterion(left, right, {"image quality", "local-shadow coverage", "FPS", "P95"});
+                RankCriterion(left, right, {"image quality", "FPS", "P95"});
         }
         return left > right;
     }
     const bool sameFamily = a.Settings.Mode() == b.Settings.Mode();
     const bool samePreset = a.Settings.Provider == b.Settings.Provider && a.Settings.Preset == b.Settings.Preset;
     if (meetsA && a.Output == b.Output && a.Render == b.Render && sameFamily &&
-        (samePreset || a.Settings.Mode() == ImageMode::NativeAA) &&
-        a.Settings.Levels[LocalShadowQuality] == b.Settings.Levels[LocalShadowQuality])
+        (samePreset || a.Settings.Mode() == ImageMode::NativeAA))
     {
         const auto comparable = [&](const Result& result) {
             auto levels = result.Settings.Levels;
@@ -3545,7 +3466,7 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
         for (size_t i = 0; i < r.Activity.size(); ++i)
         {
             if (level > Low && !PerformanceScale(i)) continue;
-            n += r.Activity[i] && (i == LocalShadowQuality ? level == Low : r.Settings.Levels[i] >= level);
+            n += r.Activity[i] && r.Settings.Levels[i] >= level;
         }
         return n;
     };
@@ -3559,12 +3480,12 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
             HighMajority(r.Settings, r.Activity);
         const auto pixels = uint64_t(r.Render.first) * r.Render.second;
         return std::tuple{resolutionFirst, resolutionFirst ? pixels : 0, high, count(r, Medium),
-            pixels, epic, r.ShadowTexels, r.Fps, -r.P95};
+            pixels, epic, r.Fps, -r.P95};
     };
     const auto left = rank(a), right = rank(b);
     if (criterion) *criterion = RankCriterion(left, right,
         {"High composition maintained", "internal resolution at High", "High technique count", "Medium technique count",
-         "internal resolution", "Epic technique count", "local-shadow coverage", "FPS", "P95"});
+         "internal resolution", "Epic technique count", "FPS", "P95"});
     return left > right;
 }
 
@@ -3573,15 +3494,12 @@ bool Search::Dominates(const Result& a, const Result& b)
     if (a.Settings.Provider != b.Settings.Provider || a.Settings.Preset != b.Settings.Preset ||
         a.Output.first < b.Output.first || a.Output.second < b.Output.second ||
         a.Render.first < b.Render.first || a.Render.second < b.Render.second ||
-        a.Settings.ProbeFrequency < b.Settings.ProbeFrequency ||
-        ((a.Activity[LocalShadowQuality] || b.Activity[LocalShadowQuality]) &&
-         (!a.ShadowTexels || !b.ShadowTexels || a.ShadowTexels < b.ShadowTexels)))
+        a.Settings.ProbeFrequency < b.Settings.ProbeFrequency)
         return false;
     // Keep layouts whose short-window results are indistinguishable within measurement noise.
     if (a.Fps <= b.Fps * 1.04) return false;
     for (size_t i = 0; i < a.Activity.size(); ++i)
     {
-        if (i == LocalShadowQuality) continue;
         const auto left = a.Activity[i] ? a.Settings.Levels[i] : Off;
         const auto right = b.Activity[i] ? b.Settings.Levels[i] : Off;
         if (left < right) return false;
