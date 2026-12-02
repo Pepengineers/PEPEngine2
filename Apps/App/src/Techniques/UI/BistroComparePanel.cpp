@@ -1995,9 +1995,10 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     const auto& multi = winner.Placements[1].Confirmed() || recordedWinner != "Multi-GPU"
         ? winner.Placements[1] : static_cast<const PlacementResult&>(winner);
     const auto& explanation = Value(winner.Fields, "Comparison");
-    PlacementComparison result{single, multi, Value(single.Fields, "Status"), Value(multi.Fields, "Status"), recordedWinner, {}};
     const bool hasSingle = single.Confirmed();
     const bool hasMulti = multi.Confirmed();
+    PlacementComparison result{single, multi, Value(single.Fields, "Status"), Value(multi.Fields, "Status"),
+        hasSingle && hasMulti ? recordedWinner : std::string{}, {}};
     if (!hasSingle)
     {
         result.SingleStatus = Value(winner.Fields, "Reason");
@@ -2015,8 +2016,6 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
         if (result.MultiStatus.empty()) result.MultiStatus = FailureReason;
         if (result.MultiStatus.empty()) result.MultiStatus = "No confirmed full-route result with work on an additional GPU.";
     }
-    if (result.Winner.empty() && hasSingle != hasMulti)
-        result.Winner = hasSingle ? PlacementComparison::SingleLabel : PlacementComparison::MultiLabel;
     const auto& baseline = Value(winner.Fields, "SameImageBaselinePassId");
     if (hasSingle && hasMulti && !baseline.empty() && baseline == Value(single.Fields, "PassId"))
         result.EqualQualityGain = Number(Value(winner.Fields, "SameImageFpsGainPct"));

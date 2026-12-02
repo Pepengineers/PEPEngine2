@@ -89,6 +89,7 @@ const char* ReasonText(TrialFailure reason)
     case TrialFailure::IncompleteCoverage: return "incomplete route coverage";
     case TrialFailure::UnexpectedCrossGpuWork: return "unexpected cross-GPU work";
     case TrialFailure::NoRenderedSamples: return "no rendered samples";
+    case TrialFailure::MemoryBudget: return "skipped: estimated GPU memory budget";
     case TrialFailure::ReflectionDeadlineMissed: return "reflection face deadline missed";
     case TrialFailure::RemotePublicationStalled: return "remote publication did not become ready";
     case TrialFailure::SdkBudget: return "time reserved for reference FPS probe and full route";
@@ -735,7 +736,8 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
     {
         if (!_scheduled.insert(settings).second) return {};
         auto trial = Make(settings, alternative ? "measure fallback SDK on the inherited Native layout" :
-            "measure inherited Native layout on common windows", false);
+            settings == config ? "measure inherited Native layout on common windows" :
+            "measure inherited Native layout at Native technique levels on common windows", false);
         trial.InheritedPlacement = trial.RequireLive = true;
         trial.PostComparison = alternative;
         trial.SourceTrial = native.Id;
@@ -750,7 +752,13 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
     };
     const bool unavailable = _unavailableModes.count({owner, config.Provider, config.Preset});
     if (!unavailable && !_scheduled.count(config) && (!_extraPlacement || CanContinueWithExtra(config)))
-        return canProbe ? probe(config) : std::nullopt;
+    {
+        if (!canProbe) return {};
+        if (_profile == Quality && native.Render != _stageAnchor->Render)
+            if (const auto lighter = AtNativeLevels(config, native.Settings))
+                if (auto trial = probe(*lighter)) return trial;
+        return probe(config);
+    }
 
     std::vector<const Result*> inherited;
     for (const auto& [settings, result] : _short)
@@ -793,12 +801,15 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
 
     _tuningImage = false;
     _inheritedLayout.reset();
-    const bool adopted = best != nullptr;
-    if (best)
+    if (best && best->Settings.Levels == _stageAnchor->Settings.Levels &&
+        best->Settings.ProbeFrequency == _stageAnchor->Settings.ProbeFrequency)
     {
         _transferAnchor = *best;
         journal.Config("PlacementDecision", "refine measured Native layout on Upscaled trial " + std::to_string(best->Id));
     }
+    else if (best)
+        journal.Config("PlacementDecision", "refine Native technique levels from trial " + std::to_string(best->Id) +
+            " and test independent Upscaled placements");
     else
     {
         journal.Config("PlacementDecision",
@@ -806,8 +817,60 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
     }
     _inheritedImageReference.reset();
     SeedRemotePhase(journal);
-    if (adopted) Expand(*_transferAnchor, journal);
+    if (best) Expand(*best, journal);
     return {};
+}
+
+std::optional<Config> Search::AtNativeLevels(const Config& config, const Config& native) const
+{
+    if (std::equal(config.Levels.begin(), config.Levels.end(), native.Levels.begin(), std::less_equal<>{}) &&
+        config.ProbeFrequency <= native.ProbeFrequency) return {};
+    auto lighter = config;
+    lighter.Levels = native.Levels;
+    lighter.ProbeFrequency = native.ProbeFrequency;
+    lighter.ProbeCapture = native.ProbeCapture;
+    lighter = Canonical(std::move(lighter));
+    if (lighter.Owners != config.Owners || lighter == config) return {};
+    return lighter;
+}
+
+void Search::RecoverUpscaledPlacement(const Trial& trial, const Result& result, TrialFailure rejection)
+{
+    if (_retryAfterNativeLevels && _retryAfterNativeLevels->first == trial.Id)
+    {
+        auto original = std::move(_retryAfterNativeLevels->second);
+        _retryAfterNativeLevels.reset();
+        if (!result.Valid || !result.Remote || result.Reused || result.MixedOwners || !result.CommonPlacementsConsumed ||
+            !(result.Settings == trial.Settings)) return;
+
+        // The smaller render targets are resident now. Retry this exact preset once from the measured layout.
+        _failedProbes.erase(original);
+        _nextMemoryProbe = Make(original, "retry original quality after measuring Native technique levels", false);
+        _nextMemoryProbe->SourceTrial = result.Id;
+        _nextMemoryProbe->SourcePass = result.PassId;
+        _nextMemoryProbe->ExpectedRender = result.Render;
+        _nextMemoryProbe->ExpectedPresentOwner = result.PresentOwner;
+    }
+    else
+    {
+        if (result.Valid || result.PassId || rejection != TrialFailure::MemoryBudget || !_stageAnchor ||
+            trial.Settings.Levels != _stageAnchor->Settings.Levels ||
+            std::none_of(trial.Settings.Owners.begin(), trial.Settings.Owners.end(), [](int owner) { return owner >= 0; })) return;
+        const auto* native = ModeLeader(false);
+        if (!native) return;
+        const auto lighter = AtNativeLevels(trial.Settings, native->Settings);
+        if (!lighter || _short.count(*lighter) || _dispatched.count(*lighter) || _failedProbes.count(*lighter)) return;
+
+        _scheduled.insert(*lighter);
+        _nextMemoryProbe = Make(*lighter, "try Native technique levels after memory rejection of trial " + std::to_string(trial.Id), false);
+        _nextMemoryProbe->SourceTrial = native->Id;
+        _nextMemoryProbe->SourcePass = native->PassId;
+        _nextMemoryProbe->ExpectedRender = trial.ExpectedRender;
+        _nextMemoryProbe->ExpectedPresentOwner = trial.ExpectedPresentOwner;
+        _retryAfterNativeLevels.emplace(_nextMemoryProbe->Id, trial.Settings);
+    }
+    _nextMemoryProbe->RequireLive = true;
+    EstimateTransfers(*_nextMemoryProbe);
 }
 
 std::optional<Trial> Search::ProbeInheritedChallenger(bool canCompare, const Result*& best)
@@ -865,6 +928,17 @@ std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal
     {
         if (auto trial = ProbeInheritedPlacement(journal, canInspect, canProbe, canCompare)) return trial;
         if (_inheritedLayout) return {};
+    }
+    if (canProbe && _nextMemoryProbe)
+    {
+        auto trial = std::exchange(_nextMemoryProbe, {});
+        if (PreservesStageAssignments(trial->Settings) && (!_extraPlacement || CanContinueWithExtra(trial->Settings)) &&
+            !SkipSaturatedTransfer(*trial, journal))
+        {
+            _dispatched.insert(trial->Settings);
+            return trial;
+        }
+        _retryAfterNativeLevels.reset();
     }
     if (_transferAnchor->Settings.Owners[Post] < 0 && _nextPlacementImagePeer < _adapters.size() && !_extraPlacement)
     {
@@ -1461,6 +1535,9 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             _fullSettings.insert(trial.Settings);
         return;
     }
+    // SDK discovery has its own sequence and comparisons. Recover regular placements and the initial inherited layout.
+    if (_profile == Quality && RemoteUpscaled() && !_tuningImage && !trial.PostComparison)
+        RecoverUpscaledPlacement(trial, result, rejection);
     const bool imageTuning = _tuningImage;
     if (trial.InheritedPlacement && (rejection == TrialFailure::PostAdapterUnavailable || rejection == TrialFailure::ImageModeUnavailable ||
         rejection == TrialFailure::ReconstructionFailed || rejection == TrialFailure::NoReconstructionFrame))
@@ -1600,8 +1677,6 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
             }
             ReportResult(journal, prefix + "SingleGPU.", reference);
             ReportResult(journal, prefix + "MultiGPU.", remote);
-            if (reference && !remote)
-                journal.Config(prefix + "Winner", "Single GPU");
             if (!reference || !remote)
                 journal.Config(prefix + "Comparison", !reference ?
                     "no confirmed Single GPU route in this run for this image mode" :
@@ -1673,6 +1748,8 @@ void Search::ClearProbeState()
     _scheduled.clear();
     _dispatched.clear();
     _failedProbes.clear();
+    _nextMemoryProbe.reset();
+    _retryAfterNativeLevels.reset();
     _proposals.clear();
     _transfers.clear();
 }
@@ -3264,7 +3341,10 @@ void Search::Expand(const Result& result, BistroBenchmarkData::RunJournal& journ
             minimum.ProbeFrequency = (std::min)(minimum.ProbeFrequency, _minimum.ProbeFrequency);
             minimum = Canonical(std::move(minimum));
             if (!(minimum == config))
-                enqueue(minimum, "measure minimum active levels at minimum internal size", true);
+            {
+                if (CanCompeteWithQualityAnchor(result, minimum))
+                    enqueue(minimum, "measure minimum active levels at minimum internal size", true);
+            }
             else
             {
                 WriteRemovalEvidence(result, journal);
@@ -3273,7 +3353,7 @@ void Search::Expand(const Result& result, BistroBenchmarkData::RunJournal& journ
                     {
                         next = config;
                         next.Levels[i] = Off;
-                        enqueue(next, "effect removal at measured minimum", true);
+                        if (CanCompeteWithQualityAnchor(result, next)) enqueue(next, "effect removal at measured minimum", true);
                     }
             }
         }
@@ -3373,6 +3453,27 @@ bool Search::QualityComplete(const Result& result) const
     for (size_t i = 0; i < available.size(); ++i)
         if (available[i] && !result.Activity[i]) return false;
     return true;
+}
+
+bool Search::CanCompeteWithQualityAnchor(const Result& parent, const Config& config) const
+{
+    if (_profile != Quality || !_stageAnchor || _stageAnchor->Fps < Threshold[Quality]) return true;
+    const auto& anchor = *_stageAnchor;
+    const auto& base = anchor.Settings;
+    if (parent.Output != anchor.Output || parent.Render != anchor.Render ||
+        config.Provider != base.Provider || config.Preset != base.Preset || config.Owners[Post] != base.Owners[Post] ||
+        (config.Levels == base.Levels && config.ProbeFrequency == base.ProbeFrequency)) return true;
+
+    // Let every enabled technique contribute and tie frame timings: an equal image can still win on FPS.
+    Result bestCase;
+    bestCase.Settings = Canonical(config);
+    bestCase.Render = anchor.Render;
+    bestCase.Output = anchor.Output;
+    bestCase.Fps = anchor.Fps;
+    bestCase.P95 = anchor.P95;
+    for (size_t i = 0; i < config.Levels.size(); ++i)
+        bestCase.Activity[i] = bestCase.Settings.Levels[i] != Off;
+    return !Better(anchor, bestCase);
 }
 
 auto Search::QualityImageRank(const Result& result) const

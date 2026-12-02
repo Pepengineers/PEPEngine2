@@ -87,6 +87,10 @@ class BistroRenderPipeline final : public IRenderPipeline
 	bool BenchmarkCloudsActive() const { return _environment->BenchmarkCloudsOwner() != BistroRender::Invalid; }
 	const auto& BenchmarkProbeFrame() const { return _lighting->BenchmarkProbeFrame(); }
 	void ResetBenchmarkProbeCaptures() { _lighting->ResetBenchmarkProbeCaptures(); }
+	bool RetireBenchmarkSunAtlases(UINT requestedResolution)
+	{
+		return _lighting && _executor && _lighting->RetireBenchmarkSunAtlases(*_executor, requestedResolution);
+	}
 	BistroRender::CompletionToken BenchmarkFrameFence() const { return _executor->Completions().back(); }
 	bool BenchmarkPublicationsReady() const
 	{

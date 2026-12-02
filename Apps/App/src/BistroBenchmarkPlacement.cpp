@@ -245,6 +245,9 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     TrialField("RequestedLocalShadowCeiling", std::to_string(shadowCeiling));
     if (!_manualPlacement)
     {
+        if (!first)
+            pipeline.RetireBenchmarkSunAtlases(_placementSearch.QualityValue(BistroPlacement::SunShadowQuality,
+                _trial.Settings.Levels[BistroPlacement::SunShadowQuality]));
         if (_trial.Comparison)
         {
             TrialField("ReconstructionComparison", std::to_string(_trial.Comparison));

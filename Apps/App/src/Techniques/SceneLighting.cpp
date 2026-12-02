@@ -277,6 +277,28 @@ LocalShadowTileCopy& SceneLighting::MainShadowTileCopy()
 	return *_localShadowTileCopy;
 }
 
+bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution)
+{
+	bool retired = false;
+	for (size_t i = 0; i < _sunShadows->_slots.size(); ++i)
+	{
+		auto& slot = _sunShadows->_slots[i];
+		if (!slot.Atlas.IsInitialized() || slot.Resolution <= requestedResolution) continue;
+		if (!retired)
+		{
+			primary.Drain();
+			++_sunPlacementEpoch;
+			_latestSunShadows = {};
+			retired = true;
+		}
+		_frames[i].LatestSunAtlas.Reset();
+		_frames[i].SunShadowOrders.fill(0);
+		// Keep the descriptors valid until the next frame builds the admitted (or previous) resolution.
+		_sunShadows->PrepareAtlas(slot, 0);
+	}
+	return retired;
+}
+
 void SceneLighting::Reset()
 {
 	_pendingReset = true;
