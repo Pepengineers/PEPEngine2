@@ -133,15 +133,17 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, _output.first, _output.second, 1, 1),
         CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, _output.first, _output.second, 1, 1)};
     using Stream = BistroRender::QueueSubmission::TransferStream;
-    const auto measure = [&](const std::string& label, const Stream& first, const Stream* second)
+    std::ostringstream unmeasuredCopy, unmeasuredNative, unmeasuredJoint;
+    const auto measure = [&](const std::string& label, const Stream& first, const Stream* second, std::ostringstream& unmeasured)
         -> std::optional<BistroRender::QueueSubmission::TransferSample>
     {
-        const auto prefix = "TransferCalibration." + label + " / ";
         if (Clock::now() >= deadline)
         {
-            journal.Config(prefix + "Status", "unavailable: first warmup time budget expired");
+            if (unmeasured.tellp() > 0) unmeasured << " | ";
+            unmeasured << label;
             return {};
         }
+        const auto prefix = "TransferCalibration." + label + " / ";
         const auto unavailable = [&](const std::string& reason) {
             journal.Config(prefix + "Status", "unavailable: " + reason);
             submissions.CheckHealth();
@@ -210,21 +212,22 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     const auto streamName = [&](const NativeStream& stream) { return PathName(stream.Path, _adapters) + " " + stream.Name; };
     const auto directional = [&](TransferPath path, const D3D12_RESOURCE_DESC& shape) {
         const auto [from, to] = path;
+        const auto format = shape.Format == DXGI_FORMAT_R32_FLOAT ? " R32_FLOAT" :
+            shape.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? " R16G16B16A16_FLOAT" : " R32G32B32A32_FLOAT bundle";
         const auto label = PathName(path, _adapters) + " / " +
-            std::to_string(shape.Width) + "x" + std::to_string(shape.Height) +
-            (shape.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? " bundle" : "");
+            std::to_string(shape.Width) + "x" + std::to_string(shape.Height) + format;
         const Stream stream{device(from), device(to), Queue::Copy, Queue::Copy, {shape}};
-        if (const auto sample = measure(label, stream, nullptr))
+        if (const auto sample = measure(label, stream, nullptr, unmeasuredCopy))
             _transferPaths[path].push_back({sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
     };
     const auto nativeDirectional = [&](const std::vector<NativeStream>& streams) {
         for (const auto& stream : streams)
-            if (const auto sample = measure(streamName(stream) + " / native", stream.Request, nullptr))
+            if (const auto sample = measure(streamName(stream) + " / native", stream.Request, nullptr, unmeasuredNative))
                 _nativeTransferPaths.emplace(std::pair{stream.Path, stream.Kind},
                     TransferSample{sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
     };
     std::vector<std::vector<NativeStream>> peerStreams;
-    for (size_t i = 1; i < gpu.size() && Clock::now() < deadline; ++i)
+    for (size_t i = 1; i < gpu.size(); ++i)
     {
         directional({-1, gpu[i]}, shapes[mediumShapeIndex]);
         directional({gpu[i], -1}, shapes[mediumShapeIndex]);
@@ -242,32 +245,39 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         return stream.From == 0 ? stream.Export : stream.Import;
     };
     if (_calibratedAsyncQueues)
-        for (size_t i = 0; i < peerStreams.size() && Clock::now() < deadline; ++i)
-            for (size_t j = i + 1; j < peerStreams.size() && Clock::now() < deadline; ++j)
+        for (size_t i = 0; i < peerStreams.size(); ++i)
+            for (size_t j = i + 1; j < peerStreams.size(); ++j)
                 for (const auto& first : peerStreams[i])
                     for (const auto& second : peerStreams[j])
                     {
-                        if (Clock::now() >= deadline || aoStream(first.Kind) == aoStream(second.Kind)) continue;
+                        if (aoStream(first.Kind) == aoStream(second.Kind)) continue;
                         const auto label = streamName(first) + " + " + streamName(second);
                         if (primaryQueue(first.Request) == primaryQueue(second.Request))
                         {
                             journal.Config("TransferCalibration." + label + " / Status", "uncovered: shared GPU0 queue");
                             continue;
                         }
-                        if (const auto sample = measure(label, first.Request, &second.Request))
+                        if (const auto sample = measure(label, first.Request, &second.Request, unmeasuredJoint))
                             _jointTransfers.emplace(std::tuple{first.Path, second.Path, first.Kind, second.Kind},
                                 JointSample{sample->Bytes, sample->TotalMBps});
                     }
 
-    for (size_t i = 0; i < shapes.size() && Clock::now() < deadline; ++i)
+    for (size_t i = 0; i < shapes.size(); ++i)
         for (int from : gpu)
             for (int to : gpu)
-                if (Clock::now() < deadline && from != to && (i != mediumShapeIndex || (from >= 0 && to >= 0)))
+                if (from != to && (i != mediumShapeIndex || (from >= 0 && to >= 0)))
                     directional({from, to}, shapes[i]);
     for (auto& [path, samples] : _transferPaths)
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
     if (Clock::now() >= deadline)
         journal.Config("TransferCalibration.Coverage", "remaining paths or packet classes unmeasured: warmup budget exhausted");
+    const auto reportUnmeasured = [&](const char* category, const std::ostringstream& paths) {
+        const auto labels = paths.str();
+        if (!labels.empty()) journal.Config("TransferCalibration.Unmeasured." + std::string(category), labels);
+    };
+    reportUnmeasured("Copy", unmeasuredCopy);
+    reportUnmeasured("Native", unmeasuredNative);
+    reportUnmeasured("Joint", unmeasuredJoint);
     journal.Config("TransferCalibration.Seconds", RunJournal::Number(std::chrono::duration<double>(Clock::now() - start).count()));
     journal.Config("TransferCalibration.Units", "payload MB = 1,000,000 bytes, source release to completed destination import");
     journal.Config("TransferCalibration.Bundle", "16 bytes/pixel packed representative of an AO or Post input bundle. Its throughput covers the size class; delivery time is for the calibration texture.");

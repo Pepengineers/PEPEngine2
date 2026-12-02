@@ -1,4 +1,5 @@
 #include "BistroBenchmark.h"
+#include "BistroPlacementMetrics.h"
 #include "Engine.Core/Logging/Logger.h"
 #include <iomanip>
 #include <sstream>
@@ -262,11 +263,25 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
         intervals.insert(intervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
         auto& sample = evidence.emplace_back(BistroPlacement::Result::WindowEvidence{_window.Id, w.Activity});
         const auto& placements = _placementSearch.Candidates();
+        sample.Roles.resize(placements.size());
         for (size_t i = 0; i < placements.size(); ++i)
         {
+            const auto& role = placements[i].Owner;
             const bool consumed = PlacementPublicationConsumed(w, i);
-            sample.ActiveRoles.push_back(w.ActiveOwners.count(placements[i].Owner) != 0);
-            sample.ConsumedRemoteRoles.push_back(_trial.Settings.Owners[i] >= 0 && consumed);
+            auto& observed = sample.Roles[i];
+            observed.Active = w.ActiveOwners.count(role) != 0;
+            observed.ConsumedRemote = _trial.Settings.Owners[i] >= 0 && consumed;
+            for (const auto& entry : w.Simulations)
+            {
+                const auto& [source, owner, lane] = entry.first;
+                if (source == role) observed.SimulationLanes.emplace_back(owner, lane);
+            }
+            for (const auto& publication : w.Publications)
+            {
+                if (publication.Role != role && BistroPlacement::PublicationRole(publication.Role) != role) continue;
+                observed.Publications.emplace(publication.Owner, BistroPlacement::OperationId(publication.Role),
+                    BistroPlacement::OperationId(publication.Consumer));
+            }
             if (extra && consumed) _extraPlacementsSeen[i] = true;
         }
     }

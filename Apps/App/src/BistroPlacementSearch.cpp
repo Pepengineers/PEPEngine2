@@ -784,11 +784,11 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
 
     _tuningImage = false;
     _inheritedLayout.reset();
+    const bool adopted = best != nullptr;
     if (best)
     {
         _transferAnchor = *best;
         journal.Config("PlacementDecision", "refine measured Native layout on Upscaled trial " + std::to_string(best->Id));
-        Expand(*best, journal);
     }
     else
     {
@@ -797,6 +797,7 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
     }
     _inheritedImageReference.reset();
     SeedRemotePhase(journal);
+    if (adopted) Expand(*_transferAnchor, journal);
     return {};
 }
 
@@ -899,14 +900,18 @@ bool ComparablePlacementWindows(const Result& sample, const Result& control, boo
     {
         const auto& a = samples[i];
         const auto& b = controls[i];
-        if (a.Index != b.Index || a.Activity != b.Activity || a.ActiveRoles != b.ActiveRoles) return false;
-        for (size_t role = 0; role < a.ActiveRoles.size(); ++role)
+        if (a.Index != b.Index || a.Activity != b.Activity || a.Roles.size() != b.Roles.size()) return false;
+        for (size_t role = 0; role < a.Roles.size(); ++role)
         {
+            const auto& x = a.Roles[role];
+            const auto& y = b.Roles[role];
+            if (x.Active != y.Active) return false;
             if (sample.Settings.Owners[role] == control.Settings.Owners[role])
             {
-                if (a.ConsumedRemoteRoles[role] != b.ConsumedRemoteRoles[role]) return false;
+                if (x.ConsumedRemote != y.ConsumedRemote || x.SimulationLanes != y.SimulationLanes ||
+                    x.Publications != y.Publications) return false;
             }
-            else if (a.ActiveRoles[role] && !a.ConsumedRemoteRoles[role]) return false;
+            else if (x.Active && !x.ConsumedRemote) return false;
         }
     }
     return true;
@@ -1040,6 +1045,7 @@ std::optional<Trial> Search::NextPlacementRecheck(double available, double cost,
     auto group = _recheckGroup;
     if (!group.front())
     {
+        if (available < 0) return {};
         const auto* best = FinalStageChallenger(false);
         const auto* control = best ? TransferControl(*best) : nullptr;
         if (!control) return {};
@@ -1062,16 +1068,30 @@ std::optional<Trial> Search::NextPlacementRecheck(double available, double cost,
 
     const auto needsExtra = [&](const Result* result) {
         const auto& extended = WithExtraWindows(*result);
-        return !extended.ExtraPlacementsConsumed || extended.ExtraWindowFrameMs.size() != result->CommonWindowFrameMs.size();
+        const auto count = result->CommonWindowFrameMs.size();
+        return !extended.ExtraPlacementsConsumed || extended.ExtraWindowFrameMs.size() != count ||
+            extended.ExtraEvidence.size() != count || extended.ExtraIntervals.empty();
     };
-    const auto required = cost * std::count_if(group.begin(), group.end(), needsExtra);
-    if (available < required || (!_recheckGroup.front() && nextProbeCost > 0 && available >= required + nextProbeCost))
+    const auto* control = group.front();
+    const auto incompatible = !needsExtra(control) && std::any_of(group.begin() + 1, group.end(), [&](const Result* source) {
+        return !needsExtra(source) && !ComparablePlacementWindows(WithExtraWindows(*source), WithExtraWindows(*control), true);
+    });
+    const auto failed = std::any_of(group.begin(), group.end(), [&](const Result* source) {
+        return needsExtra(source) && _recheckAttempts.count(source->Id);
+    });
+    const auto missing = std::count_if(group.begin(), group.end(), needsExtra);
+    const auto required = cost * missing;
+    if (incompatible || failed || (missing && available < required))
+    {
+        _recheckGroup = {};
         return {};
+    }
+    if (!_recheckGroup.front() && nextProbeCost > 0 && available >= required + nextProbeCost) return {};
     _recheckGroup = group;
     for (const auto* source : group)
     {
         if (!needsExtra(source)) continue;
-        if (!_recheckAttempts.insert(source->Id).second) return {};
+        _recheckAttempts.insert(source->Id);
         auto trial = Make(source->Settings, "measure additional common windows for trial " + std::to_string(source->Id), false);
         trial.PlacementRecheck = trial.RequireLive = true;
         trial.SourceTrial = source->Id;
@@ -1300,7 +1320,11 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             extended.ExtraPlacementsConsumed = true;
             _rechecks.emplace(source->Id, std::move(extended));
         }
-        else journal.TrialField(trial.Id, "ComparisonEligibility", "additional windows did not reproduce the selected route and placement");
+        else
+        {
+            _recheckGroup = {};
+            journal.TrialField(trial.Id, "ComparisonEligibility", "additional windows did not reproduce the selected route and placement");
+        }
         return;
     }
     const auto post = trial.Settings.Owners[Post];
@@ -3113,7 +3137,8 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
         if (result.PresentOwner != sample.PresentOwner && result.Settings.Owners[Post] == sample.Settings.Owners[Post]) return false;
 
         auto roles = TransferredRoles(sample.Settings, config);
-        if (roles.empty()) return false;
+        if (roles.empty() || sample.CommonWindowFrameMs.size() != result.CommonWindowFrameMs.size() ||
+            !ComparablePlacementWindows(result, sample, false)) return false;
         const auto peer = config.Owners[roles.front()];
         std::string work;
         for (const auto role : roles)
@@ -3122,20 +3147,12 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
             work += _placements[role].Owner;
         }
         const auto controlMs = MeanFrameMs(sample), movedMs = MeanFrameMs(result);
-        std::string windows;
-        if (sample.CommonWindowFrameMs.size() == result.CommonWindowFrameMs.size() &&
-            ComparablePlacementWindows(result, sample, false))
-        {
-            size_t faster = 0;
-            for (size_t i = 0; i < sample.CommonWindowFrameMs.size(); ++i)
-                faster += result.CommonWindowFrameMs[i] < sample.CommonWindowFrameMs[i];
-            windows = " / faster in " + std::to_string(faster) + " of " +
-                std::to_string(sample.CommonWindowFrameMs.size()) + " windows";
-        }
+        const auto faster = WonWindows(result.CommonWindowFrameMs, sample.CommonWindowFrameMs);
         using Journal = BistroBenchmarkData::RunJournal;
         journal.TrialField(trial.Id, "MatchedTransfer", work + " @ GPU " + std::to_string(peer) +
             " / common windows vs trial " + std::to_string(sample.Id) + " / mean frame savings ms " +
-            Journal::Number(controlMs - movedMs) + windows);
+            Journal::Number(controlMs - movedMs) + " / faster in " + std::to_string(faster) + " of " +
+            std::to_string(sample.CommonWindowFrameMs.size()) + " windows");
         if (!sample.Reused && !result.Reused)
             _transfers.push_back({std::move(roles), sample.Settings, config, peer,
                 result.Id, sample.Id, controlMs, movedMs});

@@ -429,6 +429,7 @@ private:
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     double _remoteModeBudget = 0, _remoteBudget = 0;
     double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
+    double _nativeStageExtraBudget = 0;
     double _comparisonBudgetPerGpu = 0, _maxProbeSeconds = 0;
     struct ComparisonBudget
     {

@@ -4,6 +4,12 @@
 
 namespace BistroPlacement
 {
+    inline std::string_view OperationId(std::string_view packet)
+    {
+        constexpr std::string_view GrassInteraction = "grass interaction version ";
+        return packet.substr(0, GrassInteraction.size()) == GrassInteraction ? "grass interaction" : packet;
+    }
+
     inline std::string_view PublicationRole(std::string_view packet)
     {
         const auto has = [&](std::string_view text) { return packet.find(text) != std::string_view::npos; };

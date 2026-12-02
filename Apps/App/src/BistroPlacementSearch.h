@@ -189,7 +189,13 @@ struct Result
     {
         size_t Index;
         std::array<bool, std::size(Techniques)> Activity;
-        std::vector<bool> ActiveRoles, ConsumedRemoteRoles;
+        struct Role
+        {
+            bool Active = false, ConsumedRemote = false;
+            std::vector<std::pair<BistroRender::Id, size_t>> SimulationLanes;
+            std::set<std::tuple<BistroRender::Id, std::string, std::string>> Publications;
+        };
+        std::vector<Role> Roles;
     };
     std::vector<WindowEvidence> CommonEvidence, ExtraEvidence;
     bool Reused = false;

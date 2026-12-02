@@ -8,15 +8,6 @@
 #include <numeric>
 #include <sstream>
 
-namespace
-{
-std::string_view OperationId(std::string_view packet)
-{
-    constexpr std::string_view GrassInteraction = "grass interaction version ";
-    return packet.substr(0, GrassInteraction.size()) == GrassInteraction ? "grass interaction" : packet;
-}
-}
-
 void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const RenderModule& render,
     BistroRenderPipeline& pipeline, const std::vector<int>& adapters, bool manual)
 {
@@ -360,7 +351,7 @@ BistroBenchmark::ScheduleEvidence& BistroBenchmark::ObserveSchedule(const Bistro
     {
         if (_stage == Stage::Placement)
         {
-            _legMeasurements.Passes.emplace(OperationId(packet.Name));
+            _legMeasurements.Passes.emplace(BistroPlacement::OperationId(packet.Name));
             match(packet.Name);
         }
         else if (const int group = QueueGroup(packet.Name); group >= 0)
@@ -1205,7 +1196,10 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
         if (_placementPhase == SearchPhase::RemoteNative)
         {
             const auto minimum = PlacementStageMinimum(_placementSearch.HasStageControl());
-            budget = std::min(budget, std::max(minimum, budget / (_placementStages.size() - _placementStage)));
+            const auto remainingStages = _placementStages.size() - _placementStage;
+            budget = std::min(budget, std::max(minimum, budget / remainingStages));
+            const auto extra = AvailablePlacementExtra();
+            _nativeStageExtraBudget = std::min(extra, std::max(minimum - budget, extra / remainingStages));
         }
         if (_placementPhase == SearchPhase::LocalNative)
             budget = std::min(available, std::max(budget, Seconds(_phaseStarted, now) + PlacementFullReserve()));
@@ -1269,10 +1263,10 @@ bool BistroBenchmark::TryUsePlacementExtra(Clock::time_point now, double require
     }
     auto extra = AvailablePlacementExtra();
     if (_placementPhase == SearchPhase::RemoteNative)
-        extra /= _placementStages.size() - _placementStage;
+        extra = std::min(extra, _nativeStageExtraBudget);
     const auto extraEnd = std::min(_placementDeadline, baseEnd + std::chrono::ceil<Clock::duration>(
         std::chrono::duration<double>(extra)));
-    if (extraEnd <= baseEnd || extraEnd <= _phaseDeadline || Seconds(now, extraEnd) <= required) return false;
+    if (extraEnd <= baseEnd || extraEnd <= _phaseDeadline || Seconds(now, extraEnd) < required) return false;
 
     _phaseExtraStart = baseEnd;
     _phaseDeadline = extraEnd;
@@ -1367,8 +1361,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         const auto recheckCost = PlacementSupplementalCost();
         const auto recheck = [&](double nextProbeCost) {
             const auto available = Seconds(Clock::now(), baseEnd) - fullReserve;
-            return available >= 0 ? _placementSearch.NextPlacementRecheck(available, recheckCost, nextProbeCost, _journal) :
-                std::nullopt;
+            return _placementSearch.NextPlacementRecheck(available, recheckCost, nextProbeCost, _journal);
         };
         if (!_placementSearch.SingleTransfersPending())
             if (auto trial = recheck(PlacementProbeCost()))
