@@ -410,6 +410,13 @@ void BistroBenchmark::ObservePlacement(BistroRenderPipeline& pipeline)
             break;
         }
     }
+    const auto& shadowUpdates = pipeline.BenchmarkShadowUpdates();
+    for (const auto& [page, owner] : shadowUpdates.LocalPages)
+        observe("Local shadow page " + std::to_string(page), owner, "local shadow atlas");
+    UINT remainingCascades = shadowUpdates.SunCascades;
+    for (UINT cascade = 0; remainingCascades; ++cascade, remainingCascades >>= 1)
+        if (remainingCascades & 1u)
+            observe("SunShadowAdapter", shadowUpdates.SunOwner, "sun cascade " + std::to_string(cascade));
     const auto [post, hud] = _framePlacement.PostPublication;
     if (measurements.PostPublication != std::make_pair(post, hud))
     {

@@ -71,6 +71,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 	bool HasRemoteCloudPicture() const { return _cloudPicture->IsRemote(); }
 	struct FrameLink { BistroRender::Id Owner, Import; };
 	const auto& BenchmarkLinks() const { return _benchmarkLinks; }
+	const auto& BenchmarkShadowUpdates() const { return _benchmarkShadowUpdates; }
 	struct PacketRoles { bool AO = false, LightGrid = false, Particles = false, Water = false, Wind = false; };
 	using Owners = std::vector<std::pair<std::string, BistroRender::Id>>;
 	struct FramePlacement
@@ -137,6 +138,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 	void RefreshPostBindings();
 	bool _observePlacement = false;
 	std::vector<FrameLink> _benchmarkLinks;
+	BistroRender::SceneLighting::ShadowUpdates _benchmarkShadowUpdates;
 	std::vector<BistroRender::SimulationPublication> _benchmarkSimulations;
 	SkySource _benchmarkSky = SkySource::Off;
 	RenderPipelineBindings _bindings;

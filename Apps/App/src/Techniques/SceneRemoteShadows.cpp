@@ -67,6 +67,7 @@ struct SceneLighting::RemoteShadowPlan
 	Graph& primary;
 	std::vector<ID3D12Resource*>& primaryBindings;
 	SceneGeometry& geometry;
+	ShadowUpdates* shadowUpdates;
 	Frame& frame = lighting._frames.at(lighting._slot);
 	SceneLocalShadows::Slot& source = lighting._localShadows->_slots.at(lighting._slot);
 	SceneSunShadows::Slot& sun = lighting._sunShadows->_slots.at(lighting._slot);
@@ -260,6 +261,9 @@ struct SceneLighting::RemoteShadowPlan
 		}
 		for (auto& [publication, regions] : imports)
 		{
+			if (shadowUpdates)
+				for (const auto& region : regions)
+					shadowUpdates->LocalPages.emplace(region.To.Page, publication->Owner);
 			if (publication->Page)
 			{
 				const UINT page = publication->LocalPage;
@@ -339,6 +343,7 @@ struct SceneLighting::RemoteShadowPlan
 				publication->SunStaged = true;
 			}
 			publication->Sun->Publish(primary, primaryBindings, lighting._work, sun.Atlas, mask);
+			if (shadowUpdates) shadowUpdates->SunCascades |= mask;
 			if (publication->OriginSlot != lighting._slot) frame.CrossSlotShadows |= 2u;
 		}
 		return true;
@@ -796,6 +801,7 @@ struct SceneLighting::RemoteShadowPlan
 		{
 			remote.ExactExport = exported;
 			WaitForOwner(remote, transfer->Import(primary, primaryBindings, lighting._work, LocalAtlas(), page));
+			if (shadowUpdates) shadowUpdates->LocalPages.emplace(page, remote.Plan.Device);
 			for (const auto& batch : batches)
 				if (batch.Views.front().Tile.Page == page)
 					for (const auto& view : batch.Views) AcceptExact(view, order);
@@ -845,6 +851,7 @@ struct SceneLighting::RemoteShadowPlan
 			std::vector<LocalShadowTileCopy::Region> regions;
 			for (UINT index = 0; index < count; ++index) regions.push_back(Region(index, batchViews[index].Tile));
 			transfer->Publish(primary, primaryBindings, lighting._work, lighting.MainShadowTileCopy(), LocalAtlas(), std::move(regions));
+			if (shadowUpdates) shadowUpdates->LocalPages.emplace(batchViews.front().Tile.Page, remote.Plan.Device);
 			for (const auto& view : batchViews) AcceptExact(view, order);
 		}
 		remote.Transfers.push_back(std::move(transfer));
@@ -874,6 +881,7 @@ struct SceneLighting::RemoteShadowPlan
 		{
 			const Id imported = remote.SunTransfer->Import(primary, primaryBindings, lighting._work, sun.Atlas);
 			WaitForOwner(remote, imported);
+			if (shadowUpdates) shadowUpdates->SunCascades |= remote.SunMask;
 			sun.Settings = sunSettings;
 			sun.Revision = lighting._resources.Lighting.SunShadowRevision;
 			sun.DirtyCascades &= ~remote.SunMask;
@@ -940,9 +948,10 @@ struct SceneLighting::RemoteShadowPlan
 };
 
 void SceneLighting::AppendRemoteShadows(Graph& primary, std::vector<ID3D12Resource*>& primaryBindings,
-                                            SceneGeometry& geometry)
+                                            SceneGeometry& geometry, ShadowUpdates* shadowUpdates)
 {
-	RemoteShadowPlan plan{*this, primary, primaryBindings, geometry};
+	if (shadowUpdates) shadowUpdates->SunOwner = _sunOwner;
+	RemoteShadowPlan plan{*this, primary, primaryBindings, geometry, shadowUpdates};
 	plan.CollectPublications();
 	const auto faces = plan.ImportLocalFaces();
 	const bool sunAvailable = plan.ImportSunCascades();

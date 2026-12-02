@@ -10,6 +10,7 @@
 #include "Engine.RendererDX12/RenderPasses/GDX12SSSRPass.h"
 #include <map>
 #include <chrono>
+#include <set>
 namespace BistroRender
 {
 class LocalShadowTileCopy;
@@ -68,7 +69,13 @@ class SceneLighting
 	void SubmitLightGrid(const Schedule&, std::vector<PacketWait>&);
 	void LightGridPresented(uint64_t frame, const Schedule&, const std::vector<CompletionToken>&);
 	void AppendAO(Graph&, std::vector<ID3D12Resource*>&);
-	GDX12Texture* Append(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&);
+	struct ShadowUpdates
+	{
+		std::set<std::pair<UINT, Id>> LocalPages;
+		Id SunOwner = 0;
+		UINT SunCascades = 0;
+	};
+	GDX12Texture* Append(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&, ShadowUpdates*);
 	bool Record(Id, ID3D12GraphicsCommandList*) const;
 	void Submitted(uint64_t fence);
 	void Reset();
@@ -129,10 +136,10 @@ class SceneLighting
 		UINT CrossSlotShadows = 0;
 		CompletionToken ShadowConsumer;
 	};
-	void AppendRemoteShadows(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&);
+	void AppendRemoteShadows(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, ShadowUpdates*);
 	void AddShadowExchanges(const Schedule&, std::vector<Executor::PacketExchange>&);
 	void ShadowImportsSubmitted(const std::vector<CompletionToken>&);
-	void AppendShadows(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&);
+	void AppendShadows(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&, ShadowUpdates*);
 	void AppendDeferred(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&);
 	GDX12Texture* AppendSSR(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&);
 	GDX12Texture* AppendComposition(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&, GDX12Texture*);

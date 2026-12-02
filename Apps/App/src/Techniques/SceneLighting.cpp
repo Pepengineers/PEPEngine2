@@ -523,10 +523,10 @@ void SceneLighting::Submitted(uint64_t fence)
 	_reflections->Submitted(fence);
 }
 GDX12Texture* SceneLighting::Append(Graph& graph, std::vector<ID3D12Resource*>& bindings, SceneGeometry& geometry,
-                                    SceneEnvironment& environment)
+                                    SceneEnvironment& environment, ShadowUpdates* shadowUpdates)
 {
 	_work.Commands.clear();
-	AppendShadows(graph, bindings, geometry, environment);
+	AppendShadows(graph, bindings, geometry, environment, shadowUpdates);
 	PrepareDeferred(geometry, environment);
 	AppendAO(graph, bindings);
 	AppendDeferred(graph, bindings, geometry, environment);
@@ -534,7 +534,7 @@ GDX12Texture* SceneLighting::Append(Graph& graph, std::vector<ID3D12Resource*>& 
 	return AppendComposition(graph, bindings, geometry, environment, opaqueHDR);
 }
 void SceneLighting::AppendShadows(Graph& graph, std::vector<ID3D12Resource*>& bindings, SceneGeometry& geometry,
-                                  SceneEnvironment& environment)
+                                  SceneEnvironment& environment, ShadowUpdates* shadowUpdates)
 {
 	auto& scene = geometry._slots.at(_slot);
 	auto& constants = *_resources.FrameConstants.at(_slot);
@@ -545,7 +545,7 @@ void SceneLighting::AppendShadows(Graph& graph, std::vector<ID3D12Resource*>& bi
 	_sunShadows->Append(graph, bindings, _slot, descriptors, scene.Draws, scene.Geometry, appendGrass, ~_sunRemoteMask);
 	for (const auto& view : _staticShadows->_slots[_slot].Views)
 		if (_localPageOwners[view.Tile.Page]) _staticShadows->MarkDepthWritten(_slot, view.Light, view.Face);
-	AppendRemoteShadows(graph, bindings, geometry);
+	AppendRemoteShadows(graph, bindings, geometry, shadowUpdates);
 	auto& statics = _staticShadows->_slots[_slot];
 	auto& local = _localShadows->_slots[_slot];
 	statics.Views.erase(std::remove_if(statics.Views.begin(), statics.Views.end(), [&](const auto& view)

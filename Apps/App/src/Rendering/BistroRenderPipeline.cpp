@@ -205,7 +205,9 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 		if (_cloudPicture->IsRemote()) _cloudPicture->Append(graph, resources);
 		const auto posters = _post->AppendPosters(graph, resources);
 		_geometry->AppendWorldCanvases(graph, slot, posters);
-		auto* hdr = _lighting->Append(graph, resources, *_geometry, *_environment);
+		_benchmarkShadowUpdates = {};
+		auto* hdr = _lighting->Append(graph, resources, *_geometry, *_environment,
+		                             _observePlacement ? &_benchmarkShadowUpdates : nullptr);
 		if (inspect || textures.NeedsReadback())
 		{
 			textures.Name("Lighting.DeferredHDR", _lighting->DeferredHDR(), View::HDR);
