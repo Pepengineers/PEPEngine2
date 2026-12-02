@@ -182,8 +182,10 @@ struct Result
     std::array<double, 7> SectionShadowTexels{{-1, -1, -1, -1, -1, -1, -1}};
     bool Valid = false, Remote = false, EquivalentInactiveOwners = true;
     bool MixedOwners = false;
-    bool CommonPlacementsConsumed = false, CoveredExtraWindows = false;
+    bool CommonPlacementsConsumed = false, CoveredExtraWindows = false, ExtraPlacementsConsumed = false;
     std::vector<double> CommonWindowFrameMs;
+    std::vector<double> ExtraWindowFrameMs, CommonIntervals, ExtraIntervals;
+    std::array<bool, std::size(Techniques)> ExtraActivity{};
     bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
     std::int64_t PassId = 0;
@@ -237,6 +239,8 @@ struct Trial
     bool StageControl = false;
     bool InheritedPlacement = false;
     bool PostComparison = false;
+    bool PlacementRecheck = false;
+    bool SharedBandwidthSaturated = false;
 
     TrialPurpose Purpose() const;
 };
@@ -297,15 +301,19 @@ public:
     bool HasUpscaledReference() const { return BestReference(true) != nullptr; }
     void EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     bool StageWon() const;
-    std::optional<Trial> RestorePerformanceTechnique(bool canProbe);
-    bool CanReuseWinningControl() const;
+    bool CanReuseStageControl() const;
+    bool StageHasMeasuredFinal() const { return SelectStage().Transfer != nullptr; }
+    bool StageBlockedBySharedBandwidth() const
+    {
+        return _saturatedProbes && !_otherStageProbes && !HasQueuedProbes() && _proposals.empty();
+    }
     std::optional<Trial> NextStageControl(BistroBenchmarkData::RunJournal& journal, bool canProbe);
     bool HasStageControl() const { return _stageAnchor && MatchingControl(*_stageAnchor); }
     bool StageControlPending() const { return _stageAnchor && !HasStageControl() && (!_controlAttempts || _retryControl); }
-    const Result* StageChallenger() const;
     std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     const Result* FinalStageChallenger(bool extraOnly) const;
+    std::optional<Trial> NextPlacementRecheck(double available, double cost, BistroBenchmarkData::RunJournal& journal);
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
@@ -323,7 +331,7 @@ public:
     bool Upscaled() const { return IsUpscaled(_phase); }
     bool RemotePhase() const { return IsRemote(_phase); }
     bool RemoteUpscaled() const { return _phase == SearchPhase::RemoteUpscaled; }
-    bool SingleStageConfirmation() const { return RemoteUpscaled() || AddsThirdGpu(); }
+    bool SingleStageConfirmation() const { return RemotePhase(); }
     bool StageFinalIssued() const { return _stageFinalIssued; }
 
 private:
@@ -369,10 +377,12 @@ private:
     std::optional<Trial> ProbeInheritedChallenger(bool canCompare, const Result*& best);
     std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
     bool UsesStagePeer(const Config& config) const;
-    bool AddsThirdGpu() const
-    {
-        return _phase == SearchPhase::RemoteNative && _adapters.size() > 1 && _stagePeer == _adapters[1];
-    }
+    void QueuePerformanceRestorations();
+    const Result* PlacementSample(size_t id) const;
+    const Result* TransferControl(const Result& result) const;
+    const Result& WithExtraWindows(const Result& result) const;
+    std::vector<const Result*> StageFinalists(bool extraOnly) const;
+    bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool EligiblePlacement(const Result& result) const;
@@ -518,6 +528,10 @@ private:
     unsigned _controlAttempts = 0;
     bool _retryControl = false;
     bool _stageFinalIssued = false;
+    size_t _saturatedProbes = 0, _otherStageProbes = 0;
+    std::array<const Result*, 3> _recheckGroup{};
+    std::map<size_t, Result> _rechecks;
+    std::set<size_t> _recheckAttempts;
     size_t _nextPlacementImagePeer = 0;
     std::optional<Config> _inheritedLayout;
     std::optional<Result> _inheritedImageReference;

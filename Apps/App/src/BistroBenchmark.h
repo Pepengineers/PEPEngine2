@@ -273,6 +273,7 @@ private:
     bool RecordPlacementFrame(RenderModule& render, BistroRenderPipeline& pipeline, Clock::time_point now);
 
     void CompletePlacementLeg(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
+    bool PlacementPublicationsConsumed() const;
     void EndPlacementDiagnostics(BistroRenderPipeline& pipeline);
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
@@ -290,6 +291,7 @@ private:
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
+    double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
     static constexpr double SdkCheckCost = 2.;
 
@@ -486,6 +488,8 @@ private:
         std::array<bool, std::size(BistroPlacement::Techniques)> Activity{};
     };
     TrialMeasurements _trialMeasurements, _legMeasurements;
+    std::vector<bool> _extraPlacementsSeen;
+    bool PlacementPublicationConsumed(const TrialMeasurements& measurements, size_t role) const;
     std::vector<BistroBenchmarkData::Field> PlacementObservations(const BistroRenderPipeline& pipeline,
         const TrialMeasurements& measurements, const decltype(TrialMeasurements::Activity)& activity) const;
     void AccumulatePlacementWindow(bool primary);

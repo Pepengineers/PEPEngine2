@@ -118,7 +118,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     const auto start = Clock::now();
     const auto device = [](int index) { return index < 0 ? Id(0) : Id(index + 1); };
     std::vector<int> gpu{-1};
-    gpu.insert(gpu.end(), _adapters.begin(), _adapters.begin() + (std::min)(size_t(2), _adapters.size()));
+    gpu.insert(gpu.end(), _adapters.begin(), _adapters.end());
     for (size_t i = 0; i < gpu.size(); ++i)
     {
         const auto id = device(gpu[i]);
@@ -164,9 +164,9 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
                 const auto fps = TargetFps[_profile];
                 const TransferLimit estimate{label, sample.TotalMBps,
                     sample.Bytes[0] * fps / BytesPerMB, sample.Bytes[1] * fps / BytesPerMB};
-                journal.Config(prefix + "ModelAnchorGPU0GPU1MBps", RunJournal::Number(estimate.Occupied));
-                journal.Config(prefix + "ModelAdditionGPU2MBps", RunJournal::Number(estimate.Addition));
-                journal.Config(prefix + "ModelJointAvailableBeforeGPU2MBps", RunJournal::Number(estimate.Remaining()));
+                journal.Config(prefix + "ModelFirstStreamMBps", RunJournal::Number(estimate.Occupied));
+                journal.Config(prefix + "ModelSecondStreamMBps", RunJournal::Number(estimate.Addition));
+                journal.Config(prefix + "ModelJointAvailableBeforeSecondMBps", RunJournal::Number(estimate.Remaining()));
                 journal.Config(prefix + "ModelJointExcessMBps", RunJournal::Number(estimate.Excess()));
             }
             else journal.Config(prefix + "DeliveryMs", RunJournal::Number(sample.DeliveryMs));
@@ -208,8 +208,6 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         return streams;
     };
     const auto streamName = [&](const NativeStream& stream) { return PathName(stream.Path, _adapters) + " " + stream.Name; };
-    const auto peer1 = nativeStreams(gpu[1]);
-    const auto peer2 = gpu.size() == 3 ? nativeStreams(gpu[2]) : std::vector<NativeStream>{};
     const auto directional = [&](TransferPath path, const D3D12_RESOURCE_DESC& shape) {
         const auto [from, to] = path;
         const auto label = PathName(path, _adapters) + " / " +
@@ -225,15 +223,16 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
                 _nativeTransferPaths.emplace(std::pair{stream.Path, stream.Kind},
                     TransferSample{sample->Bytes[0], sample->DeliveryMs, sample->MBps[0]});
     };
-    for (size_t i = 1; i < gpu.size(); ++i)
+    std::vector<std::vector<NativeStream>> peerStreams;
+    for (size_t i = 1; i < gpu.size() && Clock::now() < deadline; ++i)
     {
         directional({-1, gpu[i]}, shapes[mediumShapeIndex]);
         directional({gpu[i], -1}, shapes[mediumShapeIndex]);
+        peerStreams.push_back(nativeStreams(gpu[i]));
+        nativeDirectional(peerStreams.back());
     }
-    nativeDirectional(peer1);
-    nativeDirectional(peer2);
 
-    if (!peer2.empty() && !_calibratedAsyncQueues)
+    if (_adapters.size() > 1 && !_calibratedAsyncQueues)
         journal.Config("TransferCalibration.JointStatus", "uncovered: single DIRECT main graph");
     const auto aoStream = [](JointPacket kind) {
         return kind == JointPacket::AOInput || kind == JointPacket::AODirectInput ||
@@ -243,28 +242,28 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         return stream.From == 0 ? stream.Export : stream.Import;
     };
     if (_calibratedAsyncQueues)
-        for (const auto& first : peer1)
-            for (const auto& second : peer2)
-            {
-                if (aoStream(first.Kind) == aoStream(second.Kind)) continue;
-                const auto label = streamName(first) + " + " + streamName(second);
-                if (primaryQueue(first.Request) == primaryQueue(second.Request))
-                {
-                    journal.Config("TransferCalibration." + label + " / Status", "uncovered: shared GPU0 queue");
-                    continue;
-                }
-                if (const auto sample = measure(label, first.Request, &second.Request))
-                    _jointTransfers.emplace(std::tuple{first.Path, second.Path, first.Kind, second.Kind},
-                        JointSample{sample->Bytes, sample->TotalMBps});
-            }
+        for (size_t i = 0; i < peerStreams.size() && Clock::now() < deadline; ++i)
+            for (size_t j = i + 1; j < peerStreams.size() && Clock::now() < deadline; ++j)
+                for (const auto& first : peerStreams[i])
+                    for (const auto& second : peerStreams[j])
+                    {
+                        if (Clock::now() >= deadline || aoStream(first.Kind) == aoStream(second.Kind)) continue;
+                        const auto label = streamName(first) + " + " + streamName(second);
+                        if (primaryQueue(first.Request) == primaryQueue(second.Request))
+                        {
+                            journal.Config("TransferCalibration." + label + " / Status", "uncovered: shared GPU0 queue");
+                            continue;
+                        }
+                        if (const auto sample = measure(label, first.Request, &second.Request))
+                            _jointTransfers.emplace(std::tuple{first.Path, second.Path, first.Kind, second.Kind},
+                                JointSample{sample->Bytes, sample->TotalMBps});
+                    }
 
-    for (size_t i = 0; i < shapes.size(); ++i)
+    for (size_t i = 0; i < shapes.size() && Clock::now() < deadline; ++i)
         for (int from : gpu)
             for (int to : gpu)
-            {
-                if (from != to && (i != mediumShapeIndex || (from >= 0 && to >= 0)))
+                if (Clock::now() < deadline && from != to && (i != mediumShapeIndex || (from >= 0 && to >= 0)))
                     directional({from, to}, shapes[i]);
-            }
     for (auto& [path, samples] : _transferPaths)
         std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.Bytes < b.Bytes; });
     journal.Config("TransferCalibration.Seconds", RunJournal::Number(std::chrono::duration<double>(Clock::now() - start).count()));
@@ -274,7 +273,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
         "Generic directional size classes use COPY/COPY and are advisory. Native directional samples use effective AO and WBOIT queues. Joint samples cover separate GPU0 queues at one publication per flow per round.");
     if (!_jointTransfers.empty())
         journal.Config("TransferCalibration.JointReference",
-            "The modeled reference keeps the GPU1 flow at target FPS and adds the GPU2 flow at the same publication cadence. Candidate estimates use the search stage's measured anchor layout.");
+            "The model keeps the first calibrated stream at target FPS and adds the second at the same cadence. Candidate estimates use the measured anchor layout.");
     journal.Config("TransferCalibration.Status", _transferPaths.empty() && _nativeTransferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
 }
 
@@ -905,6 +904,9 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         const auto it = flow.Native.find(packet);
         return it == flow.Native.end() ? 0. : it->second.MBps;
     };
+    const bool retainsTraffic = std::all_of(base.Flows.begin(), base.Flows.end(), [&](const auto& entry) {
+        return flow(candidate, entry.first).MBps >= entry.second.MBps;
+    });
     const bool sameQueueMode = asyncQueues == _calibratedAsyncQueues;
     const auto nativeSample = [&](TransferPath path, JointPacket packet, uint64_t bytes) -> const TransferSample* {
         if (!sameQueueMode || render != _output) return nullptr;
@@ -979,59 +981,83 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
             check(name, *capacity, occupied, demand.MBps, false);
         }
     }
-    if (_adapters.size() > 1)
+    const auto checkJoint = [&](TransferPath a, TransferPath b)
     {
-        const auto activeLegs = [&](int peer) {
-            return int(flow(candidate, {-1, peer}).MBps > 0) + int(flow(candidate, {peer, -1}).MBps > 0);
-        };
-        const int first = activeLegs(_adapters[0]), second = activeLegs(_adapters[1]);
-        if (first && second && first + second > 2)
-            candidate.Unknown.insert("aggregate contention across more than two simultaneous legs");
-        for (auto a : {TransferPath{-1, _adapters[0]}, TransferPath{_adapters[0], -1}})
-            for (auto b : {TransferPath{-1, _adapters[1]}, TransferPath{_adapters[1], -1}})
+        const auto& x = flow(candidate, a);
+        const auto& y = flow(candidate, b);
+        if (!x.MBps || !y.MBps) return;
+        const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
+        if (!asyncQueues || !sameQueueMode)
+        {
+            report(name + ".CapacityModel", "uncovered joint capacity for the effective main graph queues");
+            candidate.Unknown.insert("joint queue configuration for " + name);
+            return;
+        }
+        bool entireMixMatched = false;
+        for (const auto& [firstPacket, firstStream] : x.Native)
+            for (const auto& [secondPacket, secondStream] : y.Native)
             {
-                const auto& x = flow(candidate, a);
-                const auto& y = flow(candidate, b);
-                if (!x.MBps || !y.MBps) continue;
-                const auto name = PathName(a, _adapters) + " + " + PathName(b, _adapters);
-                if (!asyncQueues || !sameQueueMode)
-                {
-                    report(name + ".CapacityModel", "uncovered joint capacity for the effective main graph queues");
-                    candidate.Unknown.insert("joint queue configuration for " + name);
+                const auto measured = _jointTransfers.find({a, b, firstPacket, secondPacket});
+                const bool sameCadence = std::abs(firstStream.MBps / firstStream.PacketBytes -
+                    secondStream.MBps / secondStream.PacketBytes) <= 1e-9 * fps / BytesPerMB;
+                if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
+                    measured->second.Bytes != std::array{firstStream.PacketBytes, secondStream.PacketBytes})
                     continue;
-                }
-                bool entireMixMatched = false;
-                for (const auto& [firstPacket, firstStream] : x.Native)
-                    for (const auto& [secondPacket, secondStream] : y.Native)
-                    {
-                        const auto measured = _jointTransfers.find({a, b, firstPacket, secondPacket});
-                        const bool sameCadence = std::abs(firstStream.MBps / firstStream.PacketBytes -
-                            secondStream.MBps / secondStream.PacketBytes) <= 1e-9 * fps / BytesPerMB;
-                        if (measured == _jointTransfers.end() || render != _output || !sameCadence ||
-                            measured->second.Bytes != std::array{firstStream.PacketBytes, secondStream.PacketBytes})
-                            continue;
-                        const double occupied = nativeRate(flow(base, a), firstPacket) + nativeRate(flow(base, b), secondPacket);
-                        const double demand = firstStream.MBps + secondStream.MBps;
-                        const double capacity = measured->second.MBps;
-                        const auto streams = name + " / " + std::to_string(firstStream.PacketBytes) + "+" +
-                            std::to_string(secondStream.PacketBytes) + " byte native packets";
-                        const TransferLimit joint{streams, capacity, occupied, demand - occupied};
-                        report(streams + ".CapacityModel", "two-stream native AO/WBOIT sample at one publication per flow per round");
-                        report(streams + ".JointCalibrationMBps", RunJournal::Number(capacity));
-                        report(streams + ".EstimatedJointAnchorMBps", RunJournal::Number(occupied));
-                        report(streams + ".EstimatedJointAdditionMBps", RunJournal::Number(joint.Addition));
-                        report(streams + ".EstimatedJointAvailableMBps", RunJournal::Number(joint.Remaining()));
-                        report(streams + ".EstimatedJointExcessMBps", RunJournal::Number(joint.Excess()));
-                        check(streams, capacity, occupied, demand);
-                        entireMixMatched |= x.MBps == firstStream.MBps && y.MBps == secondStream.MBps;
-                    }
-                if (!entireMixMatched)
+                const auto& baseFirst = flow(base, a);
+                const auto& baseSecond = flow(base, b);
+                const auto occupiedFirst = nativeRate(baseFirst, firstPacket);
+                const auto occupiedSecond = nativeRate(baseSecond, secondPacket);
+                const double occupied = occupiedFirst + occupiedSecond;
+                const double demand = firstStream.MBps + secondStream.MBps;
+                const double capacity = measured->second.MBps;
+                const auto streams = name + " / " + std::to_string(firstStream.PacketBytes) + "+" +
+                    std::to_string(secondStream.PacketBytes) + " byte native packets";
+                const TransferLimit joint{streams, capacity, occupied, demand - occupied};
+                report(streams + ".CapacityModel", "two-stream native AO/WBOIT sample at one publication per flow per round");
+                report(streams + ".JointCalibrationMBps", RunJournal::Number(capacity));
+                report(streams + ".EstimatedJointAnchorMBps", RunJournal::Number(occupied));
+                report(streams + ".EstimatedJointAdditionMBps", RunJournal::Number(joint.Addition));
+                report(streams + ".EstimatedJointAvailableMBps", RunJournal::Number(joint.Remaining()));
+                report(streams + ".EstimatedJointExcessMBps", RunJournal::Number(joint.Excess()));
+                check(streams, capacity, occupied, demand);
+                const bool complete = x.MBps == firstStream.MBps && y.MBps == secondStream.MBps;
+                entireMixMatched |= complete;
+                const auto* isolatedFirst = nativeSample(a, firstPacket, firstStream.PacketBytes);
+                const auto* isolatedSecond = nativeSample(b, secondPacket, secondStream.PacketBytes);
+                if (complete && retainsTraffic && baseline == _transferAnchor->Settings && render == _transferAnchor->Render &&
+                    anchorPresent == _transferAnchor->PresentOwner &&
+                    baseFirst.MBps == occupiedFirst && baseSecond.MBps == occupiedSecond &&
+                    firstStream.MBps >= occupiedFirst && secondStream.MBps >= occupiedSecond &&
+                    demand > occupied && isolatedFirst && isolatedSecond &&
+                    capacity < isolatedFirst->MBps + isolatedSecond->MBps &&
+                    occupied * (std::min)(fps, _transferAnchor->Fps) / fps >= capacity)
                 {
-                    report(name + ".CapacityModel", "joint calibration does not cover the whole publication mix");
-                    candidate.Unknown.insert("complete joint calibration for " + name);
+                    trial.SharedBandwidthSaturated = true;
+                    report("SaturatedSharedPath", streams);
                 }
             }
+        if (!entireMixMatched)
+        {
+            report(name + ".CapacityModel", "joint calibration does not cover the whole publication mix");
+            candidate.Unknown.insert("complete joint calibration for " + name);
+        }
+    };
+    std::vector<int> activePeers;
+    size_t activeLegs = 0;
+    for (const int peer : _adapters)
+    {
+        const auto count = int(flow(candidate, {-1, peer}).MBps > 0) + int(flow(candidate, {peer, -1}).MBps > 0);
+        if (!count) continue;
+        activePeers.push_back(peer);
+        activeLegs += count;
     }
+    if (activePeers.size() > 1 && activeLegs > 2)
+        candidate.Unknown.insert("aggregate contention across more than two simultaneous legs");
+    for (size_t i = 0; i < activePeers.size(); ++i)
+        for (size_t j = i + 1; j < activePeers.size(); ++j)
+            for (auto a : {TransferPath{-1, activePeers[i]}, TransferPath{activePeers[i], -1}})
+                for (auto b : {TransferPath{-1, activePeers[j]}, TransferPath{activePeers[j], -1}})
+                    checkJoint(a, b);
     const bool overBandwidth = limit && limit->Excess() > 0;
     if (const auto& reportedLimit = limit ? limit : advisoryLimit)
     {
@@ -1121,7 +1147,8 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
     if (overExact) reason("Exact delivery deadline");
     if (candidate.ProbeScheduleDeficit) reason("reflection publication capacity per frame");
     if (reflectionLateAtTarget) reason("reflection freshness forecast at target FPS");
-    report("Decision", trial.TransferDeferred ? "deferred: " + decision :
+    report("Decision", trial.SharedBandwidthSaturated ? "skipped: matched shared transport at capacity" :
+        trial.TransferDeferred ? "deferred: " + decision :
         candidate.Unknown.empty() ? "within estimated budget" : "estimate unavailable or partial; normal order");
 }
 }

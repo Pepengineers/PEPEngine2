@@ -252,12 +252,24 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
     auto& t = _trialMeasurements;
     t.Frames += w.Frames;
     t.Seconds += w.Seconds;
+    if (!_trial.Full && _placementSearch.RemotePhase() && w.Frames && w.Seconds > 0)
+    {
+        const bool extra = _window.Role == WindowRole::ThresholdRecheck;
+        auto& windows = extra ? _trialResult.ExtraWindowFrameMs : _trialResult.CommonWindowFrameMs;
+        auto& intervals = extra ? _trialResult.ExtraIntervals : _trialResult.CommonIntervals;
+        windows.push_back(1000 * w.Seconds / w.Frames);
+        intervals.insert(intervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
+        if (extra)
+        {
+            for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.ExtraActivity[i] |= w.Activity[i];
+            for (size_t i = 0; i < _extraPlacementsSeen.size(); ++i)
+                if (!_extraPlacementsSeen[i]) _extraPlacementsSeen[i] = PlacementPublicationConsumed(w, i);
+        }
+    }
     if (primary)
     {
         t.PrimaryFrames += w.Frames;
         t.PrimarySeconds += w.Seconds;
-        if (!_trial.Full && _placementSearch.RemotePhase() && w.Frames && w.Seconds > 0)
-            _trialResult.CommonWindowFrameMs.push_back(1000 * w.Seconds / w.Frames);
         t.FullP95 = w.FullP95;
         t.PrimaryIntervals.insert(t.PrimaryIntervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
         for (size_t i = 0; i < w.Activity.size(); ++i) _trialResult.Activity[i] |= w.Activity[i];
