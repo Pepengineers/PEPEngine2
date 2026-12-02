@@ -543,7 +543,8 @@ private:
     bool _retryControl = false;
     bool _stageFinalIssued = false;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
-    std::array<const Result*, 3> _recheckGroup{};
+    std::array<const Result*, 3> _pendingRecheck{};
+    std::optional<size_t> _completedRecheckControl;
     std::map<size_t, Result> _rechecks;
     std::set<size_t> _recheckAttempts;
     size_t _nextPlacementImagePeer = 0;

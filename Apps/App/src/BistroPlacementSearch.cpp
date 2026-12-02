@@ -334,7 +334,8 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _retryControl = false;
     _stageFinalIssued = false;
     _saturatedProbes = _otherStageProbes = 0;
-    _recheckGroup = {};
+    _pendingRecheck = {};
+    _completedRecheckControl.reset();
     _rechecks.clear();
     _recheckAttempts.clear();
     _nextPlacementImagePeer = 0;
@@ -850,7 +851,7 @@ std::optional<Trial> Search::ProbeInheritedChallenger(bool canCompare, const Res
 std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect,
     bool canProbe, bool canCompare)
 {
-    if (_stageFinalIssued || _recheckGroup.front()) return {};
+    if (_stageFinalIssued || _pendingRecheck.front()) return {};
     if (!Upscaled()) return canProbe ? NextProbe(journal) : std::nullopt;
     if (_inheritedLayout)
     {
@@ -927,6 +928,13 @@ Result PlacementSampleWithEightWindows(Result result)
     return result;
 }
 
+bool HasSupplementalPlacementWindows(const Result& result)
+{
+    const auto count = result.CommonWindowFrameMs.size();
+    return count && result.ExtraPlacementsConsumed && result.ExtraWindowFrameMs.size() == count &&
+        result.ExtraEvidence.size() == count && !result.ExtraIntervals.empty();
+}
+
 }
 
 const Result* Search::PlacementSample(size_t id) const
@@ -988,19 +996,10 @@ const Result* Search::RankPlacementFinalists(std::vector<const Result*> candidat
 const Result* Search::FinalStageChallenger(bool extraOnly) const
 {
     auto candidates = StageFinalists(extraOnly);
-    if (!_recheckGroup.front()) return RankPlacementFinalists(std::move(candidates));
-
-    const auto& control = WithExtraWindows(*_recheckGroup.front());
-    const auto count = control.CommonWindowFrameMs.size();
-    const auto complete = [count](const Result& sample) {
-        return sample.ExtraPlacementsConsumed && sample.ExtraWindowFrameMs.size() == count && !sample.ExtraIntervals.empty();
-    };
-    const auto comparable = [&](const Result& sample) {
-        return complete(sample) && ComparablePlacementWindows(sample, control, true);
-    };
-    if (!complete(control) || !comparable(WithExtraWindows(*_recheckGroup[1])) ||
-        !comparable(WithExtraWindows(*_recheckGroup[2])))
-        return RankPlacementFinalists(std::move(candidates));
+    const auto* sourceControl = _completedRecheckControl ? PlacementSample(*_completedRecheckControl) : nullptr;
+    if (!sourceControl) return RankPlacementFinalists(std::move(candidates));
+    const auto& control = WithExtraWindows(*sourceControl);
+    if (!HasSupplementalPlacementWindows(control)) return RankPlacementFinalists(std::move(candidates));
 
     // Rank the cohort with eight comparable windows together. Compare its representatives with
     // the rest of the pool on the original four windows, retaining their updated FPS qualification.
@@ -1008,9 +1007,9 @@ const Result* Search::FinalStageChallenger(bool extraOnly) const
     const auto threshold = Threshold[_profile];
     std::array<std::vector<Result>, 2> cohorts;
     const auto extended = std::remove_if(candidates.begin(), candidates.end(), [&](const Result* candidate) {
-        if (TransferControl(*candidate) != _recheckGroup.front()) return false;
+        if (TransferControl(*candidate) != sourceControl) return false;
         const auto& sample = WithExtraWindows(*candidate);
-        if (!comparable(sample)) return false;
+        if (!HasSupplementalPlacementWindows(sample) || !ComparablePlacementWindows(sample, control, true)) return false;
         auto measured = PlacementSampleWithEightWindows(sample);
         cohorts[GateFps(measured) >= threshold].push_back(std::move(measured));
         return true;
@@ -1042,7 +1041,8 @@ const Result* Search::FinalStageChallenger(bool extraOnly) const
 std::optional<Trial> Search::NextPlacementRecheck(double available, double cost, double nextProbeCost,
     BistroBenchmarkData::RunJournal& journal)
 {
-    auto group = _recheckGroup;
+    if (_completedRecheckControl) return {};
+    auto group = _pendingRecheck;
     if (!group.front())
     {
         if (available < 0) return {};
@@ -1067,10 +1067,7 @@ std::optional<Trial> Search::NextPlacementRecheck(double available, double cost,
     }
 
     const auto needsExtra = [&](const Result* result) {
-        const auto& extended = WithExtraWindows(*result);
-        const auto count = result->CommonWindowFrameMs.size();
-        return !extended.ExtraPlacementsConsumed || extended.ExtraWindowFrameMs.size() != count ||
-            extended.ExtraEvidence.size() != count || extended.ExtraIntervals.empty();
+        return !HasSupplementalPlacementWindows(WithExtraWindows(*result));
     };
     const auto* control = group.front();
     const auto incompatible = !needsExtra(control) && std::any_of(group.begin() + 1, group.end(), [&](const Result* source) {
@@ -1083,11 +1080,17 @@ std::optional<Trial> Search::NextPlacementRecheck(double available, double cost,
     const auto required = cost * missing;
     if (incompatible || failed || (missing && available < required))
     {
-        _recheckGroup = {};
+        _pendingRecheck = {};
         return {};
     }
-    if (!_recheckGroup.front() && nextProbeCost > 0 && available >= required + nextProbeCost) return {};
-    _recheckGroup = group;
+    if (!_pendingRecheck.front() && nextProbeCost > 0 && available >= required + nextProbeCost) return {};
+    if (!missing)
+    {
+        _completedRecheckControl = control->Id;
+        _pendingRecheck = {};
+        return {};
+    }
+    _pendingRecheck = group;
     for (const auto* source : group)
     {
         if (!needsExtra(source)) continue;
@@ -1322,7 +1325,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         }
         else
         {
-            _recheckGroup = {};
+            _pendingRecheck = {};
             journal.TrialField(trial.Id, "ComparisonEligibility", "additional windows did not reproduce the selected route and placement");
         }
         return;
