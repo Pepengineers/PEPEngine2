@@ -321,7 +321,8 @@ public:
     }
     std::optional<Trial> NextStageControl(BistroBenchmarkData::RunJournal& journal, bool canProbe);
     bool HasStageControl() const { return _stageAnchor && MatchingControl(*_stageAnchor); }
-    bool StageControlPending() const { return _stageAnchor && !HasStageControl() && (!_controlAttempts || _retryControl); }
+    bool CanProbePlacements() const { return _stageAnchor && (_controlSkippedBeforeMeasurement || HasStageControl()); }
+    bool StageControlPending() const { return _stageAnchor && !CanProbePlacements() && (!_controlAttempts || _retryControl); }
     std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     const Result* FinalStageChallenger(bool extraOnly) const;
@@ -531,10 +532,12 @@ private:
     std::optional<Result> _calibration;
     std::vector<int> _adapters;
     int _stagePeer = -1;
-    std::optional<Result> _stageAnchor, _stageHandoffControl;
+    std::optional<Result> _stageAnchor;
+    std::array<std::optional<Result>, 2> _stageHandoffControls;
     std::optional<Result> _transferAnchor;
     unsigned _controlAttempts = 0;
     bool _retryControl = false;
+    bool _controlSkippedBeforeMeasurement = false;
     bool _stageFinalIssued = false;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
     std::array<const Result*, 3> _pendingRecheck{};

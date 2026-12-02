@@ -704,7 +704,7 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
     AccumulatePlacementWindow(_trial.PlacementRecheck || _window.Role != WindowRole::ThresholdRecheck);
     if (_trialFailure == TrialFailure::None && !_trial.Full && ++_placementWindowIndex == _windows.size() && measurements.Seconds > 0)
     {
-        if (_placementSearch.RemotePhase())
+        if (_multiGPU && !_manualPlacement)
             _trialResult.CommonPlacementsConsumed = PlacementPublicationsConsumed();
         const double fps = measurements.Frames / measurements.Seconds;
         const auto threshold = BistroPlacement::Threshold[_placementProfile];
@@ -1110,7 +1110,7 @@ void BistroBenchmark::AdvancePlacementPhase()
 {
     const bool won = _placementSearch.StageWon();
     const bool reuseControl = _placementSearch.CanReuseStageControl();
-    const bool comparable = _placementSearch.HasStageControl();
+    const bool canProbe = _placementSearch.CanProbePlacements();
     const bool lost = !won && _placementSearch.StageHasMeasuredFinal();
     const auto prefix = PlacementPhasePrefix(_placementStage);
     ClosePlacementPhase();
@@ -1160,7 +1160,7 @@ void BistroBenchmark::AdvancePlacementPhase()
         Seconds(Clock::now(), _placementDeadline)));
     _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(remaining));
     const auto nextStageReserve = PlacementStageMinimum(reuseControl);
-    const bool hasNextStage = comparable && !lost && _placementStage + 1 < _placementStages.size();
+    const bool hasNextStage = canProbe && !lost && _placementStage + 1 < _placementStages.size();
     const auto withExtra = std::min(remaining + AvailablePlacementExtra(), Seconds(Clock::now(), _placementDeadline));
     if (hasNextStage && withExtra >= nextStageReserve)
     {
@@ -1172,7 +1172,7 @@ void BistroBenchmark::AdvancePlacementPhase()
     {
         const auto skipped = PlacementPhasePrefix(stage);
         _journal.Config(skipped + ".Status", lost ? "skipped: faster adapter lost the full-route comparison" :
-            !comparable ? "skipped: no comparable control for the confirmed layout" :
+            !canProbe ? "skipped: no comparable control for the confirmed layout" :
             "skipped: insufficient time for a probe and full-route confirmation");
         _journal.Config(skipped + ".RemainingSeconds", RunJournal::Number(remaining));
     }
@@ -1343,7 +1343,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         AdvancePlacementPhase();
         BeginNextPlacementPhase(world, console, pipeline);
     };
-    if (_placementSearch.RemotePhase() && !_placementSearch.HasStageControl())
+    if (_placementSearch.RemotePhase() && !_placementSearch.CanProbePlacements())
     {
         if (_placementSearch.StageControlPending() && Seconds(now, _phaseDeadline) < probeAndFull)
             TryUsePlacementExtra(now, probeAndFull);

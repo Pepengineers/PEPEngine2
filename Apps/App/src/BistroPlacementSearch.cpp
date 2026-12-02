@@ -334,6 +334,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _probeIndex = 0;
     _controlAttempts = 0;
     _retryControl = false;
+    _controlSkippedBeforeMeasurement = false;
     _stageFinalIssued = false;
     _saturatedProbes = _otherStageProbes = 0;
     _pendingRecheck = {};
@@ -357,13 +358,15 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
         }
         _stageAnchor = *reference;
         _transferAnchor = *reference;
-        if (_stageHandoffControl && SameMeasuredRoute(*_stageHandoffControl, *reference))
+        auto& control = _stageHandoffControls[Upscaled()];
+        if (control && SameMeasuredRoute(*control, *reference))
         {
-            _short.emplace(reference->Settings, std::move(*_stageHandoffControl));
+            journal.Config("PlacementDecision", "reused common-window control trial " + std::to_string(control->Id) +
+                " for stage anchor trial " + std::to_string(reference->Id));
+            _short.emplace(reference->Settings, std::move(*control));
             _scheduled.insert(reference->Settings);
-            journal.Config("PlacementDecision", "reused common-window control for stage anchor trial " + std::to_string(reference->Id));
         }
-        _stageHandoffControl.reset();
+        control.reset();
         journal.Config("PlacementDecision", RemoteUpscaled() ?
             "start Upscaled placement from Single GPU trial " + std::to_string(reference->Id) :
             "GPU " + std::to_string(peer) + " added to Native trial " + std::to_string(reference->Id) +
@@ -459,7 +462,9 @@ const Result* Search::MatchingControl(const Result& full) const
     const auto [first, last] = _short.equal_range(full.Settings);
     const auto found = std::find_if(first, last, [&](const auto& entry) {
         const auto& result = entry.second;
-        return !result.Reused && !result.MixedOwners && result.CommonPlacementsConsumed && SameMeasuredRoute(result, full);
+        return result.Valid && !result.Reused && !result.MixedOwners && result.CommonPlacementsConsumed &&
+            !result.CommonWindowFrameMs.empty() && result.CommonEvidence.size() == result.CommonWindowFrameMs.size() &&
+            SameMeasuredRoute(result, full);
     });
     return found == last ? nullptr : &found->second;
 }
@@ -489,14 +494,25 @@ std::optional<Trial> Search::NextStageControl(BistroBenchmarkData::RunJournal& j
 
 void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix)
 {
-    if (!_stageAnchor) return;
     const auto [best, transfer, criterion] = SelectStage();
+    const auto* leader = best;
+    if (_remote && !RemotePhase()) leader = BestReference(Upscaled());
+    if (leader)
+    {
+        auto& handoff = _stageHandoffControls[Upscaled()];
+        handoff.reset();
+        if (const auto* control = MatchingControl(*leader)) handoff = *control;
+    }
+    if (!_stageAnchor) return;
     const bool won = transfer && best == transfer;
     for (const auto* queue : {&_singleTransfers, &_priority, &_pending})
         for (const auto& trial : *queue) ReportPlacementDeferral(trial, journal);
     for (const auto& [settings, proposal] : _proposals) ReportPlacementDeferral(proposal.Probe, journal);
     journal.Config(prefix + ".AnchorTrial", std::to_string(_stageAnchor->Id));
-    if (!HasStageControl())
+    if (_controlSkippedBeforeMeasurement)
+        journal.Config(prefix + ".ComparisonStatus", transfer ? "compared full routes after the common-window control was skipped" :
+            "no full-route challenger confirmed after the control was skipped");
+    else if (!HasStageControl())
         journal.Config(prefix + ".ComparisonStatus", "incomplete: no comparable common-window control");
     journal.Config(prefix + ".Selection", won ? "New full-route leader" : "Previous layout retained");
     if (criterion) journal.Config(prefix + ".RankingCriterion", criterion);
@@ -532,9 +548,6 @@ void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::strin
         (won ? " (new full-route leader)" : " (previous layout retained)"));
     _stageLeaders[Upscaled()] = *best;
     _stageComparisons[Upscaled()] = {_stageAnchor->Id, transfer ? transfer->Id : 0, criterion};
-    _stageHandoffControl.reset();
-    if (const auto* control = MatchingControl(*best))
-        _stageHandoffControl = *control;
     _stageAnchor.reset();
     _transferAnchor.reset();
 }
@@ -949,12 +962,13 @@ const Result* Search::TransferControl(const Result& result) const
 std::vector<const Result*> Search::StageFinalists(bool extraOnly) const
 {
     std::vector<const Result*> candidates;
-    if (_stageFinalIssued || !HasStageControl()) return candidates;
-    const auto& windows = MatchingControl(*_stageAnchor)->CommonWindowFrameMs;
-    if (windows.empty()) return candidates;
+    if (_stageFinalIssued || !_stageAnchor) return candidates;
+    const auto* control = MatchingControl(*_stageAnchor);
+    if (!control && !_controlSkippedBeforeMeasurement) return candidates;
     for (const auto& [settings, result] : _short)
         if (EligiblePlacement(result) && !result.Reused && result.CommonPlacementsConsumed && !FullRouteCovered(result) &&
-            result.CommonWindowFrameMs.size() == windows.size() &&
+            !result.CommonWindowFrameMs.empty() &&
+            (!control || result.CommonWindowFrameMs.size() == control->CommonWindowFrameMs.size()) &&
             (!extraOnly || (CanContinueWithExtra(result.ConfirmationSettings) &&
                 result.PresentOwner == ExtraPresentOwner(result.ConfirmationSettings))))
             candidates.push_back(&result);
@@ -1346,6 +1360,9 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     if (trial.StageControl)
     {
         _retryControl = _controlAttempts == 1 && rejection == TrialFailure::IncompleteCoverage;
+        _controlSkippedBeforeMeasurement = !result.Valid && !result.PassId && rejection != TrialFailure::IncompleteCoverage;
+        if (_controlSkippedBeforeMeasurement)
+            journal.Config("PlacementDecision", "testing other layouts after the control was skipped before measurement");
         if (result.Valid && !result.Reused && !result.MixedOwners && result.CommonPlacementsConsumed &&
             SameMeasuredRoute(result, *_stageAnchor))
             _short.emplace(result.Settings, result);
@@ -1386,6 +1403,13 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     }
     if (trial.Full)
     {
+        if (SingleStageConfirmation() && !result.Valid && !result.PassId && trial.ExpectedPresentOwner && trial.ExpectedRender.first)
+        {
+            _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender, *trial.ExpectedPresentOwner});
+            _stageFinalIssued = false;
+            journal.TrialField(trial.Id, "ComparisonEligibility", "trying the next measured layout after the finalist was skipped");
+            return;
+        }
         if (SingleStageConfirmation() && (!result.Valid || !result.Remote || !EligiblePlacement(result) ||
             !(trial.Settings == result.Settings)))
         {
@@ -2146,6 +2170,8 @@ void Search::RecordComparison(const Trial& trial, const Result& result, BistroBe
     if (!trial.Full)
     {
         if (!requested || !sameActivity || !samePresent) return;
+        if (_remote && !RemotePhase() && !result.Reused && result.CommonPlacementsConsumed)
+            _short.emplace(result.Settings, result);
         if (state.CheckedHigher)
         {
             if (GateFps(result) >= target) state.Upgraded = result;
