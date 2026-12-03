@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <stdexcept>
 #include <climits>
 #include <cstring>
 #include <shellapi.h>
 #include <string_view>
+#include <utility>
+#include <unordered_set>
 #pragma comment(lib, "shell32.lib")
 #include "App.Base/App.h"
 #include "Engine.Core/AssetManager.h"
@@ -294,6 +297,22 @@ GPUTexture* RenderModule::GetTextureByName(const std::string& name)
 AutoConsoleVariable<UINT> RenderModule::MaterialMaxDimension(L"Render.Textures.MaterialMaxDimension", 0u,
     L"Maximum imported material texture dimension at load time; 0 keeps all mip levels");
 
+static uint64_t TextureCPUBytes(const Texture& texture)
+{
+    uint64_t bytes = 0;
+    for (const auto& subresource : texture.GetSubresources()) bytes += subresource.Data.size();
+    return bytes;
+}
+
+namespace
+{
+class SceneReplicaUnavailable : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+}
+
 GPUTexture* RenderModule::LoadMaterialTexture(const std::string& name, const std::filesystem::path& path, ETextureType type)
 {
     const UINT limit = MaterialMaxDimension.GetValue();
@@ -328,6 +347,7 @@ GPUTexture* RenderModule::CreateMaterialTexture(const std::string& name, const T
         }
         if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
             existing->second->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture, type, limit);
+        existing->second->CPUSourceBytes = TextureCPUBytes(*texture);
         existing->second->MaterialMaxDimension = limit;
         updated = true;
         return existing->second.get();
@@ -352,6 +372,7 @@ GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* 
 
     _textures[name] = std::make_unique<GPUTexture>();
     _textures[name]->Name = name;
+    _textures[name]->CPUSourceBytes = TextureCPUBytes(*texture);
     if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
     { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture, type, maxDimension); }
     return _textures[name].get();
@@ -360,11 +381,13 @@ GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* 
 void RenderModule::SetTextureReplicaSource(const std::string& name, ETextureType type, TextureSource source, UINT maxDimension)
 {
     auto& loader = _primaryResources.TextureReplicaLoaders[name];
+    if (const auto it = _textures.find(name); it != _textures.end()) loader.CPUSourceBytes = it->second->CPUSourceBytes;
     loader.Load = [this, name, type, maxDimension, source = std::move(source)](auto& owner) {
+        if (_textureUploadBudget && owner.Device != _textureUploadDevice)
+            throw std::logic_error("Cannot replicate a texture during another device's upload batch");
         std::unique_ptr<Texture> temporary;
         const auto* texture = source(temporary);
-        if (!texture) throw std::runtime_error("Missing CPU source for texture " + name);
-        if (_textureUploadBudget) throw std::logic_error("Cannot replicate a texture during a primary upload batch");
+        if (!texture) throw SceneReplicaUnavailable("missing CPU source for texture " + name);
         try
         {
             ThrowIfFailed(owner.Device->GetDevice()->GetDeviceRemovedReason());
@@ -379,13 +402,14 @@ void RenderModule::SetTextureReplicaSource(const std::string& name, ETextureType
         }
     };
     ++loader.Revision;
+    ++_primaryResources.TextureReplicaSourceRevision;
 }
 
 void RenderModule::WaitForUploads()
 {
-    if (_primaryTextureCommands) _primaryDevice->GetCommandQueue()->ExecuteCommandList(_primaryTextureCommands);
-    _primaryDevice->GetCommandQueue()->Flush();
-    _primaryTextureCommands = nullptr;
+    auto* queue = (_textureUploadDevice ? _textureUploadDevice : _primaryDevice.get())->GetCommandQueue();
+    if (auto* commands = std::exchange(_primaryTextureCommands, nullptr)) queue->ExecuteCommandList(commands);
+    queue->Flush();
     _textureUploadResources.clear();
     _textureUploadBytes = 0;
 }
@@ -407,17 +431,392 @@ void RenderModule::BeginTextureUploadBatch(std::uint64_t budgetBytes)
     if (!budgetBytes || _textureUploadBudget) throw std::logic_error("Invalid or nested texture upload batch");
     _materialTextureBatchDrained = false;
     _textureUploadBudget = budgetBytes;
+    _textureUploadDevice = _primaryDevice.get();
 }
 
 void RenderModule::EndTextureUploadBatch()
 {
     WaitForUploads();
     _textureUploadBudget = 0;
+    _textureUploadDevice = nullptr;
+}
+
+namespace
+{
+constexpr uint64_t MiB = 1024ull * 1024;
+constexpr uint64_t SceneReplicaUploadBatch = 32 * MiB;
+
+std::string SceneReplicaMemoryLimit(GDX12Device& owner, uint64_t localBytes, uint64_t uploadBytes,
+                                    uint64_t decodedBytes)
+{
+    auto* adapter = owner.GetAdapter();
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
+    MEMORYSTATUSEX system{sizeof(MEMORYSTATUSEX)};
+    if (!adapter || FAILED(owner.GetDevice()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,
+                       &architecture, sizeof(architecture))) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        !GlobalMemoryStatusEx(&system))
+        return "live video or system memory budget is unavailable";
+
+    const uint64_t dedicated = owner.GetDeviceFeatures().DedicatedVideoMemory;
+    const uint64_t limit = !architecture.UMA && dedicated ? (std::min)(local.Budget, dedicated) : local.Budget;
+    const uint64_t headroom = (std::max)(64 * MiB, limit / 20);
+    const uint64_t available = limit - (std::min)(limit, local.CurrentUsage + headroom);
+    const uint64_t needed = localBytes + (architecture.UMA ? uploadBytes : 0);
+    if (needed > available)
+        return "replica and technique need about " + std::to_string((needed + MiB - 1) / MiB) +
+            " MiB LOCAL, " + std::to_string(available / MiB) + " MiB available";
+
+    if (!architecture.UMA && uploadBytes)
+    {
+        if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal)))
+            return "DXGI NON_LOCAL upload budget unavailable";
+        if (uploadBytes > nonLocal.Budget - (std::min)(nonLocal.Budget, nonLocal.CurrentUsage))
+            return "Insufficient DXGI NON_LOCAL memory for texture or geometry upload";
+    }
+    const uint64_t systemAvailable = (std::min)(system.ullAvailPhys, system.ullAvailPageFile);
+    const uint64_t systemNeeded = uploadBytes + decodedBytes + (architecture.UMA ? localBytes : 0);
+    if (systemNeeded > systemAvailable)
+        return "replica needs about " + std::to_string((systemNeeded + MiB - 1) / MiB) +
+            " MiB of system memory, " + std::to_string(systemAvailable / MiB) + " MiB available";
+    return {};
+}
+
+GDX12ResourceHandle UploadSceneBuffer(GDX12Device& owner, const void* data, uint64_t bytes, uint64_t reserve)
+{
+    if (!bytes) return {};
+    const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+    const auto allocation = owner.GetDevice()->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    const uint64_t batch = (std::min)(bytes, SceneReplicaUploadBatch);
+    if (const auto reason = SceneReplicaMemoryLimit(owner, allocation + reserve, batch, 0); !reason.empty())
+        throw SceneReplicaUnavailable(reason);
+    auto target = owner.CreateResource(D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COMMON);
+    auto stage = owner.CreateResource(D3D12_HEAP_TYPE_UPLOAD, CD3DX12_RESOURCE_DESC::Buffer(batch),
+        D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto* queue = owner.GetCommandQueue();
+    for (uint64_t offset = 0; offset < bytes; offset += batch)
+    {
+        const auto size = (std::min)(bytes - offset, batch);
+        void* mapped = nullptr;
+        const D3D12_RANGE noReads{0, 0};
+        ThrowIfFailed(stage->Map(0, &noReads, &mapped));
+        memcpy(mapped, static_cast<const std::byte*>(data) + offset, static_cast<size_t>(size));
+        const D3D12_RANGE written{0, static_cast<SIZE_T>(size)};
+        stage->Unmap(0, &written);
+        auto* commands = queue->GetCommandList();
+        commands->GetCommandList()->CopyBufferRegion(target.Get(), offset, stage.Get(), 0, size);
+        queue->ExecuteCommandList(commands);
+        queue->Flush();
+    }
+    return target;
+}
+}
+
+std::pair<uint64_t, uint64_t> RenderModule::SceneGeometrySizes() const
+{
+    const auto& geometry = _primaryResources.GeometryBuffer;
+    if (!geometry) return {};
+    const auto binding = geometry->FreezeRecordingBinding();
+    return {binding.Vertices.SizeInBytes, binding.Indices.SizeInBytes};
+}
+
+uint64_t RenderModule::SceneGeometryAllocatedBytes() const
+{
+    const auto& geometry = _primaryResources.GeometryBuffer;
+    if (!geometry) return 0;
+    const auto binding = geometry->FreezeRecordingBinding();
+    const auto* vertex = binding.VertexAllocation.GetAllocation();
+    const auto* index = binding.IndexAllocation.GetAllocation();
+    return (vertex ? vertex->GetSize() : 0) + (index ? index->GetSize() : 0);
+}
+
+uint64_t RenderModule::ImportedMaterialBytes(UINT mipLimit) const
+{
+    uint64_t bytes = 0;
+    for (const auto& [name, texture] : _textures)
+        if (texture->MaterialMaxDimension && *texture->MaterialMaxDimension == mipLimit && texture->PrimaryDeviceTexture)
+            if (const auto* allocation = texture->PrimaryDeviceTexture->GetResource()->D3DResource.GetAllocation())
+                bytes += allocation->GetSize();
+    return bytes;
+}
+
+bool RenderModule::HasSceneReplica(const GDX12Device& owner) const
+{
+    return &owner == _primaryDevice.get() || _primaryResources.FindSceneReplica(owner);
+}
+
+std::string RenderModule::PrepareSceneReplica(GDX12Device& owner, uint64_t techniqueReserveBytes)
+{
+    if (&owner == _primaryDevice.get()) return {};
+    if (_textureUploadBudget) throw std::logic_error("Cannot prepare a scene replica inside another upload batch");
+    if (!_sceneReplicaAssetsPrepared)
+    {
+        PreloadSkeletalMeshGeometry();
+        _sceneReplicaAssetsPrepared = true;
+    }
+    const auto& geometry = *_primaryResources.GeometryBuffer;
+    const auto primary = geometry.FreezeRecordingBinding();
+    auto existing = _primaryResources.SceneReplicas.find(&owner);
+    const bool replacing = existing != _primaryResources.SceneReplicas.end();
+    const bool meshChanged = !replacing || existing->second.MeshRevision != geometry.GetMeshCacheRevision();
+    const bool vertexChanged = meshChanged || existing->second.Geometry.Vertices.SizeInBytes != primary.Vertices.SizeInBytes;
+    const bool indexChanged = meshChanged || existing->second.Geometry.Indices.SizeInBytes != primary.Indices.SizeInBytes;
+
+    uint64_t local = 0, largestUpload = 0, totalUploads = 0, largestSource = 0;
+    const auto bytesFor = [&](D3D12_RESOURCE_DESC desc) {
+        const auto size = owner.GetDevice()->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        if (size == UINT64_MAX) throw std::runtime_error("Cannot estimate replica resource allocation on " + owner.GetDeviceFeatures().Name);
+        return size;
+    };
+    if (vertexChanged && primary.VertexResource) local += bytesFor(CD3DX12_RESOURCE_DESC::Buffer(primary.Vertices.SizeInBytes));
+    if (indexChanged && primary.IndexResource) local += bytesFor(CD3DX12_RESOURCE_DESC::Buffer(primary.Indices.SizeInBytes));
+    using Loader = GDX12DeviceResources::TextureReplicaLoader;
+    struct PendingTexture { const std::string* Name; const Loader* Source; };
+    std::vector<PendingTexture> pending;
+    std::unordered_set<std::string_view> usedTextures;
+    const auto include = [&](const GPUTexture* texture) {
+        if (texture && texture->PrimaryDeviceTexture) usedTextures.insert(texture->Name);
+    };
+    for (const auto& [name, material] : _materials)
+    {
+        if (material->Type == MaterialType::WorldCanvas || material->ReflectionProbePreview) continue;
+        include(material->Diffuse);
+        if (material->HasNormalMap) include(material->Normal);
+        if (material->HasSpecularMap) include(material->Specular);
+        if (material->HasRoughnessMap) include(material->RoughnessMap);
+        if (material->HasEmissiveMap) include(material->Emissive);
+    }
+    for (const auto& [name, loader] : _primaryResources.TextureReplicaLoaders)
+    {
+        const auto texture = _primaryResources.Textures.find(name);
+        if (texture == _primaryResources.Textures.end() || !loader.Load || !usedTextures.count(name)) continue;
+        if (replacing)
+        {
+            const auto uploaded = existing->second.TextureRevisions.find(name);
+            if (uploaded != existing->second.TextureRevisions.end() && uploaded->second == loader.Revision) continue;
+        }
+        const auto desc = texture->second->GetResource()->D3DResource->GetDesc();
+        local += bytesFor(desc);
+        uint64_t upload = 0;
+        owner.GetDevice()->GetCopyableFootprints(&desc, 0, UINT(desc.MipLevels) * desc.DepthOrArraySize,
+            0, nullptr, nullptr, nullptr, &upload);
+        largestUpload = (std::max)(largestUpload, upload);
+        largestSource = (std::max)(largestSource, loader.CPUSourceBytes);
+        totalUploads += upload;
+        pending.push_back({&name, &loader});
+    }
+    const uint64_t vertexUpload = vertexChanged ? primary.Vertices.SizeInBytes : 0;
+    const uint64_t indexUpload = indexChanged ? primary.Indices.SizeInBytes : 0;
+    const uint64_t textureUpload = (std::max)(largestUpload, (std::min)(totalUploads, SceneReplicaUploadBatch));
+    const uint64_t upload = (std::max)({textureUpload, (std::min)(vertexUpload, SceneReplicaUploadBatch),
+        (std::min)(indexUpload, SceneReplicaUploadBatch)});
+    const auto refreshMetadata = [&](GDX12DeviceResources::SceneReplica& replica) {
+        replica.MeshRevision = geometry.GetMeshCacheRevision();
+        replica.TextureRevision = _primaryResources.TextureRevision;
+        replica.SourceRevision = _primaryResources.TextureReplicaSourceRevision;
+        replica.MaterialRevision = _primaryResources.MaterialRevision;
+    };
+    if (replacing && existing->second.Ready && !vertexChanged && !indexChanged && pending.empty() &&
+        std::all_of(existing->second.Assets->Textures.begin(), existing->second.Assets->Textures.end(), [&](const auto& asset) {
+            return _primaryResources.Textures.count(asset.first) && usedTextures.count(asset.first) &&
+                _primaryResources.TextureReplicaLoaders.count(asset.first);
+        }))
+    {
+        refreshMetadata(existing->second);
+        return {};
+    }
+
+    GDX12DeviceResources::SceneReplica replica;
+    if (replacing)
+    {
+        DrainFrameWork();
+        replica = std::move(existing->second);
+        _primaryResources.SceneReplicas.erase(existing);
+    }
+    replica.Ready = false;
+    replica.SourceTextures.clear();
+    replica.TextureSlots.clear();
+    if (vertexChanged)
+    {
+        replica.Geometry.VertexAllocation.Reset();
+        replica.Geometry.VertexResource = nullptr;
+        replica.Geometry.Vertices = {};
+    }
+    if (indexChanged)
+    {
+        replica.Geometry.IndexAllocation.Reset();
+        replica.Geometry.IndexResource = nullptr;
+        replica.Geometry.Indices = {};
+    }
+    if (replica.Assets)
+        for (const auto& item : pending)
+        {
+            replica.Assets->Textures.erase(*item.Name);
+            replica.TextureRevisions.erase(*item.Name);
+        }
+    const auto retry = [&](const std::string& reason) {
+        if (vertexChanged)
+        {
+            replica.Geometry.VertexAllocation.Reset();
+            replica.Geometry.VertexResource = nullptr;
+            replica.Geometry.Vertices = {};
+        }
+        if (indexChanged)
+        {
+            replica.Geometry.IndexAllocation.Reset();
+            replica.Geometry.IndexResource = nullptr;
+            replica.Geometry.Indices = {};
+        }
+        if (replica.Assets)
+            for (const auto& item : pending)
+            {
+                replica.Assets->Textures.erase(*item.Name);
+                replica.TextureRevisions.erase(*item.Name);
+            }
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (auto* adapter = owner.GetAdapter()) adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+        replica.RetryBudget = info.Budget / (8 * MiB);
+        replica.RetryUsage = info.CurrentUsage / (8 * MiB);
+        replica.RetrySettings = IConsoleVariable::ValueRevision();
+        refreshMetadata(replica);
+        _primaryResources.SceneReplicas.emplace(&owner, std::move(replica));
+        return reason;
+    };
+    if (const auto reason = SceneReplicaMemoryLimit(owner, local + techniqueReserveBytes, upload,
+            (std::max)(largestUpload, largestSource)); !reason.empty())
+        return retry(reason);
+
+    const auto finishUpload = [&] {
+        if (_textureUploadDevice) EndTextureUploadBatch();
+        _sceneReplicaReserveBytes = 0;
+    };
+    try
+    {
+        if (!replica.Assets)
+        {
+            replica.Assets = std::make_unique<GDX12DeviceResources>();
+            replica.Assets->Device = &owner;
+            replica.Assets->SRV_UAV_Heap = std::make_shared<GDX12DescriptorHeap>(&owner,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, TextureCube_StartIndex + TextureCube_RangeLength,
+                D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+        }
+        auto& binding = replica.Geometry;
+        if (vertexChanged)
+        {
+            binding.VertexAllocation = UploadSceneBuffer(owner, geometry.CPUVertices().data(), vertexUpload, techniqueReserveBytes);
+            binding.VertexResource = binding.VertexAllocation.Get();
+            binding.Vertices = primary.Vertices;
+            if (binding.VertexResource) binding.Vertices.BufferLocation = binding.VertexResource->GetGPUVirtualAddress();
+        }
+        if (indexChanged)
+        {
+            binding.IndexAllocation = UploadSceneBuffer(owner, geometry.CPUIndices().data(), indexUpload, techniqueReserveBytes);
+            binding.IndexResource = binding.IndexAllocation.Get();
+            binding.Indices = primary.Indices;
+            if (binding.IndexResource) binding.Indices.BufferLocation = binding.IndexResource->GetGPUVirtualAddress();
+        }
+        if (!pending.empty())
+        {
+            _textureUploadBudget = SceneReplicaUploadBatch;
+            _textureUploadDevice = &owner;
+            _sceneReplicaReserveBytes = techniqueReserveBytes;
+            for (const auto& item : pending)
+            {
+                item.Source->Load(*replica.Assets);
+                replica.TextureRevisions[*item.Name] = item.Source->Revision;
+            }
+            finishUpload();
+        }
+        replica.SourceTextures.clear();
+        for (auto it = replica.Assets->Textures.begin(); it != replica.Assets->Textures.end();)
+        {
+            const auto primaryTexture = _primaryResources.Textures.find(it->first);
+            if (primaryTexture != _primaryResources.Textures.end() && usedTextures.count(it->first) &&
+                _primaryResources.TextureReplicaLoaders.count(it->first))
+            {
+                replica.SourceTextures.emplace(primaryTexture->second.get(), it->second.get());
+                replica.TextureSlots.emplace(primaryTexture->second->GetSRV()->HeapIndex, it->second.get());
+                ++it;
+            }
+            else
+            {
+                replica.TextureRevisions.erase(it->first);
+                it = replica.Assets->Textures.erase(it);
+            }
+        }
+        refreshMetadata(replica);
+        replica.Ready = true;
+        if (!replacing || vertexUpload || indexUpload || !pending.empty())
+            Log::Info("Loading", "Scene replica on ", owner.GetDeviceFeatures().Name, ": ",
+                (vertexUpload + indexUpload) / MiB, " MiB of CPU geometry and ", pending.size(), " CPU textures uploaded");
+        _primaryResources.SceneReplicas.emplace(&owner, std::move(replica));
+    }
+    catch (const SceneReplicaUnavailable& error)
+    {
+        finishUpload();
+        return retry(error.what());
+    }
+    catch (const DxException& error)
+    {
+        finishUpload();
+        ThrowIfFailed(owner.GetDevice()->GetDeviceRemovedReason());
+        if (error.ErrorCode == E_OUTOFMEMORY || error.ErrorCode == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY))
+            return retry("scene replica allocation ran out of memory");
+        throw;
+    }
+    catch (const std::bad_alloc&)
+    {
+        finishUpload();
+        return retry("scene replica CPU loading ran out of memory");
+    }
+    catch (...)
+    {
+        finishUpload();
+        throw;
+    }
+    return {};
+}
+
+void RenderModule::RefreshSceneReplicas()
+{
+    if (_primaryResources.SceneReplicas.empty()) return;
+    const auto& geometry = *_primaryResources.GeometryBuffer;
+    const auto primary = geometry.FreezeRecordingBinding();
+    std::vector<GDX12Device*> refresh;
+    for (const auto& [owner, replica] : _primaryResources.SceneReplicas)
+    {
+        const bool changed = replica.MeshRevision != geometry.GetMeshCacheRevision() ||
+            replica.TextureRevision != _primaryResources.TextureRevision ||
+            replica.SourceRevision != _primaryResources.TextureReplicaSourceRevision ||
+            replica.MaterialRevision != _primaryResources.MaterialRevision;
+        if (!replica.Ready && !changed)
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (auto* adapter = owner->GetAdapter()) adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+            if (replica.RetrySettings == IConsoleVariable::ValueRevision() && replica.RetryBudget == info.Budget / (8 * MiB) &&
+                replica.RetryUsage == info.CurrentUsage / (8 * MiB)) continue;
+        }
+        if (!replica.Ready || changed || replica.Geometry.Vertices.SizeInBytes != primary.Vertices.SizeInBytes ||
+            replica.Geometry.Indices.SizeInBytes != primary.Indices.SizeInBytes)
+            refresh.push_back(const_cast<GDX12Device*>(owner));
+    }
+    for (auto* owner : refresh)
+        // Live usage includes the existing techniques and unchanged replicas.
+        if (const auto reason = PrepareSceneReplica(*owner, 0); !reason.empty())
+        {
+            Log::Warning("Loading", "Scene replica unavailable on ", owner->GetDeviceFeatures().Name, ": ", reason);
+            ResetWorldHistory();
+        }
 }
 
 GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture, ETextureType type, UINT maxDimension)
 {
     const auto existing = resources->Textures.find(name);
+    GDX12Texture* primaryReplicaSource = nullptr;
+    if (_textureUploadDevice && _textureUploadDevice != _primaryDevice.get())
+        primaryReplicaSource = _primaryResources.Textures.at(name).get();
+    const UINT originalIndex = primaryReplicaSource ? primaryReplicaSource->GetSRV()->HeapIndex : UINT_MAX;
     GDX12TextureDesc desc;
     desc.SRV_UAV_Heap = resources->SRV_UAV_Heap.get();
     desc.Format = desc.SRVDesc.Format = texture->GetFormat();
@@ -440,7 +839,7 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         desc.Width = mip.Width;
         desc.Height = mip.Height;
     }
-    GDX12ResourceHandle textureResource;
+    D3D12_RESOURCE_DESC texDesc{};
 
     bool convertToSRGB = type == Engine::Core::ETextureType::Color;
     if (convertToSRGB) { desc.Format = desc.SRVDesc.Format = FormatToSRGB(texture->GetFormat()); }
@@ -454,18 +853,17 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         desc.SRVDesc.TextureCube.ResourceMinLODClamp = 0.0f;
         if (existing != resources->Textures.end() && existing->second->ShaderViewDescription().ViewDimension != desc.SRVDesc.ViewDimension)
             throw std::logic_error("Cannot change the dimension of a texture binding: " + name);
-        desc.SRVHeapIndex = existing != resources->Textures.end() ? existing->second->GetSRV()->HeapIndex :
+        desc.SRVHeapIndex = originalIndex != UINT_MAX ? originalIndex :
+            existing != resources->Textures.end() ? existing->second->GetSRV()->HeapIndex :
             resources->SRV_UAV_Heap->GetAvailableIndex(TextureCube_StartIndex, TextureCube_RangeLength);
 
-        auto texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
             desc.Format, desc.Width, desc.Height,
             numArraySlices, numMipLevels, 1, 0,
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_TEXTURE_LAYOUT_UNKNOWN,
             D3D12_RESOURCE_DIMENSION_TEXTURE2D);
 
-        textureResource = resources->Device->CreateResource(D3D12_HEAP_TYPE_DEFAULT, texDesc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr);
     }
     else
     {
@@ -477,17 +875,24 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
         desc.SRVDesc.Texture2D.ResourceMinLODClamp = 0.0f;
         if (existing != resources->Textures.end() && existing->second->ShaderViewDescription().ViewDimension != desc.SRVDesc.ViewDimension)
             throw std::logic_error("Cannot change the dimension of a texture binding: " + name);
-        desc.SRVHeapIndex = existing != resources->Textures.end() ? existing->second->GetSRV()->HeapIndex :
+        desc.SRVHeapIndex = originalIndex != UINT_MAX ? originalIndex :
+            existing != resources->Textures.end() ? existing->second->GetSRV()->HeapIndex :
             resources->SRV_UAV_Heap->GetAvailableIndex(Texture2D_StartIndex, Texture2D_RangeLength);
 
-        auto texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        texDesc = CD3DX12_RESOURCE_DESC::Tex2D(
             desc.Format, desc.Width, desc.Height,
             numArraySlices, numMipLevels);
 
-        textureResource = resources->Device->CreateResource(D3D12_HEAP_TYPE_DEFAULT, texDesc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr);
     }
 
+    if (primaryReplicaSource)
+    {
+        const auto expected = primaryReplicaSource->GetResource()->D3DResource->GetDesc();
+        if (texDesc.Width != expected.Width || texDesc.Height != expected.Height || texDesc.Format != expected.Format ||
+            texDesc.MipLevels != expected.MipLevels || texDesc.DepthOrArraySize != expected.DepthOrArraySize ||
+            desc.SRVDesc.ViewDimension != primaryReplicaSource->ShaderViewDescription().ViewDimension)
+            throw SceneReplicaUnavailable("CPU source no longer matches primary texture " + name);
+    }
 
     UINT totalSubresources = numMipLevels * numArraySlices;
 
@@ -496,7 +901,6 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
     std::vector<UINT> rowCounts(totalSubresources);
     std::vector<UINT64> rowSizes(totalSubresources);
 
-    auto texDesc = textureResource->GetDesc();
     resources->Device->GetDevice()->GetCopyableFootprints(
         &texDesc, 0, totalSubresources,
         0, footprints.data(), rowCounts.data(), rowSizes.data(), &totalSize);
@@ -509,6 +913,14 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
     if (_textureUploadBudget && totalSize > _textureUploadBudget)
         OutputDebugStringA("Loading: one texture upload exceeds Loading.TransientBudgetMiB; uploading alone\n");
 
+    if (_textureUploadBudget)
+    {
+        const auto size = resources->Device->GetDevice()->GetResourceAllocationInfo(0, 1, &texDesc).SizeInBytes;
+        if (const auto reason = SceneReplicaMemoryLimit(*resources->Device, size + _sceneReplicaReserveBytes,
+                totalSize, 0); !reason.empty()) throw SceneReplicaUnavailable(reason);
+    }
+    auto textureResource = resources->Device->CreateResource(D3D12_HEAP_TYPE_DEFAULT, texDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr);
     auto uploadBuffer = resources->Device->CreateResource(D3D12_HEAP_TYPE_UPLOAD, uploadDesc,
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr);
 
@@ -831,6 +1243,8 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     });
     if (lastWorld)
     {
+        _primaryResources.SceneReplicas.clear();
+        _sceneReplicaAssetsPrepared = false;
         _transformCount = _instanceCount = _cameraCount = 0;
         _freeSkeletalInstances.clear();
         _meshSnapshots.clear();
@@ -1042,6 +1456,7 @@ void RenderModule::OnRender()
         _skeletalPreparationTimeMS = std::chrono::duration<double, std::milli>(Clock::now() - skeletalStarted).count();
     if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_MATERIALS))
         _primaryResources.UpdateMaterialCB(_materials);
+    RefreshSceneReplicas();
     CollectParticleEmitters();
     auto* timer = _primaryGPUTimer.get();
     auto* commands = timer ? _primaryDevice->GetCommandQueue()->GetCommandList() : nullptr;

@@ -62,6 +62,7 @@ public:
 	const GPUMesh* GetGPUMeshByHandle(MeshHandle handle);
     const std::vector<Vertex>& CPUVertices() const { return _vertexDataCPU; }
     const std::vector<uint32_t>& CPUIndices() const { return _indexDataCPU; }
+    const std::map<UINT, UINT>& SkinnedRanges() const { return _skinnedRanges; }
     uint64_t GetMeshCacheRevision() const { return _meshCacheRevision; }
     D3D12_GPU_VIRTUAL_ADDRESS GetVertexAddress() const
     { return _vertexBuffer ? _vertexBuffer->D3DResource->GetGPUVirtualAddress() : 0; }

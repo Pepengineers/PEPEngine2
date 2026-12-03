@@ -33,7 +33,7 @@ struct SceneLighting::ShadowVertexBaseline
 	bool CreatedForLocalShadows = false;
 	ComPtr<ID3D12Resource> Source;
 	GDX12ResourceHandle Data;
-	uint64_t Version = 0;
+	uint64_t Version = 0, MeshRevision = 0;
 	CompletionToken Ready;
 };
 
@@ -100,7 +100,7 @@ struct SceneLighting::RemoteShadows
 	std::vector<UINT> Lights;
 	UINT Count = 0;
 	UINT SunMask = 0, NearMask = 0;
-	uint64_t MeshRevision = UINT64_MAX, VertexDeformationRevision = 0, TextureRevision = UINT64_MAX;
+	uint64_t VertexDeformationRevision = 0;
 	bool ReportedVertexBaseline = false, ReportedVertexDelta = false;
 	bool Reported = false;
 };

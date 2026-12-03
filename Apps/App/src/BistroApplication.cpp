@@ -1,5 +1,6 @@
 #include "BistroApplication.h"
 #include "BistroIniMigration.h"
+#include "BistroMemoryBudget.h"
 #include "Rendering/BistroRenderPipeline.h"
 #include "App.Base/ECS/Components/ReflectionProbeComponent.h"
 #include "App.Base/BistroLightPlacements.h"
@@ -233,6 +234,15 @@ class BistroApplication final : public App
 		Engine::UI::EnableApplicationUIInput();
 		Engine::UI::HideSettings();
 		EnableLauncherSettingsReset();
+		_info.SetLaunchMemoryCheck([this](auto size, const auto& patch) { return CachedMemoryCheck(size, patch); });
+		Engine::UI::SetRenderSettingsCheck([this](const auto& patch) {
+			const auto size = _map ? _memoryOutput : _info.SelectedLaunch().Output;
+			const auto error = CachedMemoryCheck(size, patch);
+			if (!_map && !error.empty() && MemoryDemand(size, patch).LoadPeakBytes() <= MemoryDemand(size, {}).LoadPeakBytes())
+				return std::string{};
+			return error;
+		});
+		_benchmark.SetMemoryCheck([this](const auto& patch) { return CheckMemory(_memoryOutput, patch); });
 		Engine::UI::SetDebugReconstructionStatusVisible(false);
 #if !defined(_DEBUG) && !defined(DEBUG)
 		_autoBenchmarkPending = BistroBenchmark::AutoStart.GetValue() && !SkipAutomaticBenchmark();
@@ -248,15 +258,23 @@ class BistroApplication final : public App
 		for (const auto* part : {"Exterior/exterior.obj", "Interior/interior.obj"})
 			Require(std::filesystem::is_regular_file(scene / part), "Missing Bistro scene part");
 		auto render = Locator.GetModule<RenderModule>();
-		ReportLoading(L"Initializing the render pipeline and frame resources");
-		render->BeginSceneRendering();
-		ReportLoading(L"Preparing render targets for the selected output");
-		render->OnResize();
-		render->ResetWorldHistory();
 		auto scenes = Locator.GetModule<SceneManagerModule>();
 		_loadingPhase = BistroLoadingScreen::SceneAssets;
 		ReportLoading(L"Opening scene files");
+		const auto assets = WorldLoader::PrepareObjSceneFootprint(scene, true);
+		Require(bool(assets), "Cannot estimate Bistro scene memory");
+		PrepareMapQuality(map, *assets);
+		ReportLoading(L"Initializing the render pipeline and frame resources");
+		render->BeginSceneRendering();
+		render->OnResize();
+		render->ResetWorldHistory();
 		scenes->LoadMap(scene);
+		_loadedMaterialLimit = RenderModule::MaterialMaxDimension.GetValue();
+		const auto loaded = MemoryDemand(_memoryOutput, {});
+		_memoryResident = BistroMemory::Footprint{};
+		_memoryResident->SceneBytes = loaded.SceneBytes;
+		for (const auto kind : {BistroMemory::Resource::Geometry, BistroMemory::Resource::Textures, BistroMemory::Resource::Swapchain})
+			_memoryResident->Allocations[size_t(kind)] = loaded.Allocations[size_t(kind)];
 		_loadingPhase = BistroLoadingScreen::World;
 		ReportLoading(L"Preparing sunlight and reflection probes");
 		_map = std::make_unique<MapScene>();
@@ -287,6 +305,9 @@ class BistroApplication final : public App
 		ReportLoading(L"Building draw commands for the first frame");
 		IndirectCommandBuildSystem commands;
 		commands.Schedule(GetJobs(), world, 0).Complete();
+		PreparePeerReplicas(*render);
+		if (const auto error = ReplicaPlacementError({}); !error.empty()) throw std::runtime_error(error);
+		if (const auto error = CheckPeerMemory(_memoryOutput, {}); !error.empty()) throw std::runtime_error(error);
 		ReportLoading(L"Rendering the first frame");
 		Log::Info("Bistro", "Loaded ", map.Name, " / ", _mapMode == MapMode::Benchmark ? map.Route : "free camera");
 	}
@@ -294,6 +315,8 @@ class BistroApplication final : public App
 	{
 		auto render = Locator.GetModule<RenderModule>();
 		auto console = Locator.GetModule<ConsoleModule>();
+		if (!_map && _settingsPresented && !_memoryPreviewAttempted)
+			PrepareLauncherMemory();
 		if (!_map && _autoBenchmarkPending && _settingsPresented)
 		{
 			_autoBenchmarkPending = false;
@@ -307,6 +330,22 @@ class BistroApplication final : public App
 		if (std::exchange(_resizePending, false) && !bMinimized)
 		{
 			_openMapLastPresent.reset();
+			if (_map)
+			{
+				uint16_t width = 0, height = 0;
+				GetWindow()->GetWindowSize(width, height);
+				if (width && height && _memoryOutput != BistroPlacement::Size{width, height})
+				{
+					const auto reason = CheckMemory({width, height}, {});
+					if (!reason.empty())
+					{
+						StopBenchmark("output size exceeds the estimated GPU memory budget");
+						ReturnToSettings(reason);
+						return;
+					}
+					_memoryOutput = {width, height};
+				}
+			}
 			App::OnResize();
 		}
 		if (std::exchange(_leaveMap, false)) ReturnToSettings();
@@ -364,6 +403,9 @@ class BistroApplication final : public App
 		}
 		const auto framesBefore = _bistroPipeline->PresentedFrames();
 		App::Render(timer);
+		if (_bistroPipeline->PresentedFrames() != framesBefore &&
+		    (_memoryRevision != IConsoleVariable::ValueRevision() || _memoryOutput != _residentOutput))
+			RememberResidentMemory(*render);
 		if (_loadingScreen)
 		{
 			const bool cancelled = _loadingScreen->Cancelled();
@@ -502,6 +544,10 @@ class BistroApplication final : public App
 		try
 		{
 			if (output) SetMapWindow(*output);
+			uint16_t width = 0, height = 0;
+			GetWindow()->GetWindowSize(width, height);
+			_memoryOutput = output.value_or(BistroPlacement::Size{width, height});
+			Require(_memoryOutput.first && _memoryOutput.second, "Bistro needs a nonempty output size");
 			_loadingPhase = BistroLoadingScreen::Renderer;
 			_loadingScreen.emplace(GetWindow()->GetWindowHandle(), std::filesystem::u8path(map.Name).wstring(),
 				output ? _mapMonitor : nullptr);
@@ -516,7 +562,12 @@ class BistroApplication final : public App
 					GetWindow()->UpdateClientSize(width, height);
 					const auto* frame = Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData();
 					if (width && height && (width != frame->WindowWidth || height != frame->WindowHeight))
+					{
+						if (const auto reason = CheckMemory({width, height}, {}); !reason.empty())
+							throw std::runtime_error(reason);
+						_memoryOutput = {width, height};
 						App::OnResize();
+					}
 				}
 				Timer.Tick(0);
 #if defined(_DEBUG) || defined(DEBUG)
@@ -553,6 +604,24 @@ class BistroApplication final : public App
 		render->BeginSettingsRendering();
 		Locator.GetModule<SceneManagerModule>()->Uninitialize();
 		_map.reset();
+		if (_memoryResident)
+			for (size_t i = 0; i < _memoryResident->Allocations.size(); ++i)
+				if (i != size_t(BistroMemory::Resource::Geometry) && i != size_t(BistroMemory::Resource::Textures) &&
+				    i != size_t(BistroMemory::Resource::GBuffer) && i != size_t(BistroMemory::Resource::Sun) &&
+				    i != size_t(BistroMemory::Resource::LocalShadows))
+					_memoryResident->Allocations[i] = {};
+		_residentPeerMemory.clear();
+		_peerReplicaStatus.clear();
+		_memoryRevision = UINT64_MAX;
+		_residentOutput = {};
+		_memoryUiResults.clear();
+		if (!_startupQualityRestore.empty())
+		{
+			if (const auto restored = Locator.GetModule<ConsoleModule>()->ApplyPatch(_startupQualityRestore);
+			    !restored.Error.empty())
+				Log::Warning("Memory", "Cannot restore launcher quality: ", restored.Error);
+			_startupQualityRestore.clear();
+		}
 		_mapMode = MapMode::Debug;
 		if (std::exchange(_windowChanged, false))
 		{
@@ -627,6 +696,375 @@ class BistroApplication final : public App
 		submissions.EndBenchmarkWaits();
 		submissions.TakeBenchmarkPackets();
 	}
+	void PrepareLauncherMemory()
+	{
+		_memoryPreviewAttempted = true;
+		const auto& map = *_info.SelectedLaunch().Level;
+		const auto directory = std::filesystem::absolute(ASSETS_FOLDER) / map.Scene;
+		_loadingPhase = BistroLoadingScreen::SceneAssets;
+		_loadingScreen.emplace(GetWindow()->GetWindowHandle(), L"Estimating Bistro GPU memory", nullptr);
+		try
+		{
+			if (!LoadWithProgress(L"Reading scene sizes", [&] {
+				if (const auto assets = WorldLoader::PrepareObjSceneFootprint(directory, false))
+					_memoryScene = DescribeMemoryScene(*assets, false);
+			}))
+				_autoBenchmarkPending = false;
+		}
+		catch (const std::exception& error)
+		{
+			Log::Warning("Memory", "Cannot estimate Bistro memory in settings: ", error.what());
+		}
+		_loadingScreen.reset();
+		_memoryUiResults.clear();
+		Timer.Tick(0);
+	}
+
+	BistroPlacement::Size ReuseInternalSize(const ConsoleModule& console, BistroPlacement::Size size,
+	    const ConsoleVariablePatch& patch) const
+	{
+		const BistroMemory::Detail::Settings settings{console, patch};
+		const std::array<int, 3> reconstruction{settings.Int(L"Render.Upscaler.Provider"),
+		    settings.Int(L"Render.Upscaler.Quality"), settings.Int(L"Render.Post.Adapter", -1)};
+		return size == _residentOutput && reconstruction == _residentReconstruction ? _residentInternal : BistroPlacement::Size{};
+	}
+
+	BistroMemory::Scene LiveMemoryScene()
+	{
+		auto result = _memoryScene;
+		{
+			const auto [vertex, index] = Locator.GetModule<RenderModule>()->SceneGeometrySizes();
+			result.VertexBytes = (std::max)(result.VertexBytes, vertex);
+			result.IndexBytes = (std::max)(result.IndexBytes, index);
+		}
+		return result;
+	}
+
+	BistroMemory::Footprint MemoryDemand(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	{
+		const auto console = Locator.GetModule<ConsoleModule>();
+		auto* device = Locator.GetModule<RenderModule>()->GetPrimaryDevice();
+		const auto internal = ReuseInternalSize(*console, size, patch);
+		if (!_map)
+			return BistroMemory::Demand(*console, *device, size, LiveMemoryScene(), patch, internal);
+		auto active = patch;
+		active.emplace_back(RenderModule::MaterialMaxDimension.GetName(), std::to_string(_loadedMaterialLimit));
+		return BistroMemory::Demand(*console, *device, size, LiveMemoryScene(), active, internal);
+	}
+
+	std::string ReplicaPlacementError(const ConsoleVariablePatch& patch)
+	{
+		if (!_map) return {};
+		const auto console = Locator.GetModule<ConsoleModule>();
+		const BistroMemory::Detail::Settings settings{*console, patch};
+		auto render = Locator.GetModule<RenderModule>();
+		auto& submit = _bistroPipeline->BenchmarkSubmissions();
+		const auto check = [&](std::wstring_view name) -> std::string {
+			const auto index = settings.Int(name, -1);
+			if (index < 0 || index == settings.Int(L"Render.Device.PrimaryAdapter")) return {};
+			const auto id = submit.SelectAdapter(index);
+			if (id && render->HasSceneReplica(submit.Device(id))) return {};
+			const auto found = _peerReplicaStatus.find(index);
+			return found == _peerReplicaStatus.end() || found->second.empty()
+			    ? "Requested GPU has no scene replica" : found->second;
+		};
+		const int quality = settings.Int(L"Render.ReflectionProbes.Enabled") ? settings.Int(L"Render.ReflectionProbes.Quality") : 0;
+		const int count = settings.Int(L"Render.ReflectionProbes.Count");
+		if (quality)
+			for (int i = 0; i < (count && !settings.Int(L"Render.ReflectionProbes.UseQualityPreset") ? count : quality) &&
+			                i < int(BistroReflections::AdapterNames.size()); ++i)
+				if (const auto reason = check(BistroReflections::AdapterNames[i]); !reason.empty()) return reason;
+		if (const auto reason = check(L"Render.WBOIT.Adapter"); !reason.empty()) return reason;
+		if (settings.Int(L"Render.Shadows.Sun.Resolution") > 0)
+			if (const auto reason = check(L"Render.Shadows.Sun.Adapter"); !reason.empty()) return reason;
+		if (settings.Int(L"Render.Shadows.Local.Resolution") > 0)
+			for (int page = 0; page < settings.Int(L"Render.Shadows.Local.AtlasCount"); ++page)
+			{
+				RegisterLocalShadowPageSettings(UINT(page));
+				if (const auto reason = check(LocalShadowPageAdapterName(UINT(page))); !reason.empty()) return reason;
+			}
+		return {};
+	}
+
+	void ReadAllocatedShadows(BistroMemory::Footprint& resident, BistroRender::Id owner)
+	{
+		using Resource = BistroMemory::Resource;
+		const auto& sun = resident.Allocations[size_t(Resource::Sun)].Shape;
+		const auto actual = _bistroPipeline->AllocatedShadowMemory(owner, sun.empty() ? 0u : UINT(sun.front()));
+		resident.Allocations[size_t(Resource::Sun)].Size = actual.Sun;
+		auto& local = resident.Allocations[size_t(Resource::LocalShadows)];
+		local.Size = local.RetiresBeforeReplacement = actual.Local;
+		resident.Allocations[size_t(Resource::ProbeVertices)].Size = actual.ProbePose;
+		resident.Allocations[size_t(Resource::ShadowBaseline)].Size = actual.ShadowBaseline;
+		resident.Allocations[size_t(Resource::SunVertices)].Size = actual.SunPose;
+		resident.Allocations[size_t(Resource::LocalShadowVertices)].Size = actual.LocalPose;
+	}
+
+	static void ObserveWaterRing(BistroMemory::Footprint& resident, uint64_t shared)
+	{
+		if (!resident.UnifiedMemory) return;
+		auto& water = resident.Allocations[size_t(BistroMemory::Resource::Water)];
+		const uint64_t predicted = (std::min)(water.Size, resident.WaterSharedBytes);
+		water.Size = water.Size - predicted + (std::min)(predicted, shared);
+	}
+
+	uint64_t WaterSharedResident(const ConsoleModule& console, const ConsoleVariablePatch& patch) const
+	{
+		const BistroMemory::Detail::Settings settings{console, patch};
+		const int owner = settings.Int(L"Render.Water.Adapter", -1);
+		return owner >= 0 ? _bistroPipeline->WaterSharedBytes(BistroRender::Id(owner + 1)) : 0;
+	}
+
+	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	{
+		if (!size.first || !size.second) return {};
+		if (const auto error = ReplicaPlacementError(patch); !error.empty()) return error;
+		const auto console = Locator.GetModule<ConsoleModule>();
+		auto* device = Locator.GetModule<RenderModule>()->GetPrimaryDevice();
+		const auto required = MemoryDemand(size, patch);
+		auto resident = _memoryResident.value_or(BistroMemory::Footprint{});
+		const auto render = Locator.GetModule<RenderModule>();
+		const auto* common = render->GetRenderPipelineCommonData();
+		const size_t swap = size_t(BistroMemory::Resource::Swapchain);
+		if (size == BistroPlacement::Size{common->WindowWidth, common->WindowHeight})
+			resident.Allocations[swap] = required.Allocations[swap];
+		else
+			resident.Allocations[swap] = {};
+		auto& geometry = resident.Allocations[size_t(BistroMemory::Resource::Geometry)];
+		geometry.Size = (std::min)(geometry.Size, render->SceneGeometryAllocatedBytes());
+		auto& material = resident.Allocations[size_t(BistroMemory::Resource::Textures)];
+		if (!material.Shape.empty())
+			material.Size = (std::min)(material.Size, render->ImportedMaterialBytes(UINT(material.Shape.front())));
+		ReadAllocatedShadows(resident, 0);
+		auto& sun = resident.Allocations[size_t(BistroMemory::Resource::Sun)];
+		const auto& requestedSun = required.Allocations[size_t(BistroMemory::Resource::Sun)];
+		// Primary CSM keeps its destination atlas when only the remote cascade placement changes.
+		if (!sun.Shape.empty() && !requestedSun.Shape.empty() && sun.Shape.front() == requestedSun.Shape.front())
+			sun.Shape = requestedSun.Shape;
+
+		ObserveWaterRing(resident, WaterSharedResident(*console, {}));
+		const auto shared = WaterSharedResident(*console, patch);
+		if (const auto reason = BistroMemory::CheckWorkingMemory(*device, required, resident, shared, true); !reason.empty())
+			return reason;
+		const auto& before = resident.LocalNis;
+		const auto& next = required.LocalNis;
+		// Different effect settings can still use the same local NIS and engine-owned render targets.
+		// SDK contexts and motion-blur tiles have independent replacement lifetimes.
+		const auto post = size_t(BistroMemory::Resource::Post);
+		const bool changedPost = _map && resident.Allocations[post].Size &&
+			resident.Allocations[post].Shape != required.Allocations[post].Shape;
+		const auto retainedPost = changedPost && before.SameStack(next) ? _bistroPipeline->ReusableNisTargets(
+			next.Grid.first, next.Grid.second, next.Display.first, next.Display.second,
+			before.Ssr && next.Ssr, before.Dof && next.Dof, before.MotionBlur && next.MotionBlur) : 0;
+		const auto admission = BistroMemory::Check(*device, required, resident, retainedPost);
+		if (!admission.Fits()) return admission.Reason();
+		return CheckPeerMemory(size, patch);
+	}
+
+	std::string CheckPeerMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	{
+		if (_peerReplicaStatus.empty()) return {};
+		const auto console = Locator.GetModule<ConsoleModule>();
+
+		auto& submit = _bistroPipeline->BenchmarkSubmissions();
+		for (const auto& [index, status] : _peerReplicaStatus)
+		{
+			const auto id = submit.SelectAdapter(index);
+			if (!id)
+			{
+				auto& primary = submit.Device(0);
+				if (BistroMemory::Demand(*console, primary, size, _memoryScene, patch, {}, index).ResidentBytes())
+					return status;
+				continue;
+			}
+			auto& peer = submit.Device(id);
+			const auto demand = BistroMemory::Demand(*console, peer, size, LiveMemoryScene(), patch, ReuseInternalSize(*console, size, patch), index);
+			if (!demand.ResidentBytes()) continue;
+			const auto previous = _residentPeerMemory.find(index);
+			auto resident = previous == _residentPeerMemory.end() ? BistroMemory::Footprint{} : previous->second;
+			ReadAllocatedShadows(resident, id);
+
+			const auto shared = _bistroPipeline->WaterSharedBytes(id);
+			ObserveWaterRing(resident, shared);
+			if (const auto reason = BistroMemory::CheckWorkingMemory(peer, demand, resident, shared, false); !reason.empty())
+				return submit.AdapterLabel(id) + " " + reason;
+			const auto check = BistroMemory::Check(peer, demand, resident);
+			if (!check.Fits()) return submit.AdapterLabel(id) + " " + check.Reason();
+		}
+		return {};
+	}
+
+	std::string CachedMemoryCheck(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		const auto revision = IConsoleVariable::ValueRevision();
+		if (_memoryUiSize != size || _memoryUiRevision != revision || now >= _memoryUiExpiry)
+		{
+			_memoryUiSize = size;
+			_memoryUiRevision = revision;
+			_memoryUiExpiry = now + std::chrono::milliseconds(500);
+			_memoryUiResults.clear();
+		}
+		const auto existing = _memoryUiResults.find(patch);
+		if (existing != _memoryUiResults.end()) return existing->second;
+		return _memoryUiResults.try_emplace(patch, CheckMemory(size, patch)).first->second;
+	}
+
+	BistroMemory::Scene DescribeMemoryScene(const WorldLoader::ObjAssetFootprint& assets, bool loadCharacters)
+	{
+		const auto actors = BistroCharacters::DescribeGeometry(loadCharacters);
+		return {assets.VertexBytes + actors.SourceVertices + actors.PosedVertices, assets.IndexBytes + actors.Indices,
+		    assets.Textures, 0, actors.PosedVertices};
+	}
+
+	void PrepareMapQuality(const BistroRun::Map& map, const WorldLoader::ObjAssetFootprint& assets)
+	{
+		_memoryScene = DescribeMemoryScene(assets, true);
+		_memoryUiResults.clear();
+		const auto* launch = _benchmark.PendingLaunch();
+		const bool automatic = launch && launch->Kind != BistroRun::Mode::Manual;
+		ConsoleVariablePatch patch = launch ? launch->Settings : ConsoleVariablePatch{};
+		if (automatic)
+		{
+			const auto console = Locator.GetModule<ConsoleModule>();
+			const auto set = [&](std::wstring_view name, std::string value) {
+				const auto found = std::find_if(patch.begin(), patch.end(), [&](const auto& entry) {
+					return entry.first.size() == name.size() && _wcsnicmp(entry.first.data(), name.data(), name.size()) == 0;
+				});
+				if (found == patch.end())
+				{
+					patch.emplace_back(name, std::move(value));
+					return patch.size() - 1;
+				}
+				found->second = std::move(value);
+				return size_t(std::distance(patch.begin(), found));
+			};
+			constexpr std::wstring_view suffix = L".Adapter";
+			for (const auto* variable : console->GetConsoleVariables(L"Render."))
+			{
+				const auto name = variable->GetName();
+				if (!variable->HasFlag(EConsoleVariableFlags::ReadOnly) && name.size() > suffix.size() &&
+				    std::wstring_view(name).substr(name.size() - suffix.size()) == suffix)
+					set(name, "-1");
+			}
+			std::vector<std::pair<size_t, std::vector<int>>> levels;
+			for (const auto& technique : map.Techniques)
+			{
+				if (!technique.Quality || (technique.Enable && !console->FindConsoleVariable(technique.Enable).GetBool()))
+					continue;
+				const auto& variable = console->FindConsoleVariable(technique.Quality);
+				std::vector<int> choices;
+				if (technique.Id == BistroPlacement::TechniqueId::SunShadows) choices = {512, 1024, 2048, 4096};
+				else if (technique.Id == BistroPlacement::TechniqueId::LocalShadows) choices = {128, 256, 512, 1024};
+				else
+					for (int i = 0; i < variable.GetEnumCount(); ++i)
+					{
+						const int level = variable.GetEnumFirstValue() + i;
+						const auto name = variable.GetEnumValueName(level);
+						if (name == "Low" || name == "Mid" || name == "Medium" || name == "High" ||
+						    name == "Epic" || name == "Ultra") choices.push_back(level);
+					}
+				choices.erase(std::remove_if(choices.begin(), choices.end(), [&](int level) {
+					return !variable.IsValidString(std::to_string(level));
+				}), choices.end());
+				if (choices.empty() || (technique.ScaledOff && !variable.GetInt())) continue;
+				if (technique.Id == BistroPlacement::TechniqueId::ReflectionProbes)
+					set(L"Render.ReflectionProbes.UseQualityPreset", "true");
+				const size_t index = set(technique.Quality, std::to_string(choices.back()));
+				levels.emplace_back(index, std::move(choices));
+			}
+			if (!CheckMemory(_memoryOutput, patch).empty())
+			{
+				for (const auto& [index, choices] : levels) patch[index].second = std::to_string(choices.front());
+				if (!CheckMemory(_memoryOutput, patch).empty())
+				{
+					const auto limit = RenderModule::MaterialMaxDimension.GetValue();
+					for (const UINT mip : {2048u, 1024u, 512u, 256u})
+					{
+						if (limit && mip >= limit) continue;
+						set(RenderModule::MaterialMaxDimension.GetName(), std::to_string(mip));
+						if (CheckMemory(_memoryOutput, patch).empty()) break;
+					}
+				}
+				if (CheckMemory(_memoryOutput, patch).empty())
+					for (const auto& [index, choices] : levels)
+						for (auto it = choices.rbegin(); it != choices.rend(); ++it)
+						{
+							patch[index].second = std::to_string(*it);
+							if (CheckMemory(_memoryOutput, patch).empty()) break;
+						}
+			}
+			if (const auto reason = CheckMemory(_memoryOutput, patch); !reason.empty())
+				throw std::runtime_error(reason);
+			if (const auto applied = console->ApplyPatch(patch, &_startupQualityRestore); !applied.Error.empty())
+				throw ConsoleConfigError(applied.Error);
+		}
+		else if (const auto reason = CheckMemory(_memoryOutput, patch); !reason.empty())
+			throw std::runtime_error(reason);
+	}
+
+	void PreparePeerReplicas(RenderModule& render)
+	{
+		const auto console = Locator.GetModule<ConsoleModule>();
+		auto& submit = _bistroPipeline->BenchmarkSubmissions();
+		for (const int index : submit.BenchmarkAdapterIndices(true))
+		{
+			const auto id = submit.SelectAdapter(index);
+			if (!id)
+			{
+				_peerReplicaStatus.emplace(index, "Requested GPU is unavailable: " + submit.AdapterLabel(index + 1));
+				continue;
+			}
+			auto& peer = submit.Device(id);
+			const auto owner = std::to_string(index);
+			const auto requested = BistroMemory::PeerTechniqueBytes(*console, peer, _memoryOutput, index, LiveMemoryScene());
+			RegisterLocalShadowPageSettings(0);
+			const std::wstring roles[]{BistroReflections::AdapterNames.front(), L"Render.WBOIT.Adapter",
+			    L"Render.Shadows.Sun.Adapter", LocalShadowPageAdapterName(0)};
+			uint64_t reserve = (std::numeric_limits<uint64_t>::max)();
+			for (const auto& role : roles)
+			{
+				const auto bytes = BistroMemory::PeerTechniqueBytes(*console, peer, _memoryOutput, index, LiveMemoryScene(),
+				    {{role, owner}});
+				if (bytes) reserve = (std::min)(reserve, bytes);
+			}
+			const auto reasonReserve = _mapMode == MapMode::Benchmark && _benchmark.PendingLaunch() &&
+			    _benchmark.PendingLaunch()->Kind == BistroRun::Mode::Manual && requested ? requested : reserve;
+			const auto allocationReserve = reasonReserve == (std::numeric_limits<uint64_t>::max)() ? 0 : reasonReserve;
+			ReportLoading(L"Preparing a scene replica on " + std::filesystem::u8path(submit.AdapterLabel(id)).wstring());
+			auto reason = render.PrepareSceneReplica(peer, allocationReserve);
+			if (!reason.empty())
+			{
+				reason = submit.AdapterLabel(id) + " has no scene replica: " + reason;
+				Log::Warning("Memory", reason);
+			}
+			_peerReplicaStatus.emplace(index, std::move(reason));
+		}
+	}
+
+	void RememberResidentMemory(RenderModule& render)
+	{
+		const auto* common = render.GetRenderPipelineCommonData();
+		const BistroPlacement::Size internal{common->DownscaledWidth, common->DownscaledHeight};
+		const auto console = Locator.GetModule<ConsoleModule>();
+		const ConsoleVariablePatch sceneSettings{{std::wstring(RenderModule::MaterialMaxDimension.GetName()), std::to_string(_loadedMaterialLimit)}};
+		_memoryResident = BistroMemory::Demand(*console, *render.GetPrimaryDevice(), _memoryOutput, LiveMemoryScene(), sceneSettings, internal);
+		_residentInternal = internal;
+		const BistroMemory::Detail::Settings settings{*console, sceneSettings};
+		_residentReconstruction = {settings.Int(L"Render.Upscaler.Provider"), settings.Int(L"Render.Upscaler.Quality"),
+		    settings.Int(L"Render.Post.Adapter", -1)};
+		auto& submit = _bistroPipeline->BenchmarkSubmissions();
+		for (const auto& [index, status] : _peerReplicaStatus)
+		{
+			const auto id = submit.SelectAdapter(index);
+			if (id)
+				_residentPeerMemory[index] = BistroMemory::Demand(*console, submit.Device(id), _memoryOutput, LiveMemoryScene(), {}, internal, index);
+		}
+		_residentOutput = _memoryOutput;
+		_memoryRevision = IConsoleVariable::ValueRevision();
+		_memoryUiResults.clear();
+	}
+
 	void EnableLauncherSettingsReset()
 	{
 		Engine::UI::SetSettingsReset([this] { return ResetRenderParameters(); });
@@ -695,6 +1133,18 @@ class BistroApplication final : public App
 	};
 	std::unique_ptr<MapScene> _map;
 	BistroBenchmark _benchmark;
+	BistroMemory::Scene _memoryScene;
+	std::optional<BistroMemory::Footprint> _memoryResident;
+	bool _memoryPreviewAttempted = false;
+	UINT _loadedMaterialLimit = 0;
+	std::array<int, 3> _residentReconstruction{};
+	BistroPlacement::Size _memoryOutput{}, _residentOutput{}, _residentInternal{}, _memoryUiSize{};
+	uint64_t _memoryRevision = UINT64_MAX, _memoryUiRevision = UINT64_MAX;
+	std::map<int, std::string> _peerReplicaStatus;
+	std::map<int, BistroMemory::Footprint> _residentPeerMemory;
+	std::chrono::steady_clock::time_point _memoryUiExpiry{};
+	std::map<ConsoleVariablePatch, std::string> _memoryUiResults;
+	ConsoleVariablePatch _startupQualityRestore;
 	BistroTaskbar _taskbar;
 	bool _autoBenchmarkPending = false;
 	BistroInfoPanel _info;

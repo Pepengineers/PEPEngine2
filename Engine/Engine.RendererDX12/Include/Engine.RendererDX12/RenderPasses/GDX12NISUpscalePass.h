@@ -5,6 +5,9 @@
 class GDX12NISUpscalePass final : public GDX12RenderPass
 {
 public:
+    static constexpr DXGI_FORMAT OutputFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    static constexpr UINT CoefficientCount = 2;
+    static D3D12_RESOURCE_DESC CoefficientTextureDesc();
     explicit GDX12NISUpscalePass(float ratio = 1.5f);
     void Setup(GDX12DeviceResources* resources, RenderPipelineCommonData* common) override;
     void QueryRenderTargetResolution() override;
@@ -20,6 +23,6 @@ private:
     UINT _blockHeight = 0;
     std::unique_ptr<GDX12RootSignature> _root;
     ComPtr<ID3D12PipelineState> _pipeline;
-    std::array<GDX12Texture, 2> _coefficients;
+    std::array<GDX12Texture, CoefficientCount> _coefficients;
     GDX12Texture _output;
 };

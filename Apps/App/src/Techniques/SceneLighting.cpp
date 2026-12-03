@@ -215,8 +215,49 @@ SceneLighting::~SceneLighting()
 		_deferred.ClearDenendencies();
 	}
 }
+const std::set<UINT>& SceneLighting::MaskedShadowTextureSlots(UINT slot) const
+{
+	if (_maskedShadowTextureSlots) return *_maskedShadowTextureSlots;
+	auto& slots = _maskedShadowTextureSlots.emplace();
+	auto& commands = *_resources.IndirectCommandsCache;
+	auto& frame = *_resources.FrameConstants.at(slot);
+	for (UINT i = 0; i < commands.GetElementCount(); ++i)
+	{
+		const auto& command = commands.GetCPUData()[i];
+		if (!command.InstanceCount || !command.IndexCountPerInstance ||
+		    command.InstanceID >= frame.InstanceCache->GetElementCount()) continue;
+		const auto& instance = frame.InstanceCache->GetCPUData()[command.InstanceID];
+		if (!instance.CastsShadows || instance.MaterialIndex >= frame.MaterialCache->GetElementCount()) continue;
+		const auto& material = frame.MaterialCache->GetCPUData()[instance.MaterialIndex];
+		if (material.RenderLayer == UINT(MaterialType::Masked) && !material.ReflectionProbePreview)
+			slots.insert(material.DiffuseIndex);
+	}
+	return slots;
+}
+
+bool SceneLighting::HasRemoteShadowInputs(QueueSubmission& submissions, Id owner) const
+{
+	if (!owner) return true;
+	const auto* replica = _resources.FindSceneReplica(submissions.Device(owner));
+	if (!replica || !replica->Geometry.VertexResource || !replica->Geometry.IndexResource) return false;
+	const auto& slots = MaskedShadowTextureSlots(_resources.CurrFrameConstantsIndex);
+	return std::all_of(slots.begin(), slots.end(), [&](UINT index) {
+		return index < Texture2D_RangeLength && replica->TextureAt(Texture2D_StartIndex + index);
+	});
+}
+
+uint64_t SceneLighting::AllocatedSsrTargets(UINT width, UINT height) const
+{
+	if (!_ssr) return 0;
+	uint64_t bytes = 0;
+	for (auto* image : {&_ssr->_color, &_ssr->_fallback, &_ssr->_radiance, &_ssr->_roughness, &_ssr->_motion})
+		bytes += GDX12RenderHelpers::AllocatedTextureBytes(image, width, height);
+	return bytes;
+}
+
 void SceneLighting::UpdateLocalShadowProfile(Executor& primary)
 {
+	_maskedShadowTextureSlots.reset();
 	auto& submit = *primary.Submissions();
 	const auto requested = GetLocalShadowProfile(_resources.ShadowQuality.LocalResolution);
 	const UINT pages = _resources.ShadowQuality.LocalAtlasCount;
@@ -227,6 +268,7 @@ void SceneLighting::UpdateLocalShadowProfile(Executor& primary)
 	{
 		const auto& adapters = _resources.LocalShadowPageAdapters;
 		if (page < adapters.size()) owners[page] = submit.SelectAdapter(adapters[page]);
+		if (!HasRemoteShadowInputs(submit, owners[page])) owners[page] = 0;
 		if (owners[page])
 		{
 			const auto& configured = _resources.LocalShadowPageSync;
@@ -340,7 +382,8 @@ void SceneLighting::Freeze(SceneGeometry& geometry, UINT slot, const std::shared
 	_localShadows->Freeze(slot, vegetation, frame.Width, frame.Height);
 	_sunShadows->Freeze(slot, _localShadows->CastersRebuilt(), _localShadows->ChangedCasterBounds(), vegetation);
 	auto& sun = _sunShadows->_slots.at(slot);
-	const Id sunOwner = submissions->SelectAdapter(SunShadowAdapter.GetValue());
+	Id sunOwner = submissions->SelectAdapter(SunShadowAdapter.GetValue());
+	if (!HasRemoteShadowInputs(*submissions, sunOwner)) sunOwner = 0;
 	const UINT cascadeCount = _resources.ShadowSettings.CascadeCount;
 	const UINT nearCount = sunOwner ? (std::min)(cascadeCount, SunShadowNearCount.GetValue()) : cascadeCount;
 	const UINT active = (1u << cascadeCount) - 1;

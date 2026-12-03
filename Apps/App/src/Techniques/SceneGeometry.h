@@ -60,6 +60,7 @@ class SceneGeometry
 	void SkinningSubmitted(UINT slot, uint64_t order, CompletionToken);
 	void RetireSkinning(UINT slot, const QueueSubmission&);
 	void DrainSkinning();
+	std::vector<std::pair<UINT, UINT>> ActiveSkinVertexRanges() const;
 	void AppendSkinningOwners(UINT slot, std::vector<std::pair<std::string, Id>>& owners) const
 	{
 		const auto& frame = _slots.at(slot);

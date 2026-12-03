@@ -82,7 +82,7 @@ class ProbeInputMirror
             const UINT64 stagingBytes = mirror.Footprints.empty() ? item.TransferBytes : mirror.Bytes;
             if (offset > UINT64_MAX - stagingBytes)
                 throw std::overflow_error("Probe input transfer exceeds buffer size range");
-            _bytes = offset + stagingBytes;
+            if (stagingBytes) _bytes = offset + stagingBytes;
             _payloadBytes += item.TransferBytes;
             _pending.emplace(source, std::move(item));
         }
@@ -90,6 +90,14 @@ class ProbeInputMirror
     }
 
     UINT64 TransferBytes() const { return _payloadBytes; }
+    uint64_t LocalBufferBytes(ID3D12Resource* source) const
+    {
+        const auto it = _mirrors.find(source);
+        if (it == _mirrors.end()) return 0;
+        const auto* allocation = it->second.Local.GetAllocation();
+        return allocation ? allocation->GetSize() : 0;
+    }
+
     bool Contains(ID3D12Resource* source) const { return _mirrors.count(source) != 0; }
     bool PendingCopy(ID3D12Resource* source) const { return _pending.count(source) != 0; }
     UINT64 PendingTransferBytes(ID3D12Resource* source) const
@@ -260,18 +268,33 @@ class ProbeInputMirror
             throw std::logic_error("Probe input transfer uses the wrong graph device");
         _sealed = true;
         if (_pending.empty()) return Invalid;
-        const UINT64 bytes = (std::max)(UINT64(1), _bytes);
-        if (bytes > _capacity)
+        // Canonical scene buffers are also drawn from the owner's DIRECT queue.
+        // Record owner-local baseline reads there so independent graphs agree on buffer state.
+        if (importing && std::any_of(_pending.begin(), _pending.end(), [](const auto& entry) {
+                return !entry.second.BaselineRanges.empty();
+            })) queue = Queue::Direct;
+        // Begin is after the last owner read. Drop a large transient high-water
+        // allocation once a smaller dynamic snapshot can replace it safely.
+        constexpr UINT64 retainedBytes = 16ull * 1024 * 1024;
+        if (_capacity > retainedBytes && _bytes <= _capacity / 4)
         {
-            auto replacement = _submit.CreateTransferBuffer(_remote, bytes);
-            std::swap(_transfer, replacement);
-            _capacity = bytes;
+            _transfer = {};
+            _capacity = 0;
         }
-        auto* shared = _transfer.Resources[importing ? 1 : 0].Get();
+        if (_bytes > _capacity)
+        {
+            _transfer = {};
+            _capacity = 0;
+            _transfer = _submit.CreateTransferBuffer(_remote, _bytes);
+            _capacity = _bytes;
+        }
+        auto* shared = _bytes ? _transfer.Resources[importing ? 1 : 0].Get() : nullptr;
         constexpr State copySource = D3D12_RESOURCE_STATE_COPY_SOURCE;
         constexpr State copyDest = D3D12_RESOURCE_STATE_COPY_DEST;
-        std::vector<Access> accesses{{NativeWork::ResourceFor(graph, bindings, shared, "probe shared inputs"),
-                                      importing ? Mode::Read : Mode::Write, importing ? copySource : copyDest}};
+        std::vector<Access> accesses;
+        if (shared)
+            accesses.push_back({NativeWork::ResourceFor(graph, bindings, shared, "probe shared inputs"),
+                importing ? Mode::Read : Mode::Write, importing ? copySource : copyDest});
         struct Copy
         {
             ID3D12Resource* Resource;
@@ -285,6 +308,8 @@ class ProbeInputMirror
         std::vector<Copy> copies;
         for (const auto& [source, item] : _pending)
         {
+            // The primary vertex dependency also gates an owner-local skin patch.
+            if (!importing && !item.TransferBytes && item.Patches.empty()) continue;
             auto& mirror = _mirrors.at(source);
             auto* resource = importing ? mirror.Local.Get() : mirror.Source.Get();
             const Id id = importing ? NativeWork::ResourceFor(graph, bindings, resource, "probe owner-local input") : item.Source;
@@ -340,6 +365,7 @@ class ProbeInputMirror
             }
         }, {}, queue);
         graph.Operations[operation].TransferBytes = _payloadBytes;
+        if (!importing && !_bytes) graph.Operations[operation].SideEffect = true;
         return operation;
     }
 

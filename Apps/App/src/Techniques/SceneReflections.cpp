@@ -87,6 +87,7 @@ struct SceneReflections::Remote
     struct GeometryVersion
     {
         uint64_t Mesh = UINT64_MAX, Deformation = 0;
+        bool Posed = false;
     } MirroredGeometry, PlannedGeometry;
     bool WorkPlanned = false;
 };
@@ -111,6 +112,12 @@ SceneReflections::SceneReflections(GDX12DeviceResources& r, RenderPipelineCommon
         _black.D3DResource->Unmap(0, nullptr);
     }
 }
+uint64_t SceneReflections::PosedBufferBytes(Id owner, ID3D12Resource* source) const
+{
+    const auto found = _remotes.find(owner);
+    return found == _remotes.end() ? 0 : found->second->Mirror.LocalBufferBytes(source);
+}
+
 SceneReflections::~SceneReflections()
 {
     _passes->ClearDenendencies();
@@ -280,6 +287,22 @@ void SceneReflections::Append(Graph& graph, std::vector<ID3D12Resource*>& bindin
     if (_settings.Enabled)
         for (const auto& probe : _resources.ReflectionProbes)
             owners.push_back(_submissions->SelectAdapter(probe.Adapter));
+    std::unordered_set<ID3D12Resource*> live;
+    std::vector<GDX12Texture*> materialTextures;
+    if (std::any_of(owners.begin(), owners.end(), [](Id owner) { return owner != 0; }))
+    {
+        live = geometry.LiveProbeCaptureInputs(environment, slot, &materialTextures);
+        for (auto& owner : owners)
+        {
+            if (!owner) continue;
+            const auto* replica = _resources.FindSceneReplica(_submissions->Device(owner));
+            if (!replica || !replica->Geometry.VertexResource || !replica->Geometry.IndexResource ||
+                std::any_of(materialTextures.begin(), materialTextures.end(), [&](GDX12Texture* texture) {
+                    return !replica->FindTexture(*texture) &&
+                        std::find(scene.ProbeCanvases.begin(), scene.ProbeCanvases.end(), texture) == scene.ProbeCanvases.end();
+                })) owner = 0;
+        }
+    }
     if (_owners != owners)
     {
         for (auto& [id, remote] : _remotes) remote->GPU.Drain();
@@ -405,7 +428,7 @@ void SceneReflections::Append(Graph& graph, std::vector<ID3D12Resource*>& bindin
         for (const auto [probe, mask] : _publishing)
             StampCapturedFaces(probe, mask, publications[probe].Faces);
     }
-    AppendRemote(graph, bindings, geometry, environment, slot, publicationOperations, replaced);
+    AppendRemote(graph, bindings, geometry, environment, slot, publicationOperations, replaced, live, materialTextures);
     const UINT count = p._enabled ? UINT(p._probes.size()) : 1;
     auto* source = constants.ReflectionProbesUpload->GetResource().D3DResource.Get();
     auto* target = constants.ReflectionProbes->GetResource().D3DResource.Get();
@@ -462,7 +485,9 @@ void SceneReflections::Append(Graph& graph, std::vector<ID3D12Resource*>& bindin
 
 void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>& primaryBindings,
                                     SceneGeometry& geometry, SceneEnvironment& environment, UINT slot,
-                                    std::vector<Id>& publications, bool arrayReplaced)
+                                    std::vector<Id>& publications, bool arrayReplaced,
+                                    const std::unordered_set<ID3D12Resource*>& live,
+                                    const std::vector<GDX12Texture*>& materialTextures)
 {
     if (!_passes->_enabled) return;
     if (arrayReplaced && !_remotes.empty())
@@ -485,8 +510,9 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
     }
     if (_remotes.empty()) return;
 
-    std::vector<GDX12Texture*> materialTextures;
-    const auto live = geometry.LiveProbeCaptureInputs(environment, slot, &materialTextures);
+    const auto activeSkin = geometry.ActiveSkinVertexRanges();
+    auto activeInputs = live;
+    if (activeSkin.empty()) activeInputs.erase(scene.Geometry.VertexResource);
 
     for (auto& [id, entry] : _remotes)
     {
@@ -507,7 +533,7 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
         bindings.clear();
         work.Commands.clear();
         remote.Mirror.Begin();
-        remote.Mirror.RetireUnused(live, [&](ID3D12Resource* local) {
+        remote.Mirror.RetireUnused(activeInputs, [&](ID3D12Resource* local) {
             remote.Vegetation->Forget(local);
             for (auto& texture : remote.Environment)
                 if (texture && texture->GetResource()->D3DResource.Get() == local) texture.reset();
@@ -600,23 +626,25 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
                 ? heap->GetAvailableIndex(SceneDescriptorStart) : descriptor.HeapIndex);
             in.SceneViews[i] = descriptor.GPUHandle;
         }
-        in.Geometry = scene.Geometry;
+        const auto& replica = *_resources.FindSceneReplica(_submissions->Device(id));
+        in.Geometry = replica.BorrowGeometry();
         const auto meshRevision = _resources.GeometryBuffer->GetMeshCacheRevision();
-        const bool meshChanged = remote.MirroredGeometry.Mesh != meshRevision;
-        auto* sourceVertices = primaryBindings.at(SceneVertices);
-        const bool seedVertices = meshChanged || !remote.Mirror.Contains(sourceVertices);
-        std::vector<ProbeInputMirror::BufferRange> vertexRanges;
-        if (!seedVertices && remote.MirroredGeometry.Deformation != geometry._vertexDeformationRevision)
-            for (const auto& [first, end] : geometry.ChangedVertexRanges(remote.MirroredGeometry.Deformation))
+        if (!activeSkin.empty())
+        {
+            auto* sourceVertices = primaryBindings.at(SceneVertices);
+            const bool seed = !remote.MirroredGeometry.Posed || remote.MirroredGeometry.Mesh != meshRevision ||
+                !remote.Mirror.Contains(sourceVertices);
+            std::vector<ProbeInputMirror::BufferRange> vertexRanges;
+            const auto changed = seed ? activeSkin : geometry.ChangedVertexRanges(remote.MirroredGeometry.Deformation);
+            for (const auto& [first, end] : changed)
                 vertexRanges.push_back({UINT64(first) * sizeof(Vertex), UINT64(end - first) * sizeof(Vertex)});
-        in.Geometry.VertexResource = remote.Mirror.Mirror(primary, primaryBindings, sourceVertices,
-            SceneVertices, seedVertices, {}, std::move(vertexRanges));
-        in.Geometry.IndexResource = mirror(SceneIndices, meshChanged);
-        remote.PlannedGeometry = {meshRevision, geometry._vertexDeformationRevision};
+            in.Geometry.VertexResource = remote.Mirror.Mirror(primary, primaryBindings, sourceVertices,
+                SceneVertices, false, {}, std::move(vertexRanges), seed ? replica.Geometry.VertexResource : nullptr);
+            in.Geometry.Vertices.BufferLocation = in.Geometry.VertexResource->GetGPUVirtualAddress();
+        }
+        remote.PlannedGeometry = {meshRevision, geometry._vertexDeformationRevision, !activeSkin.empty()};
         in.Vertex = bind(in.Geometry.VertexResource);
         in.Index = bind(in.Geometry.IndexResource);
-        in.Geometry.Vertices.BufferLocation = in.Geometry.VertexResource->GetGPUVirtualAddress();
-        in.Geometry.Indices.BufferLocation = in.Geometry.IndexResource->GetGPUVirtualAddress();
         in.Draws = scene.Draws;
         in.Batches = scene.Batches;
         in.Instances = scene.InstanceCount;
@@ -685,17 +713,26 @@ void SceneReflections::AppendRemote(Graph& primary, std::vector<ID3D12Resource*>
         for (auto* texture : materialTextures)
         {
             const UINT index = texture->GetSRV()->HeapIndex;
-            const Id source = textureInput(*texture);
-            auto* native = primaryBindings[source];
-            const bool canvas = std::find(scene.ProbeCanvases.begin(), scene.ProbeCanvases.end(), texture) !=
-                scene.ProbeCanvases.end();
-            auto* local = mirror(source, canvas);
-            auto view = texture->ShaderViewDescription();
+            ID3D12Resource* local = nullptr;
+            Id localId = Invalid;
+            if (auto* asset = replica.FindTexture(*texture))
+            {
+                auto& resource = *asset->GetResource();
+                local = resource.D3DResource.Get();
+                localId = NativeWork::ImportReadOnlyTexture(graph, bindings, resource,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, "probe material replica");
+            }
+            else
+            {
+                // World canvases are generated on the primary GPU and change independently of the scene assets.
+                const Id source = textureInput(*texture);
+                local = mirror(source, true);
+                localId = bind(local);
+                if (std::none_of(restoreMaterials.begin(), restoreMaterials.end(), [=](auto access) { return access.Resource == source; }))
+                    restoreMaterials.push_back({source, Mode::Read, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
+            }
+            const auto view = texture->ShaderViewDescription();
             r.Device->GetDevice()->CreateShaderResourceView(local, &view, heap->GetCPUHandle(index));
-            if (remote.Mirror.PendingCopy(native) && std::none_of(restoreMaterials.begin(), restoreMaterials.end(),
-                                                                  [=](auto access) { return access.Resource == source; }))
-                restoreMaterials.push_back({source, Mode::Read, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
-            const Id localId = bind(local);
             if (std::none_of(in.Reads.begin(), in.Reads.end(), [=](auto access) { return access.Resource == localId; }))
                 in.Reads.push_back({localId, Mode::Read, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
         }

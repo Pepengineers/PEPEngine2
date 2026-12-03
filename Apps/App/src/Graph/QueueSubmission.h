@@ -77,6 +77,7 @@ public:
     bool Complete(CompletionToken) const;
     void NotifyOnCompletion(CompletionToken, HANDLE event) const;
     void Wait(CompletionToken) const; // drain/retirement only; never version selection
+    void Drain() const;
     GraphResourceInfo ValidateResource(Id, ID3D12Resource*) const;
 private:
     friend class Executor;
@@ -127,6 +128,7 @@ private:
     std::map<std::tuple<Id, Id, size_t>, ComPtr<ID3D12Fence>> _peerFences;
     uint64_t _incarnation;
     mutable std::mutex _mutex;
+    mutable std::mutex _transferAllocationMutex;
     uint64_t _nextBenchmarkEpoch = 0;
     std::atomic<uint64_t> _benchmarkEpoch{0};
     std::vector<BenchmarkWait> _benchmarkWaits;

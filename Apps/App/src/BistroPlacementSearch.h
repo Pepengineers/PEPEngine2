@@ -143,7 +143,7 @@ const char* ReasonText(TrialFailure reason);
 enum class TrialPurpose { Calibration, Probe, FullRoute, SdkAvailability, Reference, ChallengerProbe, ChallengerFullRoute };
 const char* PurposeName(TrialPurpose purpose);
 
-enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed, NativeAA };
+enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed, NativeAA, RetainQuality, RaiseQuality };
 const char* CandidateClassName(CandidateClass candidate);
 
 struct Config
@@ -304,7 +304,7 @@ public:
     bool LowFirst() const { return _profile == Performance && !RemotePhase() && !Upscaled(); }
     bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
-    Trial Calibration();
+    Trial Calibration(const std::function<std::string(const ConsoleVariablePatch&)>& check = {});
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
     void BeginExtraPlacement(BistroBenchmarkData::RunJournal& journal);
     bool ExtraPlacementActive() const { return _extraPlacement; }
@@ -387,6 +387,7 @@ private:
     void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly = false);
     void PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal);
     std::optional<Config> AtNativeLevels(const Config& config, const Config& native) const;
+    void ScheduleSingleQualityReductions(const Trial& rejected, const Result& measured);
     void RecoverUpscaledPlacement(const Trial& trial, const Result& result, TrialFailure rejection);
     std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
@@ -552,6 +553,7 @@ private:
     std::optional<Result> _inheritedImageReference;
     std::optional<Trial> _nextMemoryProbe;
     std::optional<std::pair<size_t, Config>> _retryAfterNativeLevels;
+    std::map<Config, bool> _retriedFromSingleReduction;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
@@ -616,6 +618,7 @@ private:
     {
         double ParentFrameMs;
         Trial Probe;
+        unsigned MissingLevels = 0;
     };
     std::map<Config, MeasuredProposal> _proposals;
     std::set<Config> _dispatched;

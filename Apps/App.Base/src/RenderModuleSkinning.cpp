@@ -63,6 +63,41 @@ bool RenderModule::UsesSkinningPoseRatePreset() const
     });
 }
 
+void RenderModule::PreloadSkeletalMeshGeometry()
+{
+    if (!_skeletalStates.empty()) return;
+    auto& assets = AssetManager::GetInstance();
+    auto& meshes = assets.Meshes();
+    auto& scenes = assets.Scenes();
+    UINT64 vertices = 0, attachments = 0;
+    auto worlds = BenchmarkEngine::GetLocator().GetModule<SceneManagerModule>();
+    for (size_t index = 0; index < worlds->GetWorldCount(); ++index)
+        worlds->GetWorld(index)->GetECS().ForEach<SkeletalMeshRenderComponent>(
+            [&](Entity entity, const SkeletalMeshRenderComponent& component)
+            {
+                if (!worlds->GetWorld(index)->GetECS().Has<TransformComponent>(entity)) return;
+                const auto* scene = scenes.GetScene(component._scene);
+                if (!scene) return;
+                for (const auto& node : scene->GetNodes())
+                    for (const auto handle : node.Meshes)
+                        if (const auto* mesh = meshes.GetMesh(handle))
+                        {
+                            SubmitMesh(mesh, handle);
+                            for (const auto& part : mesh->GetSubMeshes())
+                            {
+                                if (part.Vertices.empty() || part.Indices.empty()) continue;
+                                vertices += part.Vertices.size();
+                                ++attachments;
+                            }
+                        }
+            });
+    const auto extra = attachments > _freeSkeletalInstances.size() ? attachments - _freeSkeletalInstances.size() : 0;
+    if (vertices > UINT_MAX || extra > UINT_MAX - _instanceCount)
+        throw std::overflow_error("Initial skeletal crowd exceeds buffer addressing");
+    EnsureInstanceCapacity(_instanceCount + static_cast<UINT>(extra));
+    _primaryResources.GeometryBuffer->ReserveSkinnedVertices(static_cast<UINT>(vertices));
+}
+
 void RenderModule::PrepareSkeletalMeshes()
 {
     const bool instancing = GDX12SkeletalInstancingEnabled();
@@ -75,40 +110,7 @@ void RenderModule::PrepareSkeletalMeshes()
     auto& assets = AssetManager::GetInstance();
     auto& meshes = assets.Meshes();
     auto& scenes = assets.Scenes();
-    if (_skeletalStates.empty())
-    {
-        UINT64 vertices = 0, attachments = 0;
-        auto worlds = BenchmarkEngine::GetLocator().GetModule<SceneManagerModule>();
-        for (size_t index = 0; index < worlds->GetWorldCount(); ++index)
-            worlds->GetWorld(index)->GetECS().ForEach<SkeletalMeshRenderComponent>(
-                [&](Entity entity, const SkeletalMeshRenderComponent& component)
-                {
-                    if (!worlds->GetWorld(index)->GetECS().Has<TransformComponent>(entity)) return;
-                    const auto* scene = scenes.GetScene(component._scene);
-                    if (!scene) return;
-                    for (const auto& node : scene->GetNodes())
-                        for (const auto handle : node.Meshes)
-                            if (const auto* mesh = meshes.GetMesh(handle))
-                            {
-                                SubmitMesh(mesh, handle);
-                                for (const auto& part : mesh->GetSubMeshes())
-                                {
-                                    if (part.Vertices.empty() || part.Indices.empty()) continue;
-                                    vertices += part.Vertices.size();
-                                    ++attachments;
-                                }
-                            }
-                });
-        const auto extra = attachments > _freeSkeletalInstances.size() ? attachments - _freeSkeletalInstances.size() : 0;
-        if (vertices > UINT_MAX || extra > UINT_MAX - _instanceCount)
-            throw std::overflow_error("Initial skeletal crowd exceeds buffer addressing");
-        EnsureInstanceCapacity(_instanceCount + static_cast<UINT>(extra));
-        if (vertices)
-        {
-            const auto offset = _primaryResources.GeometryBuffer->AllocateSkinnedVertices(static_cast<UINT>(vertices));
-            _primaryResources.GeometryBuffer->ReleaseSkinnedVertices(offset, static_cast<UINT>(vertices));
-        }
-    }
+    if (!_sceneReplicaAssetsPrepared) PreloadSkeletalMeshGeometry();
     struct PoseJob final : ParallelJob
     {
         struct Task

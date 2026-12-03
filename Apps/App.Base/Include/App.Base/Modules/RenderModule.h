@@ -81,6 +81,11 @@ public:
     using TextureSource = std::function<const Texture*(std::unique_ptr<Texture>&)>;
     void SetTextureReplicaSource(const std::string& name, ETextureType, TextureSource, UINT maxDimension = 0);
     void WaitForUploads();
+    std::string PrepareSceneReplica(GDX12Device& owner, uint64_t techniqueReserveBytes);
+    bool HasSceneReplica(const GDX12Device& owner) const;
+    std::pair<uint64_t, uint64_t> SceneGeometrySizes() const;
+    uint64_t SceneGeometryAllocatedBytes() const;
+    uint64_t ImportedMaterialBytes(UINT mipLimit) const;
     void DrainFrameWork();
     void ResetWorldHistory();
     std::pair<size_t, size_t> GetWorldProbeReadiness() const { return _pipeline->GetWorldProbeReadiness(); }
@@ -210,6 +215,7 @@ private:
         UINT SkinningOwner = UINT_MAX;
     };
     void PrepareSkeletalMeshes();
+    void PreloadSkeletalMeshGeometry();
     void UpdateSkeletalPose(World& world, Entity entity, SkeletalMeshRenderComponent& component,
         SkeletalState& state, const SceneAsset& scene, bool animate, double presetRate);
     void ReleaseSkeletalState(World& world, Entity entity);
@@ -271,10 +277,14 @@ private:
     void UnsubscribeFromAllWorlds();
 
     GDX12Texture* CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture, ETextureType type, UINT maxDimension = 0);
+    void RefreshSceneReplicas();
 
     std::uint64_t _textureUploadBudget = 0;
     std::uint64_t _textureUploadBytes = 0;
     GDX12CommandList* _primaryTextureCommands = nullptr;
+    GDX12Device* _textureUploadDevice = nullptr;
+    uint64_t _sceneReplicaReserveBytes = 0;
+    bool _sceneReplicaAssetsPrepared = false;
 
     GameTimer* _timer;
     Window* _window;

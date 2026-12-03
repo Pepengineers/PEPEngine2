@@ -156,6 +156,8 @@ struct SceneWater::Remote
 		return true;
 	}
 
+	std::atomic<uint64_t> SharedAllocationBytes{0};
+
 	void PrepareSnapshot(Snapshot& slot, const std::vector<GDX12FluidInstance>& instances, GDX12FluidControls controls)
 	{
 		slot.Reader = {};
@@ -171,7 +173,9 @@ struct SceneWater::Remote
 		}
 		if (bytes > slot.Bytes)
 		{
+			const uint64_t oldBytes = slot.Shared.Heaps[1] ? slot.Shared.Heaps[1]->GetDesc().SizeInBytes : 0;
 			slot.Shared = Submit->CreateTransferBuffer(DeviceId, bytes);
+			SharedAllocationBytes.fetch_add(slot.Shared.Heaps[1]->GetDesc().SizeInBytes - oldBytes);
 			slot.Bytes = bytes;
 		}
 	}
@@ -475,6 +479,11 @@ SceneWater::SceneWater(GDX12DeviceResources& resources, RenderPipelineCommonData
       _collector(BenchmarkEngine::GetLocator().GetModule<SceneManagerModule>()), _surface(resources, &common)
 {
 }
+uint64_t SceneWater::SharedBytes(Id owner) const
+{
+	return _remote && _remote->DeviceId == owner ? _remote->SharedAllocationBytes.load() : 0;
+}
+
 SceneWater::~SceneWater()
 {
 	if (!_remote) return;

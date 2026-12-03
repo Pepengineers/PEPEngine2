@@ -13,6 +13,7 @@ class SceneReflections
   public:
     SceneReflections(GDX12DeviceResources&, RenderPipelineCommonData&);
     ~SceneReflections();
+    uint64_t PosedBufferBytes(Id owner, ID3D12Resource* source) const;
     void Freeze(const std::shared_ptr<QueueSubmission>& submissions)
     {
         _submissions = submissions;
@@ -49,7 +50,8 @@ class SceneReflections
     void AppendCapture(Graph&, std::vector<ID3D12Resource*>&, NativeWork&, GDX12ReflectionProbePass&,
                        GDX12DeviceResources&, const CaptureInputs&, std::vector<Id>&, std::vector<FilteredFaces>&);
     void AppendRemote(Graph&, std::vector<ID3D12Resource*>&, SceneGeometry&, SceneEnvironment&, UINT,
-                      std::vector<Id>&, bool arrayReplaced);
+                      std::vector<Id>&, bool arrayReplaced, const std::unordered_set<ID3D12Resource*>&,
+                      const std::vector<GDX12Texture*>&);
     void PrepareCaptureBudget();
     bool CanCapture(size_t probe) const;
     void StampCapturedFaces(UINT probe, UINT mask, std::array<ReflectionStamp, 6>&);

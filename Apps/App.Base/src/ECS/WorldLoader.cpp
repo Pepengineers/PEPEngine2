@@ -14,6 +14,7 @@
 #include "App.Base/App.h"
 #include "App.Base/LoadingSettings.h"
 #include "Engine.Core/IO/MeshImporter.h"
+#include "Engine.Core/IO/MeshCache.h"
 #include "Engine.Core/IO/TextureLoader.h"
 #include "Engine.Core/IO/AssetCache.h"
 #include "Engine.Core/Logging/Logger.h"
@@ -321,6 +322,14 @@ namespace
         return textureKey;
     }
 
+    std::filesystem::path GetMergedOpacityTextureCachePath(const std::filesystem::path& diffuse,
+        const std::filesystem::path& opacity)
+    {
+        const auto opacityKey = Engine::Core::AssetCachePath(opacity, "alpha");
+        return opacityKey.empty() ? std::filesystem::path{} :
+            Engine::Core::AssetCachePath(diffuse, opacityKey.filename().string() + "-merged-srgb-bc7-v2.dds");
+    }
+
     /// Returns true if both textures can be merged as CPU-side RGBA8 images.
     bool CanMergeOpacityIntoDiffuse(const Engine::Core::Texture& diffuseTexture, const Engine::Core::Texture& opacityTexture)
     {
@@ -453,9 +462,11 @@ namespace
         {
             const auto format = texture->GetFormat();
             const bool compressed = format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB;
-            renderModule.SetTextureReplicaSource(textureName, textureType, [texturePath, compressed, textureType](auto& temporary) {
+            const auto handle = assetManager.Textures().FindHandle(texturePath, textureType);
+            renderModule.SetTextureReplicaSource(textureName, textureType, [handle, texturePath, compressed, textureType](auto& temporary) {
+                if (const auto* decoded = Engine::Core::AssetManager::GetInstance().Textures().GetTexture(handle)) return decoded;
                 temporary = Engine::Core::TextureLoader::LoadTextureAsset(texturePath, compressed, textureType);
-                return temporary.get();
+                return static_cast<const Engine::Core::Texture*>(temporary.get());
             }, maxDimension);
         }
         if (gpuTexture != nullptr)
@@ -502,9 +513,7 @@ namespace
                 gpuTexturesByPath);
         }
 
-        const auto opacityKey = Engine::Core::AssetCachePath(opacityTexturePath, "alpha");
-        const auto cache = opacityKey.empty() ? std::filesystem::path{} :
-            Engine::Core::AssetCachePath(diffuseTexturePath, opacityKey.filename().string() + "-merged-srgb-bc7-v2.dds");
+        const auto cache = GetMergedOpacityTextureCachePath(diffuseTexturePath, opacityTexturePath);
         auto prepare = [cache](const auto& diffuse, const auto& opacity) {
             if (!cache.empty() && std::filesystem::is_regular_file(cache))
                 if (auto cached = Engine::Core::TextureLoader::LoadTextureAsset(cache, false, Engine::Core::ETextureType::Color)) return cached;
@@ -523,9 +532,25 @@ namespace
         GPUTexture* gpuTexture = renderModule.CreateMaterialTexture(textureName, mergedTexture.get(), Engine::Core::ETextureType::Color, maxDimension, created);
         if (created)
             renderModule.SetTextureReplicaSource(textureName, Engine::Core::ETextureType::Color,
-                [diffuseTexturePath, opacityTexturePath, prepare](auto& temporary) -> const Engine::Core::Texture* {
-                    const auto diffuse = Engine::Core::TextureLoader::LoadTextureAsset(diffuseTexturePath, false, Engine::Core::ETextureType::Color);
-                    const auto opacity = Engine::Core::TextureLoader::LoadTextureAsset(opacityTexturePath, false, Engine::Core::ETextureType::Data);
+                [diffuseTexturePath, opacityTexturePath, cache, prepare](auto& temporary) -> const Engine::Core::Texture* {
+                    using Type = Engine::Core::ETextureType;
+                    if (!cache.empty() && std::filesystem::is_regular_file(cache))
+                        if ((temporary = Engine::Core::TextureLoader::LoadTextureAsset(cache, false, Type::Color)))
+                            return temporary.get();
+                    auto& textures = Engine::Core::AssetManager::GetInstance().Textures();
+                    const auto* diffuse = textures.GetTexture(textures.FindHandle(diffuseTexturePath, Type::Color));
+                    const auto* opacity = textures.GetTexture(textures.FindHandle(opacityTexturePath, Type::Data));
+                    std::unique_ptr<Engine::Core::Texture> decodedDiffuse, decodedOpacity;
+                    if (!diffuse)
+                    {
+                        decodedDiffuse = Engine::Core::TextureLoader::LoadTextureAsset(diffuseTexturePath, false, Type::Color);
+                        diffuse = decodedDiffuse.get();
+                    }
+                    if (!opacity)
+                    {
+                        decodedOpacity = Engine::Core::TextureLoader::LoadTextureAsset(opacityTexturePath, false, Type::Data);
+                        opacity = decodedOpacity.get();
+                    }
                     if (diffuse && opacity) temporary = prepare(*diffuse, *opacity);
                     return temporary.get();
                 }, maxDimension);
@@ -926,7 +951,7 @@ namespace
         }
     };
 
-    bool PrepareSceneAssets(Engine::Core::AssetManager& assets,
+    bool PrepareSceneMeshes(Engine::Core::AssetManager& assets,
         const std::vector<std::filesystem::path>& objPaths, JobSystem& jobs, std::uint64_t budget)
     {
         Log::Info("Loading", "Preparing ", objPaths.size(), " scene files, budget ", budget,
@@ -975,10 +1000,19 @@ namespace
         LastLoadingMeasurements.ImportSeconds = std::chrono::duration<double>(imported - started).count();
         Log::Info("Loading", "CPU mesh import completed in ", LastLoadingMeasurements.ImportSeconds, " s");
 
+        return true;
+    }
+
+    bool PrepareSceneAssets(Engine::Core::AssetManager& assets,
+        const std::vector<std::filesystem::path>& objPaths, JobSystem& jobs, std::uint64_t budget)
+    {
+        if (!PrepareSceneMeshes(assets, objPaths, jobs, budget)) return false;
+        const auto imported = std::chrono::steady_clock::now();
+        auto* app = App::GetInstance();
         TextureDecodeJob textures;
         if (app) app->ReportLoading(L"Collecting material textures");
         std::unordered_set<std::uint32_t> seen;
-        estimates.clear();
+        std::vector<std::uint64_t> estimates;
         for (const auto& path : objPaths)
         {
             const auto* mesh = assets.Meshes().FindMesh(path);
@@ -1007,6 +1041,15 @@ namespace
             Log::Info("Loading", "Texture batch ", begin, "..", end, " of ", textures.Inputs.size());
             if (estimates[begin] > budget)
                 Log::Warning("Loading", "Texture decode exceeds the estimated budget; decoding alone: ", textures.Inputs[begin].Path);
+            MEMORYSTATUSEX memory{sizeof(memory)};
+            if (!GlobalMemoryStatusEx(&memory)) throw std::runtime_error("Cannot query memory for Bistro texture decoding");
+            uint64_t available = (std::min)(memory.ullAvailPhys, memory.ullAvailPageFile);
+            for (size_t i = begin; i < end; ++i)
+            {
+                if (estimates[i] == UINT64_MAX) continue; // Missing/unsupported metadata is handled by the texture loader.
+                if (estimates[i] > available) throw std::runtime_error("Insufficient system memory to decode OBJ materials");
+                available -= estimates[i];
+            }
             textures.Begin = begin;
             textures.Results.resize(end - begin);
             LastLoadingMeasurements.MaxTextureTasks = (std::max)(LastLoadingMeasurements.MaxTextureTasks, end - begin);
@@ -1022,6 +1065,94 @@ namespace
         LastLoadingMeasurements.TextureSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - imported).count();
         Log::Info("Loading", "CPU texture decoding completed in ", LastLoadingMeasurements.TextureSeconds, " s");
         return true;
+    }
+
+    std::optional<WorldLoader::ObjAssetFootprint> DescribeObjAssets(Engine::Core::AssetManager& assets,
+        const std::vector<std::filesystem::path>& paths)
+    {
+        using Type = Engine::Core::ETextureType;
+        WorldLoader::ObjAssetFootprint result;
+        std::unordered_set<std::wstring> described;
+        const auto add = [&](std::wstring key, const DirectX::TexMetadata& texture, Type type) {
+            if (!described.insert(std::move(key)).second) return;
+            const auto format = type == Type::Color ? FormatToSRGB(texture.format) : texture.format;
+            result.Textures.push_back(CD3DX12_RESOURCE_DESC::Tex2D(format, texture.width, static_cast<UINT>(texture.height),
+                static_cast<UINT16>(texture.arraySize), static_cast<UINT16>(texture.mipLevels)));
+        };
+        const auto read = [](const std::filesystem::path& path, DirectX::TexMetadata& metadata, Type type, bool compressed) {
+            return !path.empty() && Engine::Core::TextureLoader::DescribeTextureAsset(path, metadata, compressed, type);
+        };
+        Engine::Core::MeshImportOptions options;
+        options.bGenerateTangents = false;
+        options.bCache = true;
+        options.Continue = [] { return App::GetInstance()->ContinueLoading(); };
+        for (const auto& path : paths)
+        {
+            const auto* mesh = assets.Meshes().FindMesh(path);
+            Engine::Core::MeshLoadFootprint cached;
+            if (mesh)
+                for (const auto& part : mesh->GetSubMeshes())
+                {
+                    cached.VertexBytes += std::uint64_t(part.GetVertexCount()) * sizeof(Vertex);
+                    cached.IndexBytes += std::uint64_t(part.GetIndexCount()) * sizeof(std::uint32_t);
+                }
+            else if (!Engine::Core::MeshImporter::DescribeCachedMesh(path, options, cached)) return {};
+            result.VertexBytes += cached.VertexBytes;
+            result.IndexBytes += cached.IndexBytes;
+            for (const auto& material : mesh ? mesh->GetMaterials() : cached.Materials)
+            {
+                if (!App::GetInstance()->ContinueLoading()) return {};
+                DirectX::TexMetadata diffuse{}, opacity{}, packed{};
+                const auto& diffusePath = material.DiffuseTexturePath;
+                const auto& opacityPath = material.OpacityTexturePath;
+                if (read(diffusePath, diffuse, Type::Color, opacityPath.empty()))
+                {
+                    if (diffuse.format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                        read(opacityPath, opacity, Type::Data, false) && opacity.format == DXGI_FORMAT_R8G8B8A8_UNORM)
+                    {
+                        const auto cache = GetMergedOpacityTextureCachePath(diffusePath, opacityPath);
+                        const bool cached = read(cache, packed, Type::Color, false);
+                        add(BuildMergedOpacityTextureCacheKey(diffusePath, opacityPath), cached ? packed : diffuse, Type::Color);
+                    }
+                    else add(BuildTextureCacheKey(diffusePath, Type::Color), diffuse, Type::Color);
+                }
+
+                for (const auto& source : MaterialTextureSources(material))
+                {
+                    if (source.Path.empty() || &source.Path == &material.DiffuseTexturePath ||
+                        &source.Path == &material.OpacityTexturePath)
+                        continue;
+                    const auto key = BuildTextureCacheKey(source.Path, source.Type);
+                    DirectX::TexMetadata metadata{};
+                    if (!described.count(key) && read(source.Path, metadata, source.Type, !source.NeedsPixels))
+                        add(key, metadata, source.Type);
+                }
+            }
+        }
+        return result;
+    }
+
+    void ReleaseObjPixels(Engine::Core::AssetManager& assetManager, const std::vector<std::filesystem::path>& objPaths)
+    {
+        std::unordered_set<std::uint32_t> releasedTextures;
+        std::uint64_t releasedBytes = 0;
+        for (const auto& path : objPaths)
+        {
+            const auto* mesh = assetManager.Meshes().FindMesh(path);
+            if (!mesh) continue;
+            for (const auto& material : mesh->GetMaterials())
+                for (const auto& source : MaterialTextureSources(material))
+                {
+                    if (source.Path.empty()) continue;
+                    const auto handle = assetManager.Textures().FindHandle(source.Path, source.Type);
+                    if (!handle.IsValid() || !releasedTextures.insert(handle.GetValue()).second) continue;
+                    if (const auto* texture = assetManager.Textures().GetTexture(handle))
+                        for (const auto& subresource : texture->GetSubresources()) releasedBytes += subresource.Data.size();
+                    // GPU uploads and alpha-mask packing are finished; keep only the reloadable handle.
+                    assetManager.Textures().Unload(handle);
+                }
+        }
+        Log::Info("Loading", "Released uploaded CPU texture pixels: ", releasedBytes / (1024u * 1024u), " MiB");
     }
 
     /// Loads a set of obj files as one scene.
@@ -1041,6 +1172,12 @@ namespace
 
         LastLoadingMeasurements = {};
         const auto budget = GetLoadingBudgetBytes();
+        struct CpuPixels
+        {
+            Engine::Core::AssetManager& Assets;
+            const std::vector<std::filesystem::path>& Paths;
+            ~CpuPixels() { try { ReleaseObjPixels(Assets, Paths); } catch (...) {} }
+        } cpuPixels{assetManager, objPaths};
         if (!PrepareSceneAssets(assetManager, objPaths, App::GetInstance()->GetJobs(), budget)) return false;
         const auto publishStarted = std::chrono::steady_clock::now();
         Log::Info("Loading", "Creating scene entities, materials and GPU resources");
@@ -1098,24 +1235,6 @@ namespace
         Log::Info("Loading", "Waiting for GPU uploads to complete");
         if (auto* app = App::GetInstance()) app->ReportLoading(L"Waiting for geometry and texture uploads on the GPU");
         renderModule.WaitForUploads();
-        std::unordered_set<std::uint32_t> releasedTextures;
-        std::uint64_t releasedBytes = 0;
-        for (const auto& path : objPaths)
-        {
-            const auto* mesh = assetManager.Meshes().FindMesh(path);
-            for (const auto& material : mesh->GetMaterials())
-                for (const auto& source : MaterialTextureSources(material))
-                {
-                    if (source.Path.empty()) continue;
-                    const auto handle = assetManager.Textures().FindHandle(source.Path, source.Type);
-                    if (!handle.IsValid() || !releasedTextures.insert(handle.GetValue()).second) continue;
-                    if (const auto* texture = assetManager.Textures().GetTexture(handle))
-                        for (const auto& subresource : texture->GetSubresources()) releasedBytes += subresource.Data.size();
-                    // GPU uploads and alpha-mask packing are finished; keep only the reloadable handle.
-                    assetManager.Textures().Unload(handle);
-                }
-        }
-        Log::Info("Loading", "Released uploaded CPU texture pixels: ", releasedBytes / (1024u * 1024u), " MiB");
         LastLoadingMeasurements.PublishSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - publishStarted).count();
         Log::Info("Loading", "Scene GPU resources ready in ", LastLoadingMeasurements.PublishSeconds, " s");
         if (replay)
@@ -1268,6 +1387,16 @@ static bool LoadYamlWorld(World& world, const std::filesystem::path& path)
     return true;
 }
 
+
+std::optional<WorldLoader::ObjAssetFootprint> WorldLoader::PrepareObjSceneFootprint(const std::filesystem::path& directory, bool importMeshes)
+{
+    const auto paths = CollectSceneObjPaths(directory);
+    if (paths.empty()) return {};
+    auto& assets = Engine::Core::AssetManager::GetInstance();
+    if (importMeshes && !PrepareSceneMeshes(assets, paths, App::GetInstance()->GetJobs(), GetLoadingBudgetBytes()))
+        return {};
+    return DescribeObjAssets(assets, paths);
+}
 
 bool WorldLoader::LoadFromFile(World& world, const std::filesystem::path& path, ObjSceneReplay* replay)
 {

@@ -6,11 +6,15 @@
 
 #include <Engine.Core/Types/TextureTypes.h>
 
+namespace DirectX { struct TexMetadata; }
+
 namespace Engine::Core
 {
 	class TextureLoader
 	{
 	public:
+		[[nodiscard]] static bool DescribeTextureAsset(const std::filesystem::path&, DirectX::TexMetadata&,
+			bool compressedCache = false, ETextureType type = ETextureType::Unknown);
 		/// Conservative scheduling estimate for decoded pixels, mip workspace and an upload; not a process memory cap.
 		[[nodiscard]] static std::uint64_t EstimateTransientBytes(const std::filesystem::path& sourcePath);
 		/// Loads a texture asset from the given file path into a CPU-side Texture object.

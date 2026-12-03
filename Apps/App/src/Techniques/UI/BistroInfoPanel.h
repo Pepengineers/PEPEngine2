@@ -4,6 +4,7 @@
 #include "BistroComparePanel.h"
 #include <array>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <vector>
 #include <optional>
@@ -25,6 +26,7 @@ public:
 #if defined(_DEBUG) || defined(DEBUG)
     const BistroRun::Map* TakeDebugMap() { return std::exchange(_requestedDebugMap, nullptr); }
 #endif
+    void SetLaunchMemoryCheck(std::function<std::string(BistroPlacement::Size, const ConsoleVariablePatch&)> check);
     void DrawSettings(RenderModule&, BistroBenchmark&);
     void DrawFrameTimings(RECT visibleClient, const BistroBenchmark* benchmark) const;
     void ResetMeasurementSeries();
@@ -40,6 +42,7 @@ private:
     void ApplyPreset(const BistroComparePanel::PresetSelection& preset);
 
     BistroRun::Launch _launch;
+    std::function<std::string(BistroPlacement::Size, const ConsoleVariablePatch&)> _launchMemoryCheck;
     std::optional<BistroRun::Launch> _requestedOpenMap;
 #if defined(_DEBUG) || defined(DEBUG)
     const BistroRun::Map* _requestedDebugMap = nullptr;

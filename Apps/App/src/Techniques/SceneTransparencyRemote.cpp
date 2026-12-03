@@ -23,12 +23,6 @@ ID3D12Resource* Upload(GDX12Device& device, GDX12ResourceHandle& buffer, const v
 	return buffer.Get();
 }
 
-struct TransparentGeometry
-{
-	GDX12GeometryBuffer::RecordingBinding Binding{};
-	std::map<std::tuple<UINT, UINT, INT>, std::pair<UINT, INT>> Offsets;
-};
-
 bool WboitVisible(const std::array<XMVECTOR, 6>& planes, const GDX12InstanceData& instance)
 {
 	const auto center = XMVectorSetW(XMLoadFloat3(&instance.BoundingBoxCenter), 1);
@@ -49,9 +43,20 @@ auto WboitPlanes(const XMFLOAT4X4& viewProjection)
 	                              m.r[3] - m.r[1], m.r[2], m.r[3] - m.r[2]};
 }
 
-struct TransparentMeshes { bool Visible = false, Skinned = false, Present = false; };
+template<class Function>
+void WboitMaterialTextures(const GDX12MaterialConstants& material, Function visit)
+{
+	visit(material.DiffuseIndex);
+	if (material.Flags & 1u) visit(material.NormalIndex);
+	if (material.Flags & 2u) visit(material.SpecularIndex);
+	if (material.Flags & 4u) visit(material.RoughnessIndex);
+	if (material.Flags & 8u) visit(material.EmissiveIndex);
+}
 
-TransparentMeshes InspectTransparentMeshes(const GDX12DeviceResources& resources, UINT slot, UINT camera)
+struct TransparentMeshes { bool Visible = false, Skinned = false, Present = false, MissingTexture = false; };
+
+TransparentMeshes InspectTransparentMeshes(const GDX12DeviceResources& resources, UINT slot, UINT camera,
+    const GDX12DeviceResources::SceneReplica* replica = nullptr)
 {
 	const auto& constants = *resources.FrameConstants.at(slot);
 	const auto planes = WboitPlanes(constants.CameraCB->GetCPUData()[camera].ViewProj);
@@ -66,14 +71,19 @@ TransparentMeshes InspectTransparentMeshes(const GDX12DeviceResources& resources
 		const auto& material = materials[instance.MaterialIndex];
 		if (material.RenderLayer != UINT(MaterialType::Transparent) || material.ReflectionProbePreview) continue;
 		meshes.Present = true;
-		meshes.Visible = meshes.Visible || WboitVisible(planes, instance);
+		const bool visible = WboitVisible(planes, instance);
+		meshes.Visible |= visible;
 		meshes.Skinned |= instance.SkinOutputVertex != UINT_MAX;
-		if (meshes.Visible && meshes.Skinned) break;
+		if (visible && replica)
+			WboitMaterialTextures(material, [&](UINT index) {
+				meshes.MissingTexture |= index >= Texture2D_RangeLength || !replica->TextureAt(Texture2D_StartIndex + index);
+			});
+		if (meshes.MissingTexture || (meshes.Visible && meshes.Skinned)) break;
 	}
 	return meshes;
 }
 
-enum WboitFallback : unsigned { SkinnedTransparent = 1, InteractionFieldEmitter = 2 };
+enum WboitFallback : unsigned { SkinnedTransparent = 1, InteractionFieldEmitter = 2, MissingSceneReplica = 4 };
 
 struct WboitInputs
 {
@@ -95,10 +105,12 @@ struct WboitInputs
 	}
 };
 
-WboitInputs InspectWboitInputs(const GDX12DeviceResources& resources, UINT slot, UINT camera)
+WboitInputs InspectWboitInputs(const GDX12DeviceResources& resources, UINT slot, UINT camera,
+    const GDX12DeviceResources::SceneReplica* replica = nullptr)
 {
-	const auto meshes = InspectTransparentMeshes(resources, slot, camera);
+	const auto meshes = InspectTransparentMeshes(resources, slot, camera, replica);
 	WboitInputs inputs{meshes.Visible, meshes.Present, false, false, meshes.Skinned ? unsigned(SkinnedTransparent) : 0u};
+	if (meshes.MissingTexture) inputs.Fallback |= MissingSceneReplica;
 	for (const auto& emitter : resources.ParticleEmitters)
 	{
 		if (emitter.Blend == ParticleBlend::Opaque) continue;
@@ -126,8 +138,6 @@ struct SceneTransparency::Shared
 	std::unordered_map<std::string, uint64_t> TextureRevisions;
 	GDX12ParticleSimulation Simulation;
 	Id Owner;
-	uint64_t MeshRevision = UINT64_MAX;
-	std::shared_ptr<TransparentGeometry> Geometry;
 	bool Scheduled = false, ReportedFirst = false, ReportedRegular = false;
 };
 struct SceneTransparency::Remote
@@ -164,16 +174,14 @@ struct SceneTransparency::Remote
 	std::unique_ptr<GDX12UploadBuffer<GDX12LocalLightConstants>> Lights;
 	GDX12Texture Depth;
 	std::array<GDX12Descriptor, 3> SceneViews;
-	std::shared_ptr<TransparentGeometry> Geometry;
 	std::array<GDX12ResourceHandle, 6> FrameInputs;
-	std::array<GDX12ResourceHandle, 2> GeometryUploads;
 	std::unique_ptr<WboitResultTransfer> Transfer;
 	Graph Plan;
 	NativeWork Work;
 	std::vector<ID3D12Resource*> Bindings;
 	Id Import = Invalid, OwnerResolve = Invalid, Mesh = Invalid, Apply = Invalid;
 	CompletionToken MeshDone, Resolved, Produced, Imported, Applied, Consumer;
-	UINT64 Frame = 0, DepthBytes = 0, GeometryBytes = 0;
+	UINT64 Frame = 0, DepthBytes = 0;
 	UINT Width = 0, Height = 0, TransparentDraws = 0;
 	std::array<UINT, 3> EmitterCounts{};
 	bool Bootstrap = false;
@@ -190,7 +198,7 @@ struct SceneTransparency::Remote
 		    " motion=0",
 		    " weightedEmitters=", EmitterCounts[0], " sortedEmitters=", EmitterCounts[1], " additiveEmitters=", EmitterCounts[2],
 		    " transparentSceneCommands=", TransparentDraws, " inputBytes=", DepthBytes, " depthSource=opaque-prepass depthBytes=", DepthBytes,
-		    " opaqueHdrBytes=0 particlePoolBytes=0 hostGeometryUploadBytes=", GeometryBytes,
+		    " opaqueHdrBytes=0 particlePoolBytes=0 hostGeometryUploadBytes=0",
 		    " layerBytes=", Transfer->Bytes, " finalResultBytes=", Transfer->Bytes, " ownerMeshFence=", MeshDone.Value, " ownerResolveFence=", Resolved.Value, " ownerExportFence=", Produced.Value,
 		    " primaryImportFence=", Imported.Value, " primaryApplyFence=", Applied.Value, " completedFrameFence=", Consumer.Value);
 	}
@@ -203,12 +211,15 @@ Id SceneTransparency::RequestedOwner(const std::shared_ptr<QueueSubmission>& sub
 	unsigned fallback = 0;
 	if (owner)
 	{
-		const auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex);
+		const auto* replica = _resources.FindSceneReplica(submit->Device(owner));
+		auto inputs = InspectWboitInputs(_resources, slot, _common.ActiveCameraCBufferIndex, replica);
+		if (inputs.VisibleMesh && !replica) inputs.Fallback |= MissingSceneReplica;
 		fallback = inputs.Fallback;
 		if (fallback && fallback != _fallbackReasons)
 			Log::Warning("RenderGraph", "WBOIT uses local rendering on ", submit->AdapterLabel(0),
 			    " because the remote path cannot preserve the requested inputs",
-			    " skinnedTransparent=", bool(fallback & SkinnedTransparent), " interactionFieldEmitter=", bool(fallback & InteractionFieldEmitter));
+			    " skinnedTransparent=", bool(fallback & SkinnedTransparent), " interactionFieldEmitter=", bool(fallback & InteractionFieldEmitter),
+			    " missingSceneReplica=", bool(fallback & MissingSceneReplica));
 		// Even a hidden particle pool can still simulate on the transparency owner.
 		if (!inputs.CanOffload()) owner = 0;
 		const auto settings = GetParticleSettings();
@@ -534,69 +545,7 @@ void SceneTransparency::AppendRemote(SceneGeometry& geometry, UINT slot, Frame& 
 		if (material.RenderLayer == UINT(MaterialType::Transparent) && !material.ReflectionProbePreview)
 			meshSources.push_back(draw);
 	}
-	r.GeometryBytes = 0;
-	r.GeometryUploads = {};
-	const auto& geometryBuffer = *_resources.GeometryBuffer;
-	const auto revision = geometryBuffer.GetMeshCacheRevision();
-	auto& resident = r.SharedInputs->Geometry;
-	const auto key = [](const auto& draw) {
-		return std::make_tuple(draw.StartIndexLocation, draw.IndexCountPerInstance, draw.BaseVertexLocation);
-	};
-	if (!meshSources.empty())
-	{
-		if (!resident || r.SharedInputs->MeshRevision != revision ||
-		    std::any_of(meshSources.begin(), meshSources.end(), [&](const auto& draw) { return resident->Offsets.find(key(draw)) == resident->Offsets.end(); }))
-		{
-			auto updated = std::make_shared<TransparentGeometry>();
-			auto& binding = updated->Binding;
-			const auto& sourceVertices = geometryBuffer.CPUVertices();
-			const auto& sourceIndices = geometryBuffer.CPUIndices();
-			std::vector<Vertex> vertices;
-			std::vector<uint32_t> indexData;
-			for (const auto& draw : meshSources)
-			{
-				if (!updated->Offsets.try_emplace(key(draw), UINT(indexData.size()), INT(vertices.size())).second) continue;
-				const size_t indexEnd = size_t(draw.StartIndexLocation) + draw.IndexCountPerInstance;
-				if (indexEnd > sourceIndices.size() || draw.BaseVertexLocation < 0)
-					throw std::out_of_range("Invalid transparent mesh indices");
-				const auto first = sourceIndices.begin() + draw.StartIndexLocation;
-				const auto last = sourceIndices.begin() + indexEnd;
-				const size_t vertexEnd = size_t(draw.BaseVertexLocation) + *std::max_element(first, last) + 1;
-				if (vertexEnd > sourceVertices.size())
-					throw std::out_of_range("Invalid transparent mesh vertices");
-				vertices.insert(vertices.end(), sourceVertices.begin() + draw.BaseVertexLocation, sourceVertices.begin() + vertexEnd);
-				indexData.insert(indexData.end(), first, last);
-			}
-			const UINT vertexBytes = UINT(vertices.size() * sizeof(Vertex));
-			const UINT indexBytes = UINT(indexData.size() * sizeof(uint32_t));
-			auto* vertexUpload = Upload(device, r.GeometryUploads[0], vertices.data(), vertexBytes);
-			auto* indexUpload = Upload(device, r.GeometryUploads[1], indexData.data(), indexBytes);
-			const auto residentBuffer = [&](UINT bytes) {
-				return device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, CD3DX12_RESOURCE_DESC::Buffer(bytes),
-				    D3D12_RESOURCE_STATE_COMMON);
-			};
-			binding.VertexAllocation = residentBuffer(vertexBytes);
-			binding.IndexAllocation = residentBuffer(indexBytes);
-			auto* vertexBuffer = binding.VertexResource = binding.VertexAllocation.Get();
-			auto* indexBuffer = binding.IndexResource = binding.IndexAllocation.Get();
-			work.Add(plan, "upload transparent mesh geometry on owner",
-			    {{id(vertexUpload), Mode::Read, D3D12_RESOURCE_STATE_GENERIC_READ},
-			     {id(indexUpload), Mode::Read, D3D12_RESOURCE_STATE_GENERIC_READ},
-			     {id(vertexBuffer), Mode::Write, D3D12_RESOURCE_STATE_COPY_DEST},
-			     {id(indexBuffer), Mode::Write, D3D12_RESOURCE_STATE_COPY_DEST}},
-			    [=](auto* cmd) {
-				    cmd->CopyBufferRegion(vertexBuffer, 0, vertexUpload, 0, vertexBytes);
-				    cmd->CopyBufferRegion(indexBuffer, 0, indexUpload, 0, indexBytes);
-			    });
-			binding.Vertices = {binding.VertexResource->GetGPUVirtualAddress(), vertexBytes, sizeof(Vertex)};
-			binding.Indices = {binding.IndexResource->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
-			r.GeometryBytes = UINT64(vertexBytes) + indexBytes;
-			resident = std::move(updated);
-			r.SharedInputs->MeshRevision = revision;
-		}
-		r.Geometry = resident;
-	}
-	else r.Geometry.reset();
+	const auto* replica = _resources.FindSceneReplica(device);
 
 	// ViewProj is stored transposed for HLSL. Its CPU rows are the columns used in Culling.hlsl.
 	const auto planes = WboitPlanes(camera.ViewProj);
@@ -610,25 +559,19 @@ void SceneTransparency::AppendRemote(SceneGeometry& geometry, UINT slot, Frame& 
 		auto instance = sourceInstances[draw.InstanceID];
 		if (!WboitVisible(planes, instance)) continue;
 		const auto& material = materials.GetCPUData()[instance.MaterialIndex];
-		indices.insert(material.DiffuseIndex);
-		if (material.Flags & 1u) indices.insert(material.NormalIndex);
-		if (material.Flags & 2u) indices.insert(material.SpecularIndex);
-		if (material.Flags & 4u) indices.insert(material.RoughnessIndex);
-		if (material.Flags & 8u) indices.insert(material.EmissiveIndex);
+		WboitMaterialTextures(material, [&](UINT index) { indices.insert(index); });
 		draw.InstanceID = UINT(instances.size());
 		transforms.push_back(sourceTransforms[instance.TransformIndex]);
 		drawMaterials.push_back(material);
 		instance.TransformIndex = instance.MaterialIndex = draw.InstanceID;
-		const auto& [index, vertex] = r.Geometry->Offsets.at(key(draw));
-		draw.StartIndexLocation = index;
-		draw.BaseVertexLocation = vertex;
 		draws.push_back(draw);
 		instances.push_back(instance);
 	}
 	r.TransparentDraws = mesh.Draws = UINT(draws.size());
 	if (mesh.Draws)
 	{
-		mesh.Geometry = r.Geometry->Binding;
+		if (!replica) throw std::logic_error("WBOIT mesh requires a scene replica");
+		mesh.Geometry = replica->BorrowGeometry();
 		structured(0, drawMaterials);
 		structured(1, transforms);
 		structured(2, instances);
@@ -652,14 +595,20 @@ void SceneTransparency::AppendRemote(SceneGeometry& geometry, UINT slot, Frame& 
 		const auto source = std::find_if(_resources.Textures.begin(), _resources.Textures.end(),
 		    [&](const auto& entry) { return entry.second.get() == &texture; });
 		if (source == _resources.Textures.end()) throw std::logic_error("Unregistered WBOIT texture");
-		auto found = assetResources.Textures.find(source->first);
-		const auto loader = _resources.TextureReplicaLoaders.find(source->first);
-		if (loader == _resources.TextureReplicaLoaders.end())
-			throw std::logic_error("Missing replica source for WBOIT texture " + source->first);
-		auto& revision = r.SharedInputs->TextureRevisions[source->first];
-		auto* copy = found == assetResources.Textures.end() || revision != loader->second.Revision ?
-		    loader->second.Load(assetResources) : found->second.get();
-		revision = loader->second.Revision;
+		auto* copy = replica ? replica->FindTexture(texture) : nullptr;
+		if (!copy)
+		{
+			if (indices.count(texture.GetSRV()->HeapIndex - Texture2D_StartIndex))
+				throw std::logic_error("Missing scene replica texture " + source->first);
+			const auto found = assetResources.Textures.find(source->first);
+			const auto loader = _resources.TextureReplicaLoaders.find(source->first);
+			if (loader == _resources.TextureReplicaLoaders.end())
+				throw std::logic_error("Missing replica source for WBOIT texture " + source->first);
+			auto& revision = r.SharedInputs->TextureRevisions[source->first];
+			copy = found == assetResources.Textures.end() || revision != loader->second.Revision ?
+			    loader->second.Load(assetResources) : found->second.get();
+			revision = loader->second.Revision;
+		}
 		auto* target = native(copy);
 		NativeWork::ImportReadOnlyTexture(plan, bindings, *copy->GetResource(), read, "WBOIT texture replica");
 		const auto desc = copy->ShaderViewDescription();

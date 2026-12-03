@@ -474,6 +474,19 @@ std::vector<std::pair<UINT, UINT>> SceneGeometry::ChangedVertexRanges(uint64_t s
 	return changed;
 }
 
+std::vector<std::pair<UINT, UINT>> SceneGeometry::ActiveSkinVertexRanges() const
+{
+	std::vector<std::pair<UINT, UINT>> ranges;
+	for (const auto& [first, count] : _resources.GeometryBuffer->SkinnedRanges())
+	{
+		if (!ranges.empty() && ranges.back().second == first)
+			ranges.back().second += count;
+		else
+			ranges.emplace_back(first, first + count);
+	}
+	return ranges;
+}
+
 void SceneGeometry::AppendSkinImports(Graph& graph, Slot& slot)
 {
 	slot.SkinImports.Commands.clear();

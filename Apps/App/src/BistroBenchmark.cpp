@@ -274,6 +274,7 @@ void BistroBenchmark::ReleaseScene()
     _roundProbe = nullptr;
     _scheduleEvidence.clear();
     _placementSearch = BistroPlacement::Search{};
+    _placementAdmissionRejected = false;
     _preparedWindows.clear();
     _measurementDefaults.clear();
     _legMeasurements = {};
@@ -327,6 +328,11 @@ void BistroBenchmark::Update(World& world, ConsoleModule& console, RenderModule&
             Finish(world, console, pipeline, "gain unconfirmed: deadline", 0);
             return;
         }
+        if (std::exchange(_placementAdmissionRejected, false))
+        {
+            NextPlacementTrial(world, console, pipeline);
+            return;
+        }
         if ((!_legDone || (_stage == Stage::Placement && _trial.InspectImage)) &&
             CheckPlacementDeadline(world, console, pipeline, Clock::now())) return;
         if (_legDone) CompleteLeg(world, console, render, pipeline);
@@ -371,7 +377,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
     World& world, ConsoleModule& console, RenderModule& render, BistroRenderPipeline& pipeline,
     bool presented)
 {
-    if (!_active) return {};
+    if (!_active || _placementAdmissionRejected) return {};
     const auto now = _stage == Stage::Placement ? pipeline.PresentTime() : Clock::now();
     const PresentInterval interval{_lastPresent.value_or(now), now};
     bool recorded = false;
@@ -818,6 +824,9 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
             if (variable.GetString() != value && !variable.HasFlag(EConsoleVariableFlags::ReadOnly))
                 changed.emplace_back(name, value);
         }
+        if (_memoryCheck)
+            if (const auto reason = _memoryCheck(changed); !reason.empty())
+                throw std::runtime_error(reason);
         Apply(console, changed);
     }
     _search = action == Action::Automatic || action == Action::Search || action == Action::Exhaustive;
@@ -939,6 +948,13 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         patch.insert(patch.end(), {{L"Render.FrameGeneration.Provider", "0"}, {L"Render.Sky.SunCycle.Enabled", "false"}});
         const auto local = LocalAdapters(console);
         patch.insert(patch.end(), local.begin(), local.end());
+        if (_memoryCheck)
+            if (const auto reason = _memoryCheck(patch); !reason.empty())
+            {
+                _journal.Decision(_round, 0, "baseline skipped: GPU memory", reason);
+                Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+                return;
+            }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
             throw std::runtime_error(result.Error);
         _searchConfig = SearchConfig(console);
@@ -1289,6 +1305,19 @@ double BistroBenchmark::ProbeCost(const Probe& probe) const
     return _warmup + w.AdditionalWarmup + w.End - std::max(0., w.Begin - 1.);
 }
 
+std::string BistroBenchmark::CheckAsyncPlacement(unsigned mask)
+{
+    if (!_memoryCheck) return {};
+    auto reason = _memoryCheck(Placement(mask));
+    if (reason.empty()) return reason;
+    ++_asyncTrialId;
+    _journal.TrialField(_asyncTrialId, "Purpose", StageName());
+    _journal.TrialField(_asyncTrialId, "Mask", std::to_string(mask));
+    _journal.TrialField(_asyncTrialId, "Status", "skipped: estimated GPU memory");
+    _journal.TrialField(_asyncTrialId, "MemoryBudgetReason", reason);
+    return reason;
+}
+
 void BistroBenchmark::NextProbe(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
     for (;;)
@@ -1308,6 +1337,12 @@ void BistroBenchmark::NextProbe(World& world, ConsoleModule& console, BistroRend
                 break;
             }
             _seen[mask] = true;
+            if (const auto reason = CheckAsyncPlacement(mask); !reason.empty())
+            {
+                if (mask) continue;
+                Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+                return;
+            }
             _mask = mask;
             _windowIndex = 0;
             _measurements = {};
@@ -1367,6 +1402,11 @@ void BistroBenchmark::StartFinal(World& world, ConsoleModule& console, BistroRen
     }
     _stage = Stage::FinalControl;
     _mask = 0;
+    if (const auto reason = CheckAsyncPlacement(_mask); !reason.empty())
+    {
+        Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+        return;
+    }
     Apply(console, Placement(_mask));
     BeginLeg(world, pipeline, {0, Duration(), 0});
 }
@@ -1402,6 +1442,11 @@ void BistroBenchmark::StartRoundLeg(World& world, ConsoleModule& console, Bistro
 {
     _roundNeedsControl = !Comparable(_roundProbe->Reference);
     _mask = _roundNeedsControl ? 0 : _roundMasks[_roundIndex];
+    if (const auto reason = CheckAsyncPlacement(_mask); !reason.empty())
+    {
+        Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+        return;
+    }
     _probeStarted = Clock::now();
     Apply(console, Placement(_mask));
     BeginLeg(world, pipeline, _roundProbe->Range);
@@ -1597,9 +1642,11 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
             _sweepBest = stats;
             _sweepBestMask = _mask;
         }
-        if (_mask + 1 < Cases)
+        while (_mask + 1 < Cases)
         {
-            Apply(console, Placement(++_mask));
+            ++_mask;
+            if (!CheckAsyncPlacement(_mask).empty()) continue;
+            Apply(console, Placement(_mask));
             BeginLeg(world, pipeline, {0, Duration(), 0});
             return;
         }
@@ -1672,6 +1719,11 @@ void BistroBenchmark::CompleteLeg(World& world, ConsoleModule& console, RenderMo
         }
         _stage = Stage::Final;
         _mask = _ranked.front();
+        if (const auto reason = CheckAsyncPlacement(_mask); !reason.empty())
+        {
+            Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+            return;
+        }
         Apply(console, Placement(_mask));
         BeginLeg(world, pipeline, {0, Duration(), 0});
         return;

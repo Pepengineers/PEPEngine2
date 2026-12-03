@@ -94,6 +94,13 @@ namespace
         {
             std::string value(Count(1), '\0'); Bytes(value.data(), value.size()); return value;
         }
+        void Skip(uint64_t bytes)
+        {
+            if (bytes > Remaining || !Stream.seekg(static_cast<std::streamoff>(bytes), std::ios::cur))
+                throw std::runtime_error("Invalid mesh cache offset");
+            Remaining -= bytes;
+        }
+        bool AtEnd() const { return Remaining == 0; }
         void Finish()
         {
             if (Remaining) throw std::runtime_error("Unexpected mesh cache payload");
@@ -159,6 +166,54 @@ namespace
 
 namespace Engine::Core
 {
+    bool DescribeMeshCache(const std::filesystem::path& path, MeshLoadFootprint& footprint,
+        const std::function<bool()>& keepLoading)
+    {
+        try
+        {
+            Reader input(path);
+            if (input.Pod<uint64_t>() != Magic || input.Pod<uint32_t>() != MeshCacheVersion ||
+                input.Pod<uint32_t>() != sizeof(Vertex)) return false;
+            input.Skip(sizeof(DirectX::BoundingBox));
+            MeshLoadFootprint result;
+            const auto materials = input.Count(4 + 6 * 4 + 3 * 12 + 3 * 4 + 2);
+            for (uint32_t i = 0; i < materials; ++i)
+            {
+                CheckCancellation(keepLoading);
+                MeshMaterial material;
+                input.Skip(input.Count(1)); // Name.
+                for (auto* texture : {&material.DiffuseTexturePath, &material.NormalTexturePath, &material.SpecularTexturePath,
+                    &material.RoughnessTexturePath, &material.EmissiveTexturePath, &material.OpacityTexturePath})
+                    *texture = std::filesystem::u8path(input.String());
+                input.Skip(3 * sizeof(DirectX::SimpleMath::Vector3) + 3 * sizeof(float) + 2);
+                result.Materials.push_back(std::move(material));
+            }
+            const auto parts = input.Count(4 + 24 + 4 + 5 * 4);
+            for (uint32_t i = 0; i < parts; ++i)
+            {
+                CheckCancellation(keepLoading);
+                input.Skip(sizeof(uint32_t) + sizeof(DirectX::BoundingBox));
+                input.Skip(input.Count(1)); // Source node name.
+                const uint64_t vertices = uint64_t(input.Count(sizeof(Vertex))) * sizeof(Vertex);
+                input.Skip(vertices);
+                const uint64_t indices = uint64_t(input.Count(sizeof(uint32_t))) * sizeof(uint32_t);
+                input.Skip(indices);
+                result.VertexBytes += vertices;
+                result.IndexBytes += indices;
+                const auto bones = input.Count(4 + sizeof(DirectX::SimpleMath::Matrix));
+                for (uint32_t bone = 0; bone < bones; ++bone)
+                    input.Skip(input.Count(1) + sizeof(DirectX::SimpleMath::Matrix));
+                input.Skip(uint64_t(input.Count(sizeof(SkinVertexRange))) * sizeof(SkinVertexRange));
+                input.Skip(uint64_t(input.Count(sizeof(SkinInfluence))) * sizeof(SkinInfluence));
+            }
+            // This estimate skips payload bytes. The actual loader verifies the checksum before uploading.
+            if (!parts || !input.AtEnd()) return false;
+            footprint = std::move(result);
+            return true;
+        }
+        catch (const std::exception&) { return false; }
+    }
+
     std::unique_ptr<Mesh> LoadMeshCache(const std::filesystem::path& path, const std::function<bool()>& keepLoading)
     {
         std::error_code error;

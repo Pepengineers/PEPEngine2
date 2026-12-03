@@ -781,6 +781,21 @@ namespace
 
 namespace Engine::Core
 {
+	static std::filesystem::path FindObjMeshCache(const std::filesystem::path& sourcePath, const MeshImportOptions& options)
+	{
+        return options.bCache && sourcePath.extension() == L".obj"
+            ? AssetCachePath(sourcePath, "mesh-" + std::to_string(MeshCacheVersion) + "-" +
+                std::to_string(aiGetVersionMajor()) + "-" + std::to_string(aiGetVersionMinor()) + "-" +
+                std::to_string(aiGetVersionPatch()) + "-" + std::to_string(BuildAssimpPostProcessFlags(options)) + ".pepmesh", true)
+            : std::filesystem::path{};
+	}
+
+	bool MeshImporter::DescribeCachedMesh(const std::filesystem::path& sourcePath, const MeshImportOptions& options,
+		MeshLoadFootprint& footprint)
+	{
+		return DescribeMeshCache(FindObjMeshCache(sourcePath, options), footprint, options.Continue);
+	}
+
 	std::unique_ptr<Mesh> MeshImporter::ImportSingleMeshAsset(const std::filesystem::path& sourcePath, const MeshImportOptions& options)
 	{
 		Log::Info("Mesh", "Loading mesh: ", sourcePath);
@@ -792,10 +807,7 @@ namespace Engine::Core
 
 		if (options.Continue && !options.Continue()) return nullptr;
 		const std::uint32_t assimpFlags = BuildAssimpPostProcessFlags(options);
-        const auto cache = options.bCache && sourcePath.extension() == L".obj"
-            ? AssetCachePath(sourcePath, "mesh-" + std::to_string(MeshCacheVersion) + "-" +
-                std::to_string(aiGetVersionMajor()) + "-" + std::to_string(aiGetVersionMinor()) + "-" +
-                std::to_string(aiGetVersionPatch()) + "-" + std::to_string(assimpFlags) + ".pepmesh", true) : std::filesystem::path{};
+        const auto cache = FindObjMeshCache(sourcePath, options);
         if (auto cached = LoadMeshCache(cache, options.Continue))
         {
             Log::Info("Mesh", "Engine mesh cache hit (no Assimp import): ", sourcePath);

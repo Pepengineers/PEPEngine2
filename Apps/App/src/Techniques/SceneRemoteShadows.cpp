@@ -26,6 +26,47 @@ bool CoversMostOfShadowPage(UINT64 texels, UINT side)
 }
 } // namespace
 
+SceneLighting::ShadowMemory SceneLighting::AllocatedShadowMemory(Id owner, UINT sunResolution) const
+{
+	ShadowMemory result;
+	auto* source = _resources.GeometryBuffer->FreezeRecordingBinding().VertexResource;
+	result.ProbePose = _reflections->PosedBufferBytes(owner, source);
+	const auto size = [](GDX12Texture& texture) -> uint64_t {
+		if (!texture.IsInitialized()) return 0;
+		const auto& handle = texture.GetResource()->D3DResource;
+		const auto* allocation = handle.GetAllocation();
+		return allocation ? allocation->GetSize() : 0;
+	};
+	const auto sun = [&](SceneSunShadows& pass) {
+		for (auto& slot : pass._slots)
+			if (slot.Resolution == sunResolution) result.Sun += size(slot.Atlas);
+	};
+	const auto local = [&](SceneLocalShadows& pass) {
+		for (auto& slot : pass._slots)
+			if (slot.Depth) result.Local += size(slot.Depth->Texture);
+	};
+	if (!owner)
+	{
+		sun(*_sunShadows);
+		local(*_localShadows);
+		local(*_staticShadows);
+		return result;
+	}
+	if (const auto it = _shadowVertexBaselines.find(owner); it != _shadowVertexBaselines.end())
+		if (const auto* allocation = it->second->Data.GetAllocation()) result.ShadowBaseline = allocation->GetSize();
+	for (const auto& frame : _frames)
+		for (const auto& [lane, remote] : frame.ShadowOwners)
+		{
+			if (lane.Owner != owner) continue;
+			if (remote->Sun) sun(*remote->Sun);
+			if (remote->Local) local(*remote->Local);
+			if (remote->Static) local(*remote->Static);
+			auto& pose = lane.Local ? result.LocalPose : result.SunPose;
+			pose += remote->Mirror.LocalBufferBytes(source);
+		}
+	return result;
+}
+
 void SceneLighting::RetireLocalShadows()
 {
 	for (auto& frame : _frames)
@@ -394,14 +435,7 @@ struct SceneLighting::RemoteShadowPlan
 
 	std::vector<GDX12Texture*> CollectMaskedTextures(std::unordered_set<ID3D12Resource*>& live) const
 	{
-		auto& materials = *lighting._resources.FrameConstants.at(lighting._slot)->MaterialCache;
-		std::set<UINT> maskedTextures;
-		for (UINT i = 0; i < materials.GetElementCount(); ++i)
-		{
-			const auto& material = materials.GetCPUData()[i];
-			if (material.RenderLayer == UINT(MaterialType::Masked) && !material.ReflectionProbePreview)
-				maskedTextures.insert(material.DiffuseIndex);
-		}
+		const auto& maskedTextures = lighting.MaskedShadowTextureSlots(lighting._slot);
 		std::vector<GDX12Texture*> textures;
 		for (const auto& [name, texture] : lighting._resources.Textures)
 		{
@@ -550,25 +584,18 @@ struct SceneLighting::RemoteShadowPlan
 		auto& graph = remote.Plan;
 		auto& bindings = remote.Bindings;
 		auto& work = remote.Work;
-		MeshInputs result{scene.Geometry};
+		const auto& replica = *lighting._resources.FindSceneReplica(ownerDevice);
+		MeshInputs result{replica.BorrowGeometry()};
 		auto& mesh = result.Mesh;
 		auto& descriptors = result.Descriptors;
 		auto& inputs = result.Resources;
 		const auto meshRevision = lighting._resources.GeometryBuffer->GetMeshCacheRevision();
-		const bool meshChanged = remote.MeshRevision != meshRevision;
-		remote.MeshRevision = meshRevision;
-		auto* sourceVertices = mesh.VertexResource;
-		auto& baseline = lighting._shadowVertexBaselines[owner];
-		if (!baseline || baseline->Source.Get() != sourceVertices)
-		{
-			baseline = std::make_shared<ShadowVertexBaseline>();
-			baseline->CreatedForLocalShadows = lane.Local;
-			baseline->Source = sourceVertices;
-			const auto shape = CD3DX12_RESOURCE_DESC::Buffer(mesh.Vertices.SizeInBytes);
-			baseline->Data = ownerDevice.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COMMON);
-		}
+		auto* sourceVertices = scene.Geometry.VertexResource;
+		const auto activeSkin = geometry.ActiveSkinVertexRanges();
+		auto activeInputs = live;
+		if (activeSkin.empty()) activeInputs.erase(sourceVertices);
 		remote.Mirror.Begin();
-		remote.Mirror.RetireUnused(live, [&](ID3D12Resource* retired) { remote.Vegetation.Forget(retired); });
+		remote.Mirror.RetireUnused(activeInputs, [&](ID3D12Resource* retired) { remote.Vegetation.Forget(retired); });
 		const auto mirror = [&](Id id, bool refresh)
 		{ return remote.Mirror.Mirror(primary, primaryBindings, primaryBindings.at(id), id, refresh); };
 		const auto bind = [&](ID3D12Resource* resource)
@@ -593,17 +620,35 @@ struct SceneLighting::RemoteShadowPlan
 			    ? heap->GetAvailableIndex(SceneDescriptorStart) : descriptor.HeapIndex);
 			descriptors[index] = descriptor.GPUHandle;
 		}
+		remote.SeedVertices = Invalid;
+		inputs[4] = bind(mesh.IndexResource);
+		if (activeSkin.empty())
+		{
+			inputs[3] = bind(mesh.VertexResource);
+			remote.Vertices = {};
+			remote.VertexBase.reset();
+			return result;
+		}
+		auto& baseline = lighting._shadowVertexBaselines[owner];
+		if (!baseline || baseline->Source.Get() != sourceVertices || baseline->MeshRevision != meshRevision)
+		{
+			baseline = std::make_shared<ShadowVertexBaseline>();
+			baseline->CreatedForLocalShadows = lane.Local;
+			baseline->MeshRevision = meshRevision;
+			baseline->Source = sourceVertices;
+			const auto shape = CD3DX12_RESOURCE_DESC::Buffer(mesh.Vertices.SizeInBytes);
+			baseline->Data = ownerDevice.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COMMON);
+		}
 		const bool seed = !baseline->Ready && !baselinePlanned;
 		if (seed) baseline->Version = geometry._vertexDeformationRevision;
 		const bool clone = !seed && (remote.VertexSource != sourceVertices || !remote.Mirror.Contains(sourceVertices));
 		const auto previousVersion = seed ? 0 : clone ? baseline->Version : remote.VertexDeformationRevision;
 		remote.VertexBase = baseline;
-		remote.SeedVertices = Invalid;
 		remote.Vertices = {previousVersion, geometry._vertexDeformationRevision, 0, 0, 0, seed, clone};
 		std::vector<ProbeInputMirror::BufferRange> ranges;
-		if (!seed && remote.Vertices.From != remote.Vertices.To)
-			for (const auto& [first, end] : geometry.ChangedVertexRanges(remote.Vertices.From))
-				ranges.push_back({UINT64(first) * sizeof(Vertex), UINT64(end - first) * sizeof(Vertex)});
+		const auto changed = seed ? activeSkin : geometry.ChangedVertexRanges(remote.Vertices.From);
+		for (const auto& [first, end] : changed)
+			ranges.push_back({UINT64(first) * sizeof(Vertex), UINT64(end - first) * sizeof(Vertex)});
 		std::vector<ProbeInputMirror::BufferPatch> patches;
 		const auto skin = scene.RemoteSkin.find(owner);
 		if ((seed || remote.Vertices.From != remote.Vertices.To) &&
@@ -618,25 +663,25 @@ struct SceneLighting::RemoteShadowPlan
 				remote.Vertices.LocalBytes += bytes;
 			}
 		}
-		mesh.VertexResource = remote.Mirror.Mirror(primary, primaryBindings, mesh.VertexResource,
-		    SceneVertices, seed, std::move(patches), std::move(ranges), clone ? baseline->Data.Get() : nullptr);
+		mesh.VertexResource = remote.Mirror.Mirror(primary, primaryBindings, sourceVertices,
+		    SceneVertices, false, std::move(patches), std::move(ranges),
+		    seed ? replica.Geometry.VertexResource : clone ? baseline->Data.Get() : nullptr);
 		remote.Vertices.TransferBytes = remote.Mirror.PendingTransferBytes(sourceVertices);
 		remote.Vertices.BaselineBytes = remote.Mirror.PendingBaselineBytes(sourceVertices);
-		mesh.IndexResource = mirror(SceneIndices, meshChanged);
 		mesh.Vertices.BufferLocation = mesh.VertexResource->GetGPUVirtualAddress();
-		mesh.Indices.BufferLocation = mesh.IndexResource->GetGPUVirtualAddress();
 		inputs[3] = bind(mesh.VertexResource);
-		inputs[4] = bind(mesh.IndexResource);
 		if (seed)
 		{
 			auto* target = baseline->Data.Get();
 			const Id targetId = bind(target);
-			remote.Vertices.BaselineBytes = mesh.Vertices.SizeInBytes;
+			const auto source = mesh.VertexResource;
+			const auto bytes = mesh.Vertices.SizeInBytes;
+			remote.Vertices.BaselineBytes += bytes;
 			remote.SeedVertices = work.Add(graph, "seed shadow owner vertex baseline",
 			    {{inputs[3], Mode::Read, D3D12_RESOURCE_STATE_COPY_SOURCE},
 			     {targetId, Mode::Write, D3D12_RESOURCE_STATE_COPY_DEST}},
-			    [target, mesh](auto* cmd)
-			    { cmd->CopyBufferRegion(target, 0, mesh.VertexResource, 0, mesh.Vertices.SizeInBytes); },
+			    [target, source, bytes](auto* cmd)
+			    { cmd->CopyBufferRegion(target, 0, source, 0, bytes); },
 			    {}, Queue::Copy);
 		}
 		return result;
@@ -654,7 +699,6 @@ struct SceneLighting::RemoteShadowPlan
 		auto& camera = *lighting._resources.FrameConstants.at(lighting._slot)->CameraCB;
 		auto* cameraBuffer = camera.GetResource().D3DResource.Get();
 		const auto producer = baselineExports.find(owner);
-		std::vector<Access> restore;
 		auto meshInputs = MirrorMesh(lane, remote, producer != baselineExports.end(), live);
 		const auto& mesh = meshInputs.Mesh;
 		const auto& inputs = meshInputs.Resources;
@@ -668,30 +712,19 @@ struct SceneLighting::RemoteShadowPlan
 		const Id cameraId = bind(localCamera);
 		const auto cameraAddress = localCamera->GetGPUVirtualAddress() +
 		    UINT64(lighting._common.ActiveCameraCBufferIndex) * camera.GetElementSize();
-		const bool materialsChanged = remote.TextureRevision != lighting._resources.TextureRevision;
-		remote.TextureRevision = lighting._resources.TextureRevision;
+		const auto& replica = *lighting._resources.FindSceneReplica(lighting._submissions->Device(owner));
 		std::vector<Access> materialReads;
 		for (auto* texture : textures)
 		{
-			auto& resource = *texture->GetResource();
-			auto* native = resource.D3DResource.Get();
-			Id id = primary.FindBinding(primaryBindings, native);
-			if (id == Invalid)
-			{
-				id = NativeWork::ResourceFor(primary, primaryBindings, native, "shadow material texture");
-				primary.Resources[id].Initial = primary.Resources[id].Final = resource.GetCurrentState();
-			}
-			const bool refresh = materialsChanged || !remote.Mirror.Contains(native);
-			auto* local = mirror(id, refresh);
-			if (refresh)
-			{
-				const auto view = texture->ShaderViewDescription();
-				remote.Resources.Device->GetDevice()->CreateShaderResourceView(
-				    local, &view, heap->GetCPUHandle(texture->GetSRV()->HeapIndex));
-			}
 			constexpr State read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-			materialReads.push_back({bind(local), Mode::Read, read});
-			if (remote.Mirror.PendingCopy(native)) restore.push_back({id, Mode::Read, read});
+			auto* copy = replica.TextureAt(texture->GetSRV()->HeapIndex);
+			if (!copy) continue; // Required slots were checked before the owner was selected.
+			auto& resource = *copy->GetResource();
+			const auto view = texture->ShaderViewDescription();
+			remote.Resources.Device->GetDevice()->CreateShaderResourceView(resource.D3DResource.Get(), &view,
+			    heap->GetCPUHandle(texture->GetSRV()->HeapIndex));
+			materialReads.push_back({NativeWork::ImportReadOnlyTexture(graph, bindings, resource, read, "shadow material replica"),
+			    Mode::Read, read});
 		}
 		materialReads = UniqueLightingAccesses(std::move(materialReads));
 		const auto vegetation = [&](const GeometryTarget& view, Graph&, std::vector<ID3D12Resource*>&)
@@ -744,15 +777,11 @@ struct SceneLighting::RemoteShadowPlan
 		std::sort(work.Commands.begin(), work.Commands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 		remote.Input = remote.Mirror.AppendImport(graph, bindings, work, true);
 		if (remote.Vertices.Seed) ++remote.SeedVertices; // The scene import was prepended.
-		remote.Export = remote.Mirror.AppendExport(primary, primaryBindings, lighting._work, restore.empty() ? Queue::Copy : Queue::Direct);
+		remote.Export = remote.Mirror.AppendExport(primary, primaryBindings, lighting._work);
 		if (remote.Vertices.Seed) baselineExports.emplace(owner, remote.Export);
 		else if (remote.Vertices.Clone && producer != baselineExports.end())
 			primary.Operations[remote.Export].Dependencies.push_back(producer->second);
-		Id restored = Invalid;
-		if (!restore.empty())
-			restored = lighting._work.Add(primary, "restore GPU0 shadow material textures", UniqueLightingAccesses(std::move(restore)),
-			                     [](auto*) {}, {remote.Export});
-		scene.ShadowInputCopies.emplace_back(remote.Export, restored);
+		scene.ShadowInputCopies.emplace_back(remote.Export, Invalid);
 	}
 
 	void WaitForOwner(RemoteShadows& remote, Id imported)
@@ -1001,7 +1030,7 @@ void SceneLighting::AddShadowExchanges(const Schedule& primary, std::vector<Exec
 				    remote.StaticVersions[face] = version;
 			    remote.PendingStaticVersions.clear();
 			    if (seed != Invalid) remote.VertexBase->Ready = remote.GPU.Completions().at(seed);
-			    remote.VertexSource = remote.VertexBase->Source.Get();
+			    remote.VertexSource = remote.VertexBase ? remote.VertexBase->Source.Get() : nullptr;
 			    remote.VertexDeformationRevision = remote.Vertices.To;
 			    return remote.ExactProduced;
 		    }});

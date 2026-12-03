@@ -11,6 +11,7 @@
 #include <vector>
 #include <numeric>
 #include <optional>
+#include <unordered_set>
 
 namespace BistroCharacters
 {
@@ -37,6 +38,54 @@ namespace BistroCharacters
     {
         const int preset = fox ? PresetFoxCount.GetValue() : PresetNPCCount.GetValue();
         return preset >= 0 ? preset : fox ? FoxCount.GetValue() : NPCCount.GetValue();
+    }
+
+    inline std::filesystem::path AssetPath(bool fox)
+    {
+        return std::filesystem::absolute(ASSETS_FOLDER) /
+            (fox ? "Models/KhronosFox/glTF/Fox.gltf" : "Models/MGPUSoldier/Soldier.gltf");
+    }
+
+    struct GeometryFootprint
+    {
+        uint64_t SourceVertices = 0, Indices = 0, PosedVertices = 0;
+    };
+
+    inline GeometryFootprint DescribeGeometry(bool load)
+    {
+        auto& assets = Engine::Core::AssetManager::GetInstance();
+        std::unordered_set<uint32_t> seen;
+        GeometryFootprint result;
+        for (const bool fox : {false, true})
+        {
+            const auto count = GetCount(fox);
+            if (!count) continue;
+            const auto path = AssetPath(fox);
+            const auto* scene = load ? assets.LoadScene(path) : assets.Scenes().GetScene(assets.Scenes().FindHandle(path));
+            if (!scene)
+            {
+                if (load) throw std::runtime_error("Cannot load Bistro character: " + path.string());
+                continue;
+            }
+            for (const auto& node : scene->GetNodes())
+                for (auto handle : node.Meshes)
+                    if (const auto* mesh = assets.Meshes().GetMesh(handle))
+                    {
+                        const bool unique = seen.insert(handle.GetValue()).second;
+                        for (const auto& part : mesh->GetSubMeshes())
+                        {
+                            if (part.Vertices.empty() || part.Indices.empty()) continue;
+                            const auto vertices = uint64_t(part.Vertices.size()) * sizeof(Vertex);
+                            if (unique)
+                            {
+                                result.SourceVertices += vertices;
+                                result.Indices += uint64_t(part.Indices.size()) * sizeof(uint32_t);
+                            }
+                            result.PosedVertices += uint64_t(count) * vertices;
+                        }
+                    }
+        }
+        return result;
     }
 
     class Scene : private ParallelJob
@@ -163,8 +212,7 @@ namespace BistroCharacters
         {
             if (!requested) return;
             auto& assets = Engine::Core::AssetManager::GetInstance();
-            const auto path = std::filesystem::absolute(ASSETS_FOLDER) /
-                (fox ? "Models/KhronosFox/glTF/Fox.gltf" : "Models/MGPUSoldier/Soldier.gltf");
+            const auto path = AssetPath(fox);
             const auto* source = assets.LoadScene(path);
             if (!source) throw std::runtime_error("Cannot load Bistro character: " + path.string());
             const auto handle = assets.Scenes().FindHandle(path);

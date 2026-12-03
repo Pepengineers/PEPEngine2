@@ -130,7 +130,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
                 conditions << '\n' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
         _measurementConditions = conditions.str();
         _placementSearch.LinkBaseline(_store.LoadReferences(_measurementConditions, _placementProfile));
-        _trial = _placementSearch.Calibration();
+        _trial = _placementSearch.Calibration(_memoryCheck);
         for (const auto& [name, value] : _placementSearch.Patch(_trial.Settings))
         {
             const auto existing = std::find_if(patch.begin(), patch.end(), [&](const auto& entry) { return entry.first == name; });
@@ -163,6 +163,13 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
             return;
         }
+        if (_memoryCheck)
+            if (const auto reason = _memoryCheck(patch); !reason.empty())
+            {
+                _journal.Config("PlacementStage.0.NativeStatus", reason);
+                Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+                return;
+            }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
             throw std::runtime_error(result.Error);
         const auto transferDeadline = (std::min)(_phaseDeadline - std::chrono::ceil<Clock::duration>(
@@ -192,6 +199,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     BistroPlacement::Trial trial, bool first)
 {
     _trial = std::move(trial);
+    _placementAdmissionRejected = false;
     _trialStarted = Clock::now();
     if (_placementSearch.SingleStageConfirmation() && _placementSearch.ExtraPlacementActive())
         _trial.ExpectedPresentOwner = _placementSearch.ExtraPresentOwner(_trial.Settings);
@@ -256,7 +264,35 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
         _trialPostLabel = pipeline.BenchmarkSubmissions().AdapterLabel(owner < 0 ? 0 : owner + 1);
         TrialField("RequestedPostDevice", _trialPostLabel);
-        if (!first) Apply(console, _placementSearch.Patch(_trial.Settings));
+        if (!first)
+        {
+            const auto patch = _placementSearch.Patch(_trial.Settings);
+            const auto reason = _memoryCheck ? _memoryCheck(patch) : std::string{};
+            if (!reason.empty())
+            {
+                AccountPostOwnerTrial(Clock::now());
+                _trialResult.Valid = false;
+                _trialPending = _frameConfigPending = _legOpen = _legDone = false;
+                _frames.clear();
+                _store.SetMeasuring(false);
+                _trialFailure = TrialFailure::MemoryBudget;
+                for (const auto& [name, value] : patch)
+                    TrialField(std::filesystem::path(name).u8string(), value);
+                TrialField("MemoryBudgetReason", reason);
+                TrialField("FailureCode", std::to_string(int(_trialFailure)));
+                TrialField("Status", ReasonText(_trialFailure));
+                if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", ReasonText(_trialFailure));
+                if (_trial.InspectImage)
+                    _placementSearch.RecordImageMode(_trial, std::nullopt, _journal);
+                else
+                    _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure,
+                        _trialExtraStart != Clock::time_point{});
+                _store.Publish(_journal);
+                _placementAdmissionRejected = true;
+                return;
+            }
+            Apply(console, patch);
+        }
         if (_trial.InspectImage)
         {
             // Use the first verified reconstruction frame without resetting the route or caching a sample.

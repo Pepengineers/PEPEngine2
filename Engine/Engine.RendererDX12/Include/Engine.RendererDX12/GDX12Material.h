@@ -20,6 +20,7 @@ struct GPUTexture
 {
 	std::string Name;
 	GDX12Texture* PrimaryDeviceTexture = nullptr;
+    uint64_t CPUSourceBytes = 0;
     std::optional<uint32_t> MaterialMaxDimension;
 };
 

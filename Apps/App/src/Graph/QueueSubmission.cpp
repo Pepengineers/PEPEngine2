@@ -298,6 +298,22 @@ QueueSubmission::TransferBuffer QueueSubmission::CreateTransferBuffer(Id first, 
     heap.Alignment = (std::max)(a.Alignment, b.Alignment);
     heap.Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     heap.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+    // The heap has two adapter views and one physical backing store.
+    const std::lock_guard lock(_transferAllocationMutex);
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (!GlobalMemoryStatusEx(&memory) || heap.SizeInBytes > (std::min)(memory.ullAvailPhys, memory.ullAvailPageFile))
+        ThrowIfFailed(E_OUTOFMEMORY);
+    for (const Id id : {first, second})
+    {
+        auto& device = Device(id);
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+        ThrowIfFailed(device.GetDevice()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)));
+        const auto segment = arch.UMA ? DXGI_MEMORY_SEGMENT_GROUP_LOCAL : DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        ThrowIfFailed(device.GetAdapter()->QueryVideoMemoryInfo(0, segment, &info));
+        if (heap.SizeInBytes > info.Budget - (std::min)(info.Budget, info.CurrentUsage))
+            ThrowIfFailed(E_OUTOFMEMORY);
+    }
     TransferBuffer buffer;
     ThrowIfFailed(secondary->CreateHeap(&heap, IID_PPV_ARGS(&buffer.Heaps[1])));
     HANDLE handle = nullptr;
@@ -609,6 +625,18 @@ void QueueSubmission::Wait(CompletionToken token) const {
         if (result == WAIT_FAILED) ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
         // An otherwise healthy queue may be waiting for a removed peer device.
     } while (!Complete(token));
+}
+void QueueSubmission::Drain() const {
+    std::vector<CompletionToken> pending;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        Check();
+        for (Id device = 0; device < _devices.size(); ++device) if (_devices[device])
+            for (const auto queue : {Queue::Direct, Queue::Compute, Queue::Copy})
+                if (const auto issued = _devices[device]->Queues[Index(queue)].Issued)
+                    pending.push_back({device, queue, issued, _incarnation});
+    }
+    for (const auto token : pending) Wait(token);
 }
 GraphResourceInfo QueueSubmission::ValidateResource(Id id, ID3D12Resource* resource) const {
     const auto info = GraphResourceInfo::Read(resource);

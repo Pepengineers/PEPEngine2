@@ -182,6 +182,10 @@ public:
     float PaintingHold() const { return _active ? _paintingHold : PaintingHoldSeconds.GetValue(); }
     bool CanStart() const { return !_active && _action == Action::None; }
     void Launch(BistroRun::Launch launch, ConsoleModule& console);
+    void SetMemoryCheck(std::function<std::string(const ConsoleVariablePatch&)> check)
+    {
+        _memoryCheck = std::move(check);
+    }
     const BistroRun::Launch* PendingLaunch() const { return !_active && _action != Action::None ? &_launch : nullptr; }
     double HudRemainingSeconds() const;
     std::optional<double> HudPhaseRemainingSeconds() const;
@@ -339,6 +343,7 @@ private:
     void NextProbe(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void StartFinal(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     Probe* BoundaryProbe(unsigned missing);
+    std::string CheckAsyncPlacement(unsigned mask);
     void StartRoundLeg(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     bool TryBoundaryCheck(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, unsigned missing);
     void CutRound(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
@@ -370,6 +375,8 @@ private:
     BistroCharacters::Scene* _characters = nullptr;
     std::optional<Outcome> _outcome;
     BistroRun::Launch _launch;
+    std::function<std::string(const ConsoleVariablePatch&)> _memoryCheck;
+    bool _placementAdmissionRejected = false;
     Action _action = Action::None;
     BistroPlacement::Profile _placementProfile = BistroPlacement::Performance;
     Stage _stage = Stage::Baseline;

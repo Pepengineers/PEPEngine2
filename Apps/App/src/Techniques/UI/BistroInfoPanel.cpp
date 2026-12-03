@@ -62,8 +62,20 @@ void BistroInfoPanel::ResetMeasurementSeries()
     _timingEpoch = _packetCursor = 0;
 }
 
+void BistroInfoPanel::SetLaunchMemoryCheck(
+    std::function<std::string(BistroPlacement::Size, const ConsoleVariablePatch&)> check)
+{
+    _launchMemoryCheck = std::move(check);
+}
+
 void BistroInfoPanel::ApplyPreset(const BistroComparePanel::PresetSelection& preset)
 {
+    auto output = _launch.Output;
+    unsigned width{}, height{};
+    if (sscanf_s(preset.Output.c_str(), "%ux%u", &width, &height) == 2 &&
+        width && width <= UINT16_MAX && height && height <= UINT16_MAX)
+        output = {width, height};
+
     ConsoleVariablePatch patch;
     auto result = ConsoleModule::ReadPatchIni(preset.Path, patch, [](std::wstring& key) {
         MigrateBistroConfigKey(key);
@@ -80,15 +92,13 @@ void BistroInfoPanel::ApplyPreset(const BistroComparePanel::PresetSelection& pre
         try
         {
             if (preset.PassId) BistroBenchmark::AppendMeasuredPresetSettings(console, preset.PassId, patch);
-            result = console.ApplyPatch(patch);
+            if (_launchMemoryCheck) result.Error = _launchMemoryCheck(output, patch);
+            if (result.Error.empty()) result = console.ApplyPatch(patch);
         }
         catch (const std::exception& error) { result.Error = error.what(); }
     }
     _displayError = result.Error.empty() ? "" : "Could not apply preset: " + result.Error;
-    unsigned width{}, height{};
-    if (result.Error.empty() && sscanf_s(preset.Output.c_str(), "%ux%u", &width, &height) == 2 &&
-        width && width <= UINT16_MAX && height && height <= UINT16_MAX)
-        _launch.Output = {uint16_t(width), uint16_t(height)};
+    if (result.Error.empty()) _launch.Output = output;
 }
 
 namespace
@@ -313,7 +323,9 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
             if (!inlineOutput) bottom += 1.08f * em + gap;
             if (profile) bottom += ImGui::GetFrameHeightWithSpacing();
             if (manual && !inlineParameters) bottom += actionHeight + gap;
+            auto memoryError = manual && _launchMemoryCheck ? _launchMemoryCheck(_launch.Output, {}) : std::string{};
             if (manual) bottom += ImGui::GetFrameHeightWithSpacing();
+            if (!memoryError.empty()) bottom += 2.f * ImGui::GetTextLineHeightWithSpacing();
 #if defined(_DEBUG) || defined(DEBUG)
             bottom += ImGui::GetFrameHeightWithSpacing();
 #endif
@@ -325,7 +337,10 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
                 ImGui::SameLine();
             }
             else heading(outputLabel, 1.08f);
+            const auto checkedOutput = _launch.Output;
             DrawOutputPicker(_launch.Output);
+            if (manual && _launchMemoryCheck && checkedOutput != _launch.Output)
+                memoryError = _launchMemoryCheck(_launch.Output, {});
             if (profile) ImGui::Checkbox("Include upscalers in search", &_launch.AllowUpscalers);
             const char* action = !profile ? "Start benchmark" :
                 (_launch.Profile == BistroPlacement::Performance ? "Find Performance" : "Find Quality");
@@ -335,8 +350,10 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
             ImGui::PushStyleColor(ImGuiCol_Text, Theme::Ink);
             ImGui::PushFont(_headingFont, 0.f);
             const float actionWidth = inlineParameters ? ImGui::GetContentRegionAvail().x - parametersWidth - style.ItemSpacing.x : -FLT_MIN;
+            ImGui::BeginDisabled(!memoryError.empty());
             if (ImGui::Button(action, {actionWidth, actionHeight}))
                 benchmark.Launch(_launch, *BenchmarkEngine::GetLocator().GetModule<ConsoleModule>());
+            ImGui::EndDisabled();
             ImGui::PopFont();
             ImGui::PopStyleColor(4);
             if (manual)
@@ -344,7 +361,10 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
                 if (inlineParameters) ImGui::SameLine();
                 if (ImGui::Button(parametersLabel, {inlineParameters ? parametersWidth : -FLT_MIN, actionHeight}))
                     Engine::UI::OpenSettings();
+                ImGui::BeginDisabled(!memoryError.empty());
                 if (ImGui::Button("Open map", {-FLT_MIN, 0})) _requestedOpenMap = _launch;
+                ImGui::EndDisabled();
+                if (!memoryError.empty()) ImGui::TextWrapped("%s", memoryError.c_str());
             }
 #if defined(_DEBUG) || defined(DEBUG)
             if (ImGui::Button("Explore map (Debug)", {-FLT_MIN, 0})) _requestedDebugMap = _launch.Level;

@@ -9,7 +9,6 @@
 
 namespace
 {
-    constexpr auto ColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
     constexpr auto CoefficientFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
     constexpr UINT ConfigWords = offsetof(NISConfig, reserved1) / sizeof(UINT) + 1;
     constexpr float Sharpness = 0.1f;
@@ -53,7 +52,7 @@ void GDX12NISUpscalePass::Setup(GDX12DeviceResources* resources, RenderPipelineC
 {
     GDX12RenderPass::Setup(resources, common);
     auto* device = resources->Device->GetDevice().Get();
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT color = {ColorFormat};
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT color = {OutputFormat};
     D3D12_FEATURE_DATA_FORMAT_SUPPORT coefficients = {CoefficientFormat};
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &color, sizeof(color))) ||
         FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &coefficients, sizeof(coefficients))) ||
@@ -78,6 +77,11 @@ void GDX12NISUpscalePass::QueryRenderTargetResolution()
     _commonData->DownscaledHeight = scale(_commonData->WindowHeight);
 }
 
+D3D12_RESOURCE_DESC GDX12NISUpscalePass::CoefficientTextureDesc()
+{
+    return CD3DX12_RESOURCE_DESC::Tex2D(CoefficientFormat, kFilterSize / 4, kPhaseCount, 1, 1);
+}
+
 void GDX12NISUpscalePass::CreateScaler()
 {
     auto* device = _resources->Device;
@@ -100,9 +104,7 @@ void GDX12NISUpscalePass::CreateScaler()
     const auto shader = GetScalerShader(device, _blockWidth, _blockHeight, optimizer.GetOptimalThreadGroupSize());
     _pipeline = GDX12RenderHelpers::CreateComputePipeline(device, _root.get(), *shader.Get());
 
-    constexpr UINT width = kFilterSize / 4;
-    constexpr UINT height = kPhaseCount;
-    const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(CoefficientFormat, width, height, 1, 1);
+    const auto desc = CoefficientTextureDesc();
     auto* queue = device->GetCommandQueue();
     const float* tables[] = {&coef_scale[0][0], &coef_usm[0][0]};
     auto* commands = queue->GetCommandList();
@@ -123,8 +125,8 @@ void GDX12NISUpscalePass::CreateScaler()
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)});
 
             GDX12TextureDesc views;
-            views.Width = width;
-            views.Height = height;
+            views.Width = UINT(desc.Width);
+            views.Height = desc.Height;
             views.Format = CoefficientFormat;
             views.SRV_UAV_Heap = _resources->SRV_UAV_Heap.get();
             views.SRVHeapIndex = views.SRV_UAV_Heap->GetAvailableIndex(TextureResources_StartIndex, TextureResources_RangeLength);
@@ -146,10 +148,10 @@ void GDX12NISUpscalePass::CreateScaler()
 
 void GDX12NISUpscalePass::Initialize()
 {
-    if (_inputs[2]->GetTexture()->GetFormat() != ColorFormat)
+    if (_inputs[2]->GetTexture()->GetFormat() != OutputFormat)
         throw std::invalid_argument("NIS requires linear RGBA16F HDR input");
     GDX12RenderHelpers::InitializeComputeTexture(_output, *_resources,
-        _commonData->WindowWidth, _commonData->WindowHeight, ColorFormat);
+        _commonData->WindowWidth, _commonData->WindowHeight, OutputFormat);
 }
 
 void GDX12NISUpscalePass::Resize()

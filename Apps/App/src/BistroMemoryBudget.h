@@ -1,0 +1,708 @@
+#pragma once
+
+#include "BistroProbeSettings.h"
+#include "Techniques/CloudPictureQuality.h"
+#include "Techniques/Grass/GDX12GrassWind.h"
+#include "Techniques/SceneEnvironment.h"
+#include "Techniques/UI/BistroUICanvases.h"
+#include "Engine.Core/ConsoleModule.h"
+#include "Engine.RendererDX12/GDX12Device.h"
+#include "Engine.RendererDX12/GDX12LocalLights.h"
+#include "Engine.RendererDX12/GDX12Reconstruction.h"
+#include "Engine.RendererDX12/GDX12RenderHelpers.h"
+#include "Engine.RendererDX12/GDX12Sky.h"
+#include "Engine.RendererDX12/RenderPasses/GDX12NISUpscalePass.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace BistroMemory
+{
+using Bytes = uint64_t;
+using Size = std::pair<UINT, UINT>;
+inline constexpr Bytes MiB = 1024 * 1024;
+inline constexpr Bytes Unknown = (std::numeric_limits<Bytes>::max)();
+
+struct Scene
+{
+    Bytes VertexBytes = 0, IndexBytes = 0;
+    std::vector<D3D12_RESOURCE_DESC> Textures;
+    // Use a new revision for a scene whose source resources changed without changing their size.
+    uint64_t Revision = 0;
+    Bytes PosedVertexBytes = 0;
+};
+
+constexpr Bytes Add(Bytes a, Bytes b) { return b > Unknown - a ? Unknown : a + b; }
+constexpr Bytes Multiply(Bytes a, Bytes b) { return a && b > Unknown / a ? Unknown : a * b; }
+constexpr Bytes OwnerKey(int adapter) { return adapter < 0 ? 0 : Bytes(adapter) + 1; }
+
+enum class Resource
+{
+    Geometry, Textures, Swapchain, GBuffer, Sun, LocalShadows, Probes, ProbeVertices, ShadowBaseline,
+    SunVertices, LocalShadowVertices, CloudPicture,
+    Environment, AmbientOcclusion, LightGrid, Transparency, Post, Hud, Canvas, Water, Grass, Wind, Particles, Count
+};
+
+struct Footprint
+{
+    struct LocalNisLayout
+    {
+        Size Grid{}, Display{};
+        UINT Preset = 0, FrameGeneration = 0;
+        bool Ssr = false, Dof = false, MotionBlur = false;
+
+        bool SameStack(const LocalNisLayout& next) const
+        {
+            return Grid.first && Grid == next.Grid && Display == next.Display &&
+                Preset == next.Preset && FrameGeneration == next.FrameGeneration;
+        }
+    } LocalNis;
+
+    struct Allocation
+    {
+        Bytes Size = 0;
+        std::vector<Bytes> Shape;
+        Bytes RetiresBeforeReplacement = 0;
+    };
+
+    Bytes SceneBytes = 0, TransientBytes = 0, TechniqueBytes = 0, WaterSharedBytes = 0;
+    Bytes PriorGeometry = 0, GeometryUpload = 0, TextureUpload = 0;
+    bool UnifiedMemory = false;
+    std::array<Allocation, size_t(Resource::Count)> Allocations;
+    Bytes ResidentBytes() const { return Add(SceneBytes, TechniqueBytes); }
+
+    Bytes LoadPeakBytes() const
+    {
+        // BeginSceneRendering/OnResize precede OBJ publication. Scene technique work starts after the uploads retire.
+        const Bytes targets = Add(Allocations[size_t(Resource::Swapchain)].Size, Allocations[size_t(Resource::GBuffer)].Size);
+        return (std::max)(ResidentBytes(), Add(Add(SceneBytes, targets), TransientBytes));
+    }
+};
+
+struct Estimate
+{
+    Bytes Required = 0, Available = 0;
+    bool Known = true;
+    bool Fits() const { return Known && Required != Unknown && Required <= Available; }
+
+    std::string Reason() const
+    {
+        if (!Known) return "DXGI local memory budget unavailable";
+        if (Required == Unknown) return "GPU allocation size unavailable";
+        if (Fits()) return {};
+        return "Estimated memory required " + std::to_string(Required / MiB + (Required % MiB != 0)) +
+            " MiB, available " + std::to_string(Available / MiB) + " MiB";
+    }
+};
+
+namespace Detail
+{
+struct Settings
+{
+    const ConsoleModule& Console;
+    const ConsoleVariablePatch& Patch;
+
+    std::string_view Override(std::wstring_view name) const
+    {
+        for (auto entry = Patch.rbegin(); entry != Patch.rend(); ++entry)
+            if (entry->first.size() == name.size() && _wcsnicmp(entry->first.data(), name.data(), name.size()) == 0)
+                return entry->second;
+        return {};
+    }
+
+    int Int(std::wstring_view name, int fallback = 0) const
+    {
+        IConsoleVariable* variable = nullptr;
+        Console.TryFindConsoleVariable(name, variable);
+        const auto text = Override(name);
+        if (!text.empty() && (!variable || variable->IsValidString(text)))
+        {
+            int value = 0;
+            if (ConsoleVariableDetail::ParseValue(text, value)) return value;
+            bool enabled = false;
+            if (ConsoleVariableDetail::ParseValue(text, enabled)) return enabled;
+            if (variable)
+                for (int i = 0; i < variable->GetEnumCount(); ++i)
+                {
+                    const int index = variable->GetEnumFirstValue() + i;
+                    const auto label = variable->GetEnumValueName(index);
+                    if (label.size() == text.size() && _strnicmp(label.data(), text.data(), text.size()) == 0)
+                        return index;
+                }
+        }
+        return variable ? variable->GetInt() : fallback;
+    }
+
+    float Float(std::wstring_view name, float fallback) const
+    {
+        IConsoleVariable* variable = nullptr;
+        Console.TryFindConsoleVariable(name, variable);
+        const auto text = Override(name);
+        float value = 0;
+        if (ConsoleVariableDetail::ParseValue(text, value) && (!variable || variable->IsValidString(text)))
+        {
+            return value;
+        }
+        return variable ? variable->GetFloat() : fallback;
+    }
+};
+
+inline D3D12_RESOURCE_DESC MaterialTexture(D3D12_RESOURCE_DESC desc, UINT limit)
+{
+    while (limit && desc.MipLevels > 1 && (desc.Width > limit || desc.Height > limit))
+    {
+        const UINT64 width = (std::max)(UINT64(1), desc.Width / 2);
+        const UINT height = (std::max)(1u, desc.Height / 2);
+        if (DirectX::IsCompressed(desc.Format) && ((width % 4) || (height % 4))) break;
+        desc.Width = width;
+        desc.Height = height;
+        --desc.MipLevels;
+    }
+    return desc;
+}
+
+inline bool Uma(GDX12Device& device)
+{
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+    return SUCCEEDED(device.GetDevice()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch))) && arch.UMA;
+}
+
+inline Size InternalSize(const Settings& settings, Size output)
+{
+    const auto provider = GDX12UpscalerProvider(settings.Int(L"Render.Upscaler.Provider"));
+    const auto quality = GDX12UpscalerQuality(settings.Int(L"Render.Upscaler.Quality"));
+    const bool nis = provider == GDX12UpscalerProvider::NIS;
+    if ((!nis && provider != GDX12UpscalerProvider::TAA) || quality > GDX12UpscalerQuality::Performance)
+        return output;
+    // TAA and NIS resolve their grids without asking an SDK for device-specific dimensions.
+    // Until a temporal SDK provider is initialized, it can also fall back to the full output grid.
+    constexpr float scale[] = {1, 1, 1.f / 1.5f, 1.f / 1.7f, 0.5f};
+    constexpr float ratio[] = {1.5f, 1, 1.5f, 1.7f, 2};
+    const auto edge = [&](UINT size) {
+        if (nis) return (std::max)((size + 1) / 2, UINT(size / ratio[size_t(quality)]));
+        return size ? (std::max)(1u, UINT(size * scale[size_t(quality)])) : 0u;
+    };
+    return {edge(output.first), edge(output.second)};
+}
+
+constexpr Bytes Headroom(Bytes budget, Bytes usage, Bytes credit = 0)
+{
+    const Bytes limit = budget - budget / 10;
+    const Bytes uncredited = usage - (std::min)(usage, credit);
+    return limit - (std::min)(limit, uncredited);
+}
+
+static_assert(Headroom(4 * 1024 * MiB, 1024 * MiB) < 3 * 1024 * MiB);
+static_assert(Headroom(8 * 1024 * MiB, 1024 * MiB) >= 3 * 1024 * MiB);
+static_assert(Headroom(4 * 1024 * MiB, 2 * 1024 * MiB, 1024 * MiB) ==
+              Headroom(4 * 1024 * MiB, 1024 * MiB));
+constexpr Bytes Uncovered(Bytes predicted, Bytes alreadyLive)
+{
+    return predicted - (std::min)(predicted, alreadyLive);
+}
+
+static_assert(Uncovered(480 * MiB, 256 * MiB) == 224 * MiB);
+static_assert(Uncovered(480 * MiB, 512 * MiB) == 0);
+
+inline Estimate Capacity(GDX12Device& device, Bytes required, Bytes credit)
+{
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    auto* adapter = device.GetAdapter();
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        return {required, 0, false};
+    Bytes budget = info.Budget;
+    if (!Uma(device))
+    {
+        const auto dedicated = device.GetDeviceFeatures().DedicatedVideoMemory;
+        if (dedicated) budget = (std::min)(budget, Bytes(dedicated));
+    }
+    return {required, Headroom(budget, info.CurrentUsage, credit), true};
+}
+}
+
+inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size output, const Scene& scene,
+                        const ConsoleVariablePatch& patch = {}, Size internal = {}, int peerHardwareIndex = -1)
+{
+    const Detail::Settings v{console, patch};
+    const auto value = [&](std::wstring_view name) { return UINT((std::max)(0, v.Int(name))); };
+    const int primaryIndex = v.Int(L"Render.Device.PrimaryAdapter");
+    const bool primary = peerHardwareIndex < 0;
+    const auto local = [&](int owner) { return owner < 0 || owner == primaryIndex; };
+    const auto owns = [&](int owner) { return primary ? local(owner) : owner == peerHardwareIndex; };
+    const auto owner = [&](std::wstring_view name) { return v.Int(name, -1); };
+    const auto quality = [&](const wchar_t* enabled, const wchar_t* setting) { return v.Int(enabled) ? value(setting) : 0u; };
+    const UINT frames = (std::max)(1u, value(L"Render.Device.FramesInFlight"));
+    const bool uma = Detail::Uma(device);
+    if (!internal.first || !internal.second) internal = Detail::InternalSize(v, output);
+    const auto [width, height] = internal;
+    const auto [outputWidth, outputHeight] = output;
+    const Bytes pixels = Bytes(width) * height, displayPixels = Bytes(outputWidth) * outputHeight;
+
+    Footprint result;
+    result.UnifiedMemory = uma;
+    const auto add = [&](Resource resource, Bytes bytes, std::initializer_list<Bytes> shape, bool sceneResource = false)
+    {
+        if (!bytes) return;
+        auto& allocation = result.Allocations[size_t(resource)];
+        allocation = {bytes, shape};
+        auto& subtotal = sceneResource ? result.SceneBytes : result.TechniqueBytes;
+        subtotal = Add(subtotal, bytes);
+    };
+    const auto size = [&](const D3D12_RESOURCE_DESC& desc)
+    {
+        return device.GetDevice()->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    };
+    const auto buffer = [&](Bytes bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
+    {
+        return bytes ? size(CD3DX12_RESOURCE_DESC::Buffer(bytes, flags)) : Bytes(0);
+    };
+    const auto transfer = [&](const D3D12_RESOURCE_DESC& desc)
+    {
+        Bytes bytes = 0;
+        device.GetDevice()->GetCopyableFootprints(&desc, 0, UINT(desc.MipLevels) * desc.DepthOrArraySize,
+            0, nullptr, nullptr, nullptr, &bytes);
+        return bytes == Unknown ? Unknown : buffer(bytes);
+    };
+    const auto texture = [&](DXGI_FORMAT format, UINT w, UINT h, UINT16 slices = 1, UINT16 mips = 1,
+                             D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
+    {
+        return w && h && slices ? size(CD3DX12_RESOURCE_DESC::Tex2D(format, w, h, slices, mips, 1, 0, flags)) : Bytes(0);
+    };
+    const auto depth = [&](UINT w, UINT h, UINT16 slices = 1, UINT16 mips = 1)
+    {
+        return texture(DXGI_FORMAT_R32_TYPELESS, w, h, slices, mips, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    };
+    const auto color = [&](DXGI_FORMAT format, UINT w, UINT h)
+    {
+        return texture(format, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    };
+    if (primary)
+    {
+        const Bytes vertex = buffer(scene.VertexBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const Bytes index = buffer(scene.IndexBytes);
+        add(Resource::Geometry, Add(vertex, index), {scene.VertexBytes, scene.IndexBytes, scene.Revision}, true);
+        const UINT maxMip = value(L"Render.Textures.MaterialMaxDimension");
+        Bytes textureBytes = 0, largestUpload = 0, allUploads = 0;
+        for (auto desc : scene.Textures)
+        {
+            desc = Detail::MaterialTexture(desc, maxMip);
+            textureBytes = Add(textureBytes, size(desc));
+            const Bytes upload = transfer(desc);
+            allUploads = Add(allUploads, upload);
+            largestUpload = (std::max)(largestUpload, upload);
+        }
+        add(Resource::Textures, textureBytes, {maxMip, scene.Revision, scene.Textures.size()}, true);
+        // The final skin-output reserve copies from the still-live source VB into the larger VB.
+        const auto previousVertex = buffer(scene.VertexBytes - scene.PosedVertexBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        result.PriorGeometry = (std::max)(previousVertex, index);
+        result.GeometryUpload = buffer((std::max)(scene.VertexBytes, scene.IndexBytes));
+        const Bytes uploadBudget = Multiply(value(L"Loading.TransientBudgetMiB"), MiB);
+        result.TextureUpload = (std::max)(largestUpload, (std::min)(uploadBudget, allUploads));
+        result.TransientBytes = uma ? (std::max)(Add(result.PriorGeometry, result.GeometryUpload), result.TextureUpload)
+            : result.PriorGeometry;
+
+        const auto rgba = color(DXGI_FORMAT_R8G8B8A8_UNORM, width, height);
+        const auto motion = color(DXGI_FORMAT_R16G16_FLOAT, width, height);
+        const auto hdr = color(DXGI_FORMAT_R16G16B16A16_FLOAT, width, height);
+        const auto z = depth(width, height);
+        const bool prepass = v.Int(L"Render.DepthNormals.PrepassEnabled") != 0;
+        const Bytes gbuffer = Add(Add(rgba, motion), Add(Multiply(hdr, 3 + prepass), z));
+        add(Resource::GBuffer, Multiply(gbuffer, frames), {width, height, frames, prepass});
+    }
+
+    const int post = owner(L"Render.Post.Adapter");
+    const UINT upscaler = value(L"Render.Upscaler.Provider"), preset = value(L"Render.Upscaler.Quality");
+    const UINT frameGeneration = value(L"Render.FrameGeneration.Provider");
+    if (primary || owns(post))
+    {
+        // A failed remote presentation path can return to the two-buffer scene swapchain.
+        constexpr UINT swapBuffers = 2;
+        add(Resource::Swapchain, Multiply(color(DXGI_FORMAT_R8G8B8A8_UNORM, outputWidth, outputHeight), swapBuffers),
+            {outputWidth, outputHeight, swapBuffers});
+    }
+    const Bytes posedBuffer = !primary && scene.PosedVertexBytes ? buffer(scene.VertexBytes) : 0;
+    UINT sunPoseLanes = 0, localPoseLanes = 0, localPoseModes = 0;
+    const UINT sun = value(L"Render.Shadows.Sun.Resolution");
+    const int sunOwner = owner(L"Render.Shadows.Sun.Adapter");
+    if (sun && (primary || owns(sunOwner)))
+    {
+        const Bytes atlas = depth(2 * sun, 2 * sun);
+        const UINT cascades = value(L"Render.Shadows.Sun.CascadeCount");
+        const UINT nearCount = value(L"Render.Shadows.Sun.NearCascades");
+        const UINT16 remoteCount = local(sunOwner) ? 0 : UINT16(cascades - (std::min)(cascades, nearCount));
+        const auto tileShape = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, sun, sun, remoteCount, 1, 1, 0,
+            primary ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const Bytes tiles = remoteCount ? size(tileShape) : 0;
+        const Bytes shared = uma && remoteCount ? transfer(tileShape) : 0;
+        if (primary || remoteCount)
+            add(Resource::Sun, Multiply(Add(atlas, Add(tiles, shared)), frames), {sun, frames, remoteCount, OwnerKey(sunOwner)});
+        sunPoseLanes = !primary && remoteCount ? 1u : 0u;
+    }
+    const auto profile = GetLocalShadowProfile(value(L"Render.Shadows.Local.Resolution"));
+    const UINT pages = value(L"Render.Shadows.Local.AtlasCount");
+    if (profile.Page && pages)
+    {
+        UINT ownedPages = 0;
+        bool exact = false, latest = false;
+        std::vector<Bytes> owners{profile.Page, pages, frames};
+        for (UINT i = 0; i < pages; ++i)
+        {
+            const int pageOwner = owner(LocalShadowPageAdapterName(i));
+            ownedPages += owns(pageOwner);
+            if (!primary && owns(pageOwner))
+            {
+                const bool async = v.Int(LocalShadowPageCrossSyncName(i), int(ShadowCrossSync::Exact)) == int(ShadowCrossSync::Latest);
+                latest |= async;
+                exact |= !async;
+            }
+            owners.push_back(OwnerKey(pageOwner));
+        }
+        const Bytes outputDepth = primary ? depth(profile.Page, profile.Page, UINT16(pages)) : 0;
+        const Bytes staticDepth = depth(profile.Page, profile.Page, UINT16(ownedPages));
+        // A remote frame can transfer a whole page or a set of packed tiles. Budget up to their page area per slot.
+        const UINT remotePages = primary ? pages - ownedPages : ownedPages;
+        const auto packed = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, profile.Page, profile.Page,
+            UINT16(remotePages), 1, 1, 0, primary ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const Bytes tiles = remotePages ? size(packed) : 0;
+        const Bytes shared = uma && remotePages ? transfer(packed) : 0;
+        const Bytes atlases = primary ? Add(outputDepth, staticDepth) : Multiply(staticDepth, 2);
+        add(Resource::LocalShadows, Multiply(Add(atlases, Add(tiles, shared)), frames), {});
+        result.Allocations[size_t(Resource::LocalShadows)].Shape = std::move(owners);
+        localPoseLanes = UINT(exact) + UINT(latest);
+        localPoseModes = UINT(exact) | (UINT(latest) << 1);
+    }
+    if (posedBuffer && (sunPoseLanes || localPoseLanes))
+    {
+        add(Resource::ShadowBaseline, posedBuffer, {scene.VertexBytes});
+        add(Resource::SunVertices, Multiply(posedBuffer, frames * sunPoseLanes),
+            {scene.VertexBytes, frames, Bytes(value(L"Render.Shadows.Sun.CrossSync"))});
+        add(Resource::LocalShadowVertices, Multiply(posedBuffer, frames * localPoseLanes), {scene.VertexBytes, frames, localPoseModes});
+    }
+
+    const UINT probeQuality = (std::min)(4u, quality(L"Render.ReflectionProbes.Enabled", L"Render.ReflectionProbes.Quality"));
+    if (probeQuality)
+    {
+        const bool usePreset = v.Int(L"Render.ReflectionProbes.UseQualityPreset") != 0;
+        const UINT authoredCount = value(L"Render.ReflectionProbes.Count");
+        const UINT count = usePreset || !authoredCount ? probeQuality : authoredCount;
+        const UINT side = usePreset ? BistroReflections::Side(probeQuality) : value(L"Render.ReflectionProbes.Resolution");
+        const UINT16 mips = UINT16(GDX12RenderHelpers::MipCount(side)), faces = 6;
+        UINT captures = 0, baked = 0;
+        std::vector<Bytes> shape{side, count};
+        for (UINT i = 0; i < count; ++i)
+        {
+            const int adapter = i < BistroReflections::AdapterNames.size() ? owner(BistroReflections::AdapterNames[i]) : -1;
+            const int first = v.Int(L"Render.ReflectionProbes.First.Implementation", -1);
+            const UINT implementation = i == 0 && first >= 0 ? UINT(first) : value(L"Render.ReflectionProbes.Implementation");
+            captures += owns(adapter);
+            baked += owns(adapter) && implementation == 1;
+            shape.push_back(OwnerKey(adapter));
+            shape.push_back(implementation);
+        }
+        const auto hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const auto cube = [&](UINT countFaces, D3D12_RESOURCE_FLAGS flags)
+        {
+            return texture(hdr, side, side, UINT16(countFaces), mips, flags);
+        };
+        Bytes probes = cube(faces * (primary ? count : captures), D3D12_RESOURCE_FLAG_NONE);
+        if (captures)
+        {
+            const Bytes captureDepth = depth(side, side, faces, mips);
+            const Bytes filter = cube(faces, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const Bytes raw = cube(faces, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            const Bytes staticDepth = depth(side, side, faces);
+            probes = Add(probes, Add(captureDepth, filter));
+            const auto staticColor = texture(hdr, side, side, faces, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            probes = Add(probes, Add(Multiply(raw, captures), Multiply(Add(staticColor, staticDepth), baked)));
+        }
+        const UINT remoteCaptures = primary ? count - captures : captures;
+        if (uma && remoteCaptures)
+            probes = Add(probes, Multiply(transfer(CD3DX12_RESOURCE_DESC::Tex2D(hdr, side, side, faces, mips)), remoteCaptures));
+        if (posedBuffer && captures)
+            add(Resource::ProbeVertices, posedBuffer, {scene.VertexBytes});
+        add(Resource::Probes, probes, {});
+        result.Allocations[size_t(Resource::Probes)].Shape = std::move(shape);
+    }
+
+    if (v.Int(L"Render.CloudPicture.Enabled") && (primary || owns(owner(L"Render.CloudPicture.Adapter"))))
+    {
+        const UINT choice = value(L"Render.CloudPicture.Quality");
+        const auto& sizes = BistroRender::CloudPictureSizes;
+        const Size picture = choice < sizes.size() ? Size(sizes[choice]) :
+            Size{value(L"Render.CloudPicture.Width"), value(L"Render.CloudPicture.Height")};
+        const auto bytes = texture(DXGI_FORMAT_R8G8B8A8_UNORM, picture.first, picture.second, 1, 1,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        add(Resource::CloudPicture, Multiply(bytes, frames), {picture.first, picture.second, frames, OwnerKey(owner(L"Render.CloudPicture.Adapter"))});
+    }
+
+    const auto skySource = SkySource(value(L"Render.Sky.Source"));
+    const UINT sky = skySource == SkySource::SkyBox ? quality(L"Render.Sky.SkyBox.Enabled", L"Render.Sky.SkyBox.Quality") : 0;
+    const UINT atmosphere = skySource == SkySource::SkyAtmosphere ?
+        quality(L"Render.Sky.Atmosphere.Enabled", L"Render.Sky.Atmosphere.Quality") : 0;
+    const UINT cloud = atmosphere ? quality(L"Render.Sky.Clouds.Enabled", L"Render.Sky.Clouds.Quality") : 0;
+    const int skyView = owner(L"Render.Sky.SkyView.Adapter"), aerial = owner(L"Render.Sky.AerialPerspective.Adapter");
+    const int clouds = owner(L"Render.Sky.Clouds.Adapter");
+    constexpr auto hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    Bytes environment = 0;
+    if (primary && (sky || atmosphere))
+    {
+        const UINT cube = ResolveSkyIBLSettings({}, sky ? sky : atmosphere).CubeResolution;
+        environment = Add(Add(texture(hdr, 32, 32, 6, 1, uav), texture(hdr, 128, 128, 6, 8, uav)),
+                          texture(hdr, cube, cube, 6, UINT16(GDX12RenderHelpers::MipCount(cube)), uav));
+        // The SkyBox path also uploads its authored DDS source.
+        if (sky) environment = Add(environment, texture(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 6, 11));
+    }
+    if (atmosphere)
+    {
+        const auto shape = ResolveSkyAtmosphereSettings({}, atmosphere);
+        if (primary)
+        {
+            environment = Add(environment, texture(hdr, shape.TransmittanceWidth, shape.TransmittanceHeight, 1, 1, uav));
+            environment = Add(environment, texture(hdr, shape.MultipleScatteringSize, shape.MultipleScatteringSize, 1, 1, uav));
+        }
+        if (primary || owns(skyView))
+        {
+            const auto view = texture(hdr, shape.SkyViewWidth, shape.SkyViewHeight, 1, 1, uav);
+            environment = Add(environment, Multiply(view, (primary ? 2 : 1) + (uma && !local(skyView) ? frames + 2 : 0)));
+        }
+        if (primary || owns(aerial))
+        {
+            const auto lut = size(CD3DX12_RESOURCE_DESC::Tex3D(hdr, shape.AerialWidth, shape.AerialHeight,
+                UINT16(shape.AerialDepth), 1, uav));
+            environment = Add(environment, Multiply(lut, 2 * (1 + (uma && !local(aerial) ? frames + 2 : 0))));
+        }
+    }
+    if (cloud && (primary || owns(clouds)))
+    {
+        auto desc = BistroRender::SceneEnvironment::CloudTransferShape(width, height, cloud);
+        desc.Flags = uav;
+        environment = Add(environment, Multiply(size(desc), 1 + (uma && !local(clouds) ? frames : 0)));
+    }
+    add(Resource::Environment, environment, {sky, atmosphere, cloud, width, height, frames,
+        OwnerKey(skyView), OwnerKey(aerial), OwnerKey(clouds)});
+
+    const UINT ao = quality(L"Render.AO.Enabled", L"Render.AO.Quality");
+    const int aoOwner = owner(L"Render.AO.Adapter");
+    const UINT aoImpl = value(L"Render.AO.Implementation"), aoResolution = value(L"Render.AO.Resolution");
+    // shortcut: SDK/internal pass scratch is a conservative byte estimate, refine with provider allocation descriptions.
+    if (ao && (primary || owns(aoOwner)))
+        add(Resource::AmbientOcclusion, pixels * (aoResolution == 1 ? 12 : 24), {ao, aoImpl, aoResolution, width, height, OwnerKey(aoOwner)});
+    const int gridOwner = owner(L"Render.LightGrid.Adapter");
+    if (primary || owns(gridOwner))
+    {
+        const UINT tile = (std::max)(1u, value(L"Render.LightGrid.Cluster.TileSize"));
+        const UINT slices = (std::max)(1u, value(L"Render.LightGrid.Cluster.DepthSlices"));
+        const Bytes masks = ((Bytes(width) + tile - 1) / tile) * ((Bytes(height) + tile - 1) / tile) * slices * 5 * sizeof(UINT);
+        add(Resource::LightGrid, masks * frames, {width, height, tile, slices, frames, OwnerKey(gridOwner)});
+    }
+    const int wboit = owner(L"Render.WBOIT.Adapter");
+    if (primary || owns(wboit))
+    {
+        const Bytes working = pixels * 24;
+        const Bytes shared = uma && !local(wboit) ?
+            Add(transfer(CD3DX12_RESOURCE_DESC::Tex2D(hdr, width, height)),
+                transfer(CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, width, height))) : 0;
+        add(Resource::Transparency, Multiply(Add(working, shared), frames), {width, height, frames, OwnerKey(wboit)});
+    }
+    const UINT ssr = quality(L"Render.SSR.Enabled", L"Render.SSR.Quality");
+    const UINT blur = quality(L"Render.MotionBlur.Enabled", L"Render.MotionBlur.Quality");
+    const UINT dof = quality(L"Render.DOF.Enabled", L"Render.DOF.Quality");
+    Bytes postBytes = primary ? pixels * (8 + 64 * (ssr != 0)) : 0;
+    if (primary || owns(post))
+    {
+        // The primary stack can retain resources while remote Post runs and handles fallback.
+        postBytes += pixels * (16 * (blur != 0) + 24 * (dof != 0));
+        postBytes += displayPixels * (8 + 48 * (frameGeneration != 0));
+        if (upscaler == UINT(GDX12UpscalerProvider::NIS))
+        {
+            const auto coefficients = GDX12NISUpscalePass::CoefficientTextureDesc();
+            const auto tables = Multiply(size(coefficients), GDX12NISUpscalePass::CoefficientCount);
+            const auto outputTexture = texture(GDX12NISUpscalePass::OutputFormat, outputWidth, outputHeight, 1, 1, uav);
+            // Setup waits for both coefficient uploads before the output texture is created.
+            const auto uploads = uma ? Multiply(transfer(coefficients), GDX12NISUpscalePass::CoefficientCount) : 0;
+            postBytes = Add(postBytes, Add(tables, (std::max)(outputTexture, uploads)));
+            if (primary && local(post) && v.Override(L"Render.Reconstruction.Restart").empty())
+                result.LocalNis = {internal, output, preset, frameGeneration, ssr != 0, dof != 0, blur != 0};
+        }
+        else if (upscaler)
+            postBytes += displayPixels * 48;
+    }
+    add(Resource::Post, postBytes, {width, height, outputWidth, outputHeight, ssr, blur, dof, upscaler, preset, frameGeneration, OwnerKey(post)});
+    const int hud = owner(L"Render.GameHUD.Adapter");
+    if (v.Int(L"Render.GameHUD.Enabled") && (primary || owns(hud)))
+        add(Resource::Hud, displayPixels * 4 * frames, {outputWidth, outputHeight, frames, OwnerKey(hud)});
+    Bytes canvas = 0;
+    const UINT canvasQuality = value(L"Render.WorldCanvas.Quality");
+    std::vector<Bytes> canvasShape{canvasQuality, frames};
+    for (const auto& poster : BistroUICanvases::Posters)
+    {
+        const int deviceIndex = poster.Adapter ? owner(poster.Adapter) : -1;
+        if (!primary && !owns(deviceIndex)) continue;
+        const auto canvasProfile = Engine::UI::GetCanvasProfile(poster.Size, Engine::UI::CanvasQuality(canvasQuality));
+        canvas += (Bytes(canvasProfile.RasterSize.Width) * canvasProfile.RasterSize.Height +
+            2 * Bytes(canvasProfile.EffectsSize.Width) * canvasProfile.EffectsSize.Height) * 4 * frames;
+        canvasShape.push_back(OwnerKey(deviceIndex));
+    }
+    add(Resource::Canvas, canvas, {});
+    result.Allocations[size_t(Resource::Canvas)].Shape = std::move(canvasShape);
+
+    const int waterOwner = owner(L"Render.Water.Adapter");
+    if (quality(L"Render.Water.Enabled", L"Render.Water.Quality") && (primary || owns(waterOwner)))
+    {
+        const UINT presetCount = value(L"Render.Water.PresetParticleCount");
+        const UINT target = presetCount ? presetCount : value(L"Render.Water.ParticleCount");
+        // The basin seed rounds each lattice axis, including an even count on X for mirroring.
+        const Bytes count = target ? Bytes(target) + target / 10 + 16 : 0;
+        Bytes sortCapacity = 1;
+        while (sortCapacity < count) sortCapacity <<= 1;
+        const UINT containers = value(L"Render.Water.Count");
+        const Bytes simulation = 3 * buffer(count * 24, uav) + buffer(count * 8, uav) +
+            buffer(sortCapacity * 8, uav) + buffer(sortCapacity * 4, uav);
+        const Bytes seed = uma ? buffer(count * 24) : 0;
+        const Bytes solver = count && owns(waterOwner) ? Add(simulation, seed) : 0;
+        const Bytes display = buffer(count * 16, owns(waterOwner) ? uav : D3D12_RESOURCE_FLAG_NONE);
+        // An imported snapshot is system memory and contributes to LOCAL usage on UMA.
+        if (!local(waterOwner) && count && containers)
+            result.WaterSharedBytes = Multiply(buffer(Multiply(count * 16, containers), D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER),
+                Bytes(frames) + 1);
+        const Bytes water = Add(Multiply(Add(solver, Multiply(display, frames)), containers),
+            uma ? result.WaterSharedBytes : 0);
+        add(Resource::Water, water, {count, frames, containers, OwnerKey(waterOwner)});
+    }
+    const UINT grass = quality(L"Render.Grass.Enabled", L"Render.Grass.Quality");
+    const UINT patchCount = value(L"Render.Grass.Count");
+    if (primary && grass && patchCount)
+    {
+        GDX12GrassSettings author;
+        author.Implementation = GDX12GrassImplementation(value(L"Render.Grass.Implementation"));
+        author.ExtentsCm = {v.Float(L"Render.Grass.ExtentsXCm", 500.f), v.Float(L"Render.Grass.ExtentsZCm", 500.f)};
+        author.DensityPerSquareMetre = v.Float(L"Render.Grass.DensityPerSquareMetre", 0.f);
+        author.MaxBlades = value(L"Render.Grass.MaxBlades");
+        author.Segments = value(L"Render.Grass.Segments");
+        const auto settings = ResolveGrassSettings(author, int(grass));
+        const UINT blades = GrassBladeCount(settings), segments = settings.Segments;
+        const UINT ribbons = settings.Implementation == GDX12GrassImplementation::CrossedRibbons ? 2 : 1;
+        const Bytes vertices = ((segments + 1) + ((std::max)(1u, segments / 2) + 1)) * 2 * ribbons + 4;
+        const Bytes perBlade = (12 + vertices * 44) * frames + segments * 6 * ribbons * 4;
+        add(Resource::Grass, Bytes(blades) * patchCount * perBlade, {blades, segments, ribbons, patchCount, frames});
+    }
+    const UINT wind = quality(L"Render.Wind.Enabled", L"Render.Wind.Quality");
+    const int windOwner = owner(L"Render.Wind.Adapter");
+    if (wind && v.Int(L"Render.Wind.FieldEnabled") && (primary || owns(windOwner)))
+    {
+        GDX12WindSettings author;
+        author.Implementation = GDX12WindImplementation(value(L"Render.Wind.Algorithm"));
+        author.GridResolution = value(L"Render.Wind.GridResolution");
+        const UINT side = ResolveWindSettings(author, int(wind)).GridResolution;
+        const UINT fields = (std::max)(1u, patchCount);
+        const Bytes memory = Bytes(side) * side * 16 * (owns(windOwner) ? frames + 4 : frames) * fields;
+        add(Resource::Wind, memory, {side, frames, fields, OwnerKey(windOwner), UINT(author.Implementation)});
+    }
+    const UINT particles = quality(L"Render.Particles.Enabled", L"Render.Particles.Quality");
+    const int particleOwner = owner(L"Render.Particles.Adapter");
+    if (particles && (primary || owns(particleOwner)))
+    {
+        const int authored = v.Int(L"Render.Particles.Count", -1);
+        const double scale = v.Float(L"Render.Particles.CountScale", 2.f);
+        const Bytes count = authored < 0 ? Bytes(std::round(250000 * (scale > 0 ? scale : 1))) : Bytes(authored);
+        const bool draw = v.Int(L"Render.Particles.DrawEnabled") != 0;
+        const Bytes memory = count * ((owns(particleOwner) ? 84 : 0) + (draw ? frames * 32 : 0));
+        add(Resource::Particles, memory, {count, frames, draw, OwnerKey(particleOwner)});
+    }
+    return result;
+}
+
+inline Bytes PeerTechniqueBytes(const ConsoleModule& console, GDX12Device& peer, Size output, int hardwareIndex,
+                                const Scene& scene, const ConsoleVariablePatch& patch = {}, Size internal = {})
+{
+    return Demand(console, peer, output, scene, patch, internal, hardwareIndex).TechniqueBytes;
+}
+
+inline std::string CheckWorkingMemory(GDX12Device& device, const Footprint& requested, const Footprint& resident,
+                                      Bytes waterSharedResident, bool checkSystem)
+{
+    const auto changed = [&](Resource resource) {
+        const auto& next = requested.Allocations[size_t(resource)];
+        const auto& old = resident.Allocations[size_t(resource)];
+        return next.Shape != old.Shape || next.Size > old.Size;
+    };
+    const Bytes upload = (std::max)(changed(Resource::Geometry) ? requested.GeometryUpload : 0,
+        changed(Resource::Textures) ? requested.TextureUpload : 0);
+    const auto water = size_t(Resource::Water);
+    const Bytes shared = requested.Allocations[water].Shape != resident.Allocations[water].Shape ? requested.WaterSharedBytes :
+        requested.WaterSharedBytes - (std::min)(requested.WaterSharedBytes, waterSharedResident);
+    // Geometry/material uploads retire before the solver opens the shared ring.
+    const Bytes required = (std::max)(upload, shared);
+    if (!required) return {};
+    if (checkSystem)
+    {
+        MEMORYSTATUSEX memory{sizeof(memory)};
+        if (!GlobalMemoryStatusEx(&memory)) return "System memory budget unavailable";
+        const auto available = (std::min)(memory.ullAvailPhys, memory.ullAvailPageFile);
+        if (required > available)
+            return "Estimated upload/shared memory " + std::to_string(required / MiB + (required % MiB != 0)) +
+                " MiB, available system RAM/commit " + std::to_string(available / MiB) + " MiB";
+    }
+    if (!Detail::Uma(device))
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (!device.GetAdapter() || FAILED(device.GetAdapter()->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
+            return "DXGI NON_LOCAL budget unavailable";
+        const auto available = Detail::Headroom(info.Budget, info.CurrentUsage);
+        if (required > available)
+            return "Estimated upload/shared memory " + std::to_string(required / MiB + (required % MiB != 0)) +
+                " MiB, available DXGI NON_LOCAL " + std::to_string(available / MiB) + " MiB";
+    }
+    return {};
+}
+
+inline Estimate Check(GDX12Device& device, const Footprint& requested, Bytes residentCredit = 0)
+{
+    return Detail::Capacity(device, requested.LoadPeakBytes(),
+                            (std::min)(residentCredit, requested.ResidentBytes()));
+}
+
+inline Estimate Check(GDX12Device& device, const Footprint& requested, const Footprint& resident, Bytes retainedPostTargets = 0)
+{
+    Bytes credit = 0;
+    for (size_t i = 0; i < requested.Allocations.size(); ++i)
+    {
+        const auto& next = requested.Allocations[i];
+        const auto& old = resident.Allocations[i];
+        const Bytes reusable = next.Shape == old.Shape ? (std::min)(next.Size, old.Size) :
+            i == size_t(Resource::Post) ? (std::min)(next.Size, retainedPostTargets) : old.RetiresBeforeReplacement;
+        credit = Add(credit, reusable);
+    }
+    const auto changed = [&](Resource resource)
+    {
+        const auto i = size_t(resource);
+        return requested.Allocations[i].Size > resident.Allocations[i].Size ||
+            requested.Allocations[i].Shape != resident.Allocations[i].Shape;
+    };
+
+    // CurrentUsage already includes the old live geometry. Charge only the part of the predicted overlap that is new.
+    const Bytes liveGeometry = resident.Allocations[size_t(Resource::Geometry)].Size;
+    const Bytes geometryScratch = changed(Resource::Geometry) ?
+        Add(Detail::Uncovered(requested.PriorGeometry, liveGeometry),
+            requested.UnifiedMemory ? requested.GeometryUpload : 0) : 0;
+    const Bytes textureScratch = changed(Resource::Textures) && requested.UnifiedMemory ? requested.TextureUpload : 0;
+    const Bytes transient = (std::max)(geometryScratch, textureScratch);
+    const bool frameTechniquesLive = std::any_of(resident.Allocations.begin() + size_t(Resource::Sun), resident.Allocations.end(),
+        [](const Footprint::Allocation& allocation) { return allocation.Size != 0; });
+    const auto residentBytes = requested.ResidentBytes();
+    const auto earlyTargets = Add(requested.Allocations[size_t(Resource::Swapchain)].Size,
+        requested.Allocations[size_t(Resource::GBuffer)].Size);
+    const Bytes required = !transient ? residentBytes :
+        frameTechniquesLive ? Add(residentBytes, transient) :
+        (std::max)(residentBytes, Add(Add(requested.SceneBytes, earlyTargets), transient));
+    return Detail::Capacity(device, required, credit);
+}
+}

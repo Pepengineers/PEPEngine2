@@ -135,6 +135,8 @@ const char* CandidateClassName(CandidateClass candidate)
     case CandidateClass::MeasuredRefinement: return "Refinement of measured placement";
     case CandidateClass::Mixed: return "Combination of measured placements";
     case CandidateClass::NativeAA: return "Native AA on a measured placement";
+    case CandidateClass::RetainQuality: return "Single quality reduction on a measured placement";
+    case CandidateClass::RaiseQuality: return "Single quality increase on a measured placement";
     }
     return "";
 }
@@ -312,14 +314,42 @@ ConsoleVariablePatch Search::Patch(const Config& config) const
     return patch;
 }
 
-Trial Search::Calibration()
+Trial Search::Calibration(const std::function<std::string(const ConsoleVariablePatch&)>& check)
 {
     const auto* saved = SavedPreset(false);
-    auto trial = Make(saved ? saved->Settings : LowFirst() ? _minimum : _high,
-        saved ? "remeasure saved preset and capture route checkpoints" :
-        LowFirst() ? "Native minimum active levels and route checkpoints" : "Native High and route checkpoints", true);
+    if (!check)
+    {
+        auto trial = Make(saved ? saved->Settings : LowFirst() ? _minimum : _high,
+            saved ? "remeasure saved preset and capture route checkpoints" :
+            LowFirst() ? "Native minimum active levels and route checkpoints" : "Native High and route checkpoints", true);
+        trial.IsCalibration = true;
+        if (saved) trial.SourcePass = saved->PassId;
+        return trial;
+    }
+
+    auto selected = _high;
+    selected.Levels.fill(Epic);
+    const auto fits = [&](const Config& config) { return check(Patch(Canonical(config))).empty(); };
+    if (!fits(selected))
+    {
+        selected.Levels.fill(Low);
+        if (fits(selected))
+            for (size_t i = 0; i < selected.Levels.size(); ++i)
+                for (int level = Epic; level > Low; --level)
+                {
+                    auto candidate = selected;
+                    candidate.Levels[i] = static_cast<Level>(level);
+                    if (!fits(candidate)) continue;
+                    selected = std::move(candidate);
+                    break;
+                }
+    }
+    selected = Canonical(std::move(selected));
+    const bool reuse = saved && saved->Settings == selected;
+    auto trial = Make(selected, reuse ? "remeasure saved preset and capture route checkpoints" :
+        "Native calibration within the estimated memory budget", true);
     trial.IsCalibration = true;
-    if (saved) trial.SourcePass = saved->PassId;
+    if (reuse) trial.SourcePass = saved->PassId;
     return trial;
 }
 
@@ -834,18 +864,71 @@ std::optional<Config> Search::AtNativeLevels(const Config& config, const Config&
     return lighter;
 }
 
+void Search::ScheduleSingleQualityReductions(const Trial& rejected, const Result& measured)
+{
+    const auto schedule = [&](size_t i)
+    {
+        const auto level = rejected.Settings.Levels[i];
+        for (int lower = int(level) - 1; lower >= (std::max)(int(Low), int(measured.Settings.Levels[i])); --lower)
+        {
+            if (QualityValue(i, Level(lower)) < 0 || QualityValue(i, Level(lower)) == QualityValue(i, level)) continue;
+            auto next = rejected.Settings;
+            next.Levels[i] = Level(lower);
+            next = Canonical(std::move(next));
+            if (next.Owners == rejected.Settings.Owners && next.Levels[i] < level)
+                ScheduleMeasured(std::move(next), "lower only " + std::string(_techniques[i].Pass) +
+                    " after memory rejection of trial " + std::to_string(rejected.Id), measured, CandidateClass::RetainQuality);
+            break;
+        }
+    };
+    // These two quality settings resize persistent shadow maps and reflection cubemaps.
+    schedule(LocalShadowQuality);
+    schedule(ProbeQuality);
+    for (size_t i = 0; i < measured.Settings.Levels.size(); ++i)
+        if (i != LocalShadowQuality && i != ProbeQuality) schedule(i);
+}
+
 void Search::RecoverUpscaledPlacement(const Trial& trial, const Result& result, TrialFailure rejection)
 {
-    if (_retryAfterNativeLevels && _retryAfterNativeLevels->first == trial.Id)
+    const bool afterNative = _retryAfterNativeLevels && _retryAfterNativeLevels->first == trial.Id;
+    if (afterNative || (result.Valid && !_retriedFromSingleReduction.empty()))
     {
-        auto original = std::move(_retryAfterNativeLevels->second);
-        _retryAfterNativeLevels.reset();
+        std::optional<Config> original;
+        if (afterNative)
+        {
+            original = std::move(_retryAfterNativeLevels->second);
+            _retryAfterNativeLevels.reset();
+        }
         if (!result.Valid || !result.Remote || result.Reused || result.MixedOwners || !result.CommonPlacementsConsumed ||
             !(result.Settings == trial.Settings)) return;
-
-        // The smaller render targets are resident now. Retry this exact preset once from the measured layout.
-        _failedProbes.erase(original);
-        _nextMemoryProbe = Make(original, "retry original quality after measuring Native technique levels", false);
+        if (!original)
+        {
+            const auto* native = ModeLeader(false);
+            if (!native || trial.Settings.Levels == native->Settings.Levels) return;
+            const auto& target = _stageAnchor->Settings;
+            if (trial.Settings.Owners[Post] == target.Owners[Post] && (result.Render != _stageAnchor->Render ||
+                result.Output != _stageAnchor->Output || result.PresentOwner != _stageAnchor->PresentOwner)) return;
+            unsigned differences = 0;
+            for (size_t i = 0; i < target.Levels.size(); ++i)
+            {
+                if (trial.Settings.Levels[i] > target.Levels[i]) return;
+                differences += trial.Settings.Levels[i] < target.Levels[i];
+            }
+            if (differences != 1) return;
+            for (auto& [rejected, retried] : _retriedFromSingleReduction)
+            {
+                if (retried || rejected.Owners != trial.Settings.Owners) continue;
+                auto reduced = rejected;
+                reduced.Levels = trial.Settings.Levels;
+                if (!(Canonical(std::move(reduced)) == trial.Settings)) continue;
+                original = rejected;
+                retried = true;
+                break;
+            }
+            if (!original) return;
+        }
+        _nextMemoryProbe = Make(*original, afterNative ? "retry original quality after measuring Native technique levels" :
+            "retry original quality immediately after a measured single reduction", false);
         _nextMemoryProbe->SourceTrial = result.Id;
         _nextMemoryProbe->SourcePass = result.PassId;
         _nextMemoryProbe->ExpectedRender = result.Render;
@@ -859,7 +942,14 @@ void Search::RecoverUpscaledPlacement(const Trial& trial, const Result& result, 
         const auto* native = ModeLeader(false);
         if (!native) return;
         const auto lighter = AtNativeLevels(trial.Settings, native->Settings);
-        if (!lighter || _short.count(*lighter) || _dispatched.count(*lighter) || _failedProbes.count(*lighter)) return;
+        if (!lighter) return;
+        _retriedFromSingleReduction.try_emplace(trial.Settings, false);
+        const auto* measured = QualityShort(*lighter);
+        const bool measuredLayout = measured && !measured->Reused && measured->Remote && !measured->MixedOwners &&
+            measured->CommonPlacementsConsumed;
+        ScheduleSingleQualityReductions(trial, measuredLayout ? *measured : *native);
+        if (measuredLayout) return;
+        if (_short.count(*lighter) || _dispatched.count(*lighter) || _failedProbes.count(*lighter)) return;
 
         _scheduled.insert(*lighter);
         _nextMemoryProbe = Make(*lighter, "try Native technique levels after memory rejection of trial " + std::to_string(trial.Id), false);
@@ -935,6 +1025,7 @@ std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal
         if (PreservesStageAssignments(trial->Settings) && (!_extraPlacement || CanContinueWithExtra(trial->Settings)) &&
             !SkipSaturatedTransfer(*trial, journal))
         {
+            _failedProbes.erase(trial->Settings);
             _dispatched.insert(trial->Settings);
             return trial;
         }
@@ -1124,7 +1215,7 @@ const Result* Search::FinalStageChallenger(bool extraOnly) const
 std::optional<Trial> Search::NextPlacementRecheck(double available, double cost, double nextProbeCost,
     BistroBenchmarkData::RunJournal& journal)
 {
-    if (_completedRecheckControl) return {};
+    if (_completedRecheckControl || (_nextMemoryProbe && nextProbeCost > 0 && available >= nextProbeCost)) return {};
     auto group = _pendingRecheck;
     if (!group.front())
     {
@@ -1197,6 +1288,11 @@ void Search::ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const
             " GPU " + std::to_string(_stagePeer) + ": remaining probes skipped by budget to reserve a full route");
 }
 
+static bool IsQualityAdjustment(CandidateClass kind)
+{
+    return kind == CandidateClass::RetainQuality || kind == CandidateClass::RaiseQuality;
+}
+
 std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal, bool singlesOnly)
 {
     while (SingleTransfersPending() || (!singlesOnly && (!_priority.empty() || !_pending.empty() || !_proposals.empty())))
@@ -1207,7 +1303,23 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::MeasuredRefinement,
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::NativeAA};
         const auto slot = proposalSlots[_probeIndex % std::size(proposalSlots)];
-        if (SingleTransfersPending())
+        auto adjustment = _proposals.end();
+        if (RemoteUpscaled() && _profile == Quality && _probeIndex % 2)
+        {
+            const auto prefer = _probeIndex % 4 == 1 ? CandidateClass::RetainQuality : CandidateClass::RaiseQuality;
+            const auto rank = [prefer](const MeasuredProposal& proposal) {
+                return std::tuple{proposal.Probe.Candidate != prefer, proposal.MissingLevels, proposal.ParentFrameMs, proposal.Probe.Id};
+            };
+            for (auto it = _proposals.begin(); it != _proposals.end(); ++it)
+                if (IsQualityAdjustment(it->second.Probe.Candidate) &&
+                    (adjustment == _proposals.end() || rank(it->second) < rank(adjustment->second))) adjustment = it;
+        }
+        if (adjustment != _proposals.end())
+        {
+            trial = std::move(adjustment->second.Probe);
+            _proposals.erase(adjustment);
+        }
+        else if (SingleTransfersPending())
         {
             trial = std::move(_singleTransfers.front());
             _singleTransfers.pop_front();
@@ -1750,6 +1862,7 @@ void Search::ClearProbeState()
     _failedProbes.clear();
     _nextMemoryProbe.reset();
     _retryAfterNativeLevels.reset();
+    _retriedFromSingleReduction.clear();
     _proposals.clear();
     _transfers.clear();
 }
@@ -3128,19 +3241,21 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
         _dispatched.count(config) || _short.count(config) || _failedProbes.count(config) ||
         !PreservesStageAssignments(config)) return;
     const double cost = MeanFrameMs(parent);
+    const bool adjustment = IsQualityAdjustment(kind);
     auto it = _proposals.find(config);
     if (it == _proposals.end())
     {
-        if (_scheduled.count(config)) return;
+        if (_scheduled.count(config) && !adjustment) return;
         auto trial = Make(config, std::move(source), false);
         trial.RequireLive = RemotePhase();
         trial.Candidate = kind;
         trial.SourceTrial = parent.Id;
         trial.SourcePass = parent.PassId;
         EstimateTransfers(trial);
-        _proposals.emplace(config, MeasuredProposal{cost, std::move(trial)});
+        it = _proposals.emplace(config, MeasuredProposal{cost, std::move(trial)}).first;
     }
-    else if (kind == CandidateClass::Mixed || (it->second.Probe.Candidate == kind && cost < it->second.ParentFrameMs))
+    else if (((kind == CandidateClass::Mixed || adjustment) && !IsQualityAdjustment(it->second.Probe.Candidate)) ||
+        (it->second.Probe.Candidate == kind && cost < it->second.ParentFrameMs))
     {
         it->second.ParentFrameMs = cost;
         auto& trial = it->second.Probe;
@@ -3148,6 +3263,13 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
         trial.Source = std::move(source);
         trial.SourceTrial = parent.Id;
         trial.SourcePass = parent.PassId;
+    }
+    if (adjustment)
+    {
+        unsigned missing = 0;
+        for (size_t i = 0; i < config.Levels.size(); ++i)
+            missing += (std::max)(0, int(_stageAnchor->Settings.Levels[i]) - int(config.Levels[i]));
+        it->second.MissingLevels = missing;
     }
     _scheduled.insert(std::move(config));
 }
@@ -3392,7 +3514,11 @@ void Search::Expand(const Result& result, BistroBenchmarkData::RunJournal& journ
             next.Levels[i] = Level(config.Levels[i] + 1);
             if ((!allHigh && next.Levels[i] == Epic) || _values[i][next.Levels[i]] == _values[i][config.Levels[i]])
                 continue;
-            enqueue(next, "raise effect quality");
+            if (consumed && RemoteUpscaled() && _profile == Quality && result.Activity[i] &&
+                next.Levels[i] <= _stageAnchor->Settings.Levels[i])
+                ScheduleMeasured(next, "raise " + std::string(_techniques[i].Pass) + " toward Upscaled anchor / trial " +
+                    source, result, CandidateClass::RaiseQuality);
+            else enqueue(next, "raise effect quality");
         }
     }
     if (RemotePhase())

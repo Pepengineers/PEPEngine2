@@ -1,4 +1,5 @@
 #pragma once
+#include "Engine.Core/ConsoleModule.h"
 #include <functional>
 
 #include <Windows.h>
@@ -37,6 +38,7 @@ namespace Engine::UI
     void SetDebugReconstructionStatusVisible(bool visible);
     void SetSettingsEditingEnabled(bool enabled);
     void SetSettingsReset(std::function<std::string()> reset);
+    void SetRenderSettingsCheck(std::function<std::string(const ConsoleVariablePatch&)> check);
     std::string SetSceneTexturesVisible(bool visible);
     void SetLocalShadowDistribution(std::function<std::string()> layout);
     void HideSettings();

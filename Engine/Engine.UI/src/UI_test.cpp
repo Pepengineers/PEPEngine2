@@ -57,6 +57,7 @@ namespace Engine::UI
         bool DebugReconstructionStatusVisible = true;
         bool SettingsEditingEnabled = true;
         std::function<std::string()> SettingsReset;
+        std::function<std::string(const ConsoleVariablePatch&)> RenderSettingsCheck;
         std::string SettingsResetStatus;
         std::function<std::string()> LocalShadowDistribution;
 #ifdef _DEBUG
@@ -82,6 +83,27 @@ namespace Engine::UI
                 Error.clear();
             }
 
+            ConsoleVariablePatch Patch(std::string_view value) const
+            {
+                ConsoleVariablePatch patch{{Name, std::string(value)}};
+                const bool probes = Name == L"Render.ReflectionProbes.Quality";
+                if (probes || Name == L"Render.SSR.Quality")
+                {
+                    patch.emplace_back(probes ? L"Render.ReflectionProbes.Enabled" : L"Render.SSR.Enabled",
+                        value == "0" ? "false" : "true");
+                    IConsoleVariable* preset = nullptr;
+                    if (probes && ConsoleModule{}.TryFindConsoleVariable(L"Render.ReflectionProbes.UseQualityPreset", preset))
+                        patch.emplace_back(preset->GetName(), "true");
+                }
+                return patch;
+            }
+
+            std::string Check(const ConsoleVariablePatch& patch) const
+            {
+                if (!RenderSettingsCheck || Name.rfind(L"Render.", 0) != 0) return {};
+                return RenderSettingsCheck(patch);
+            }
+
             void Apply(IConsoleVariable& variable, std::string_view value)
             {
                 if (!variable.IsValidString(value))
@@ -89,15 +111,12 @@ namespace Engine::UI
                     Error = "Invalid value. Check the limits above.";
                     return;
                 }
-                if (Name == L"Render.SSR.Quality" || Name == L"Render.ReflectionProbes.Quality")
+                const auto patch = Patch(value);
+                if (!variable.HasFlag(EConsoleVariableFlags::ReadOnly))
+                    if (Error = Check(patch); !Error.empty()) return;
+                if (patch.size() > 1)
                 {
-                    const bool probes = Name == L"Render.ReflectionProbes.Quality";
                     ConsoleModule console;
-                    ConsoleVariablePatch patch{{Name, std::string(value)},
-                        {probes ? L"Render.ReflectionProbes.Enabled" : L"Render.SSR.Enabled", value == "0" ? "false" : "true"}};
-                    IConsoleVariable* preset = nullptr;
-                    if (probes && console.TryFindConsoleVariable(L"Render.ReflectionProbes.UseQualityPreset", preset))
-                        patch.emplace_back(preset->GetName(), "true");
                     ConsoleVariablePatch previous;
                     if (const auto applied = console.ApplyPatch(patch, &previous); !applied.Error.empty()) Error = applied.Error;
                     else if (const auto saved = console.UpdateIni(ConsoleModule::GetOverrideConfigPath(), patch); !saved.Error.empty())
@@ -114,6 +133,20 @@ namespace Engine::UI
                     Select(variable);
             }
 
+            void DrawOption(IConsoleVariable& variable, const std::string& label, int value, bool selected, bool reapply = false)
+            {
+                const auto input = std::to_string(value);
+                const bool apply = !selected || reapply;
+                const auto reason = apply && !variable.HasFlag(EConsoleVariableFlags::ReadOnly) ?
+                    Check(Patch(input)) : std::string{};
+                const auto flags = reason.empty() ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled;
+                if (ImGui::Selectable(label.c_str(), selected, flags) && apply)
+                    Apply(variable, input);
+                if (!reason.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", reason.c_str());
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+
             void DrawAdapter(IConsoleVariable& variable, bool localShadowPage)
             {
                 const int requested = variable.GetInt();
@@ -125,15 +158,10 @@ namespace Engine::UI
                 ImGui::SetNextItemWidth(-1);
                 if (ImGui::BeginCombo("##adapter", preview.c_str()))
                 {
-                    const auto option = [&](int index, const std::string& label)
-                    {
-                        if (ImGui::Selectable(label.c_str(), index == requested) && index != requested)
-                            Apply(variable, std::to_string(index));
-                        if (index == requested) ImGui::SetItemDefaultFocus();
-                    };
-                    option(-1, local);
+                    DrawOption(variable, local, -1, requested == -1);
                     for (int i = 0; i < static_cast<int>(AdapterLabels.size()); ++i)
-                        option(i, i == PrimaryIndex ? AdapterLabels[i] + " (primary GPU)" : AdapterLabels[i]);
+                        DrawOption(variable, i == PrimaryIndex ? AdapterLabels[i] + " (primary GPU)" : AdapterLabels[i],
+                            i, i == requested);
                     ImGui::EndCombo();
                 }
                 if (requested != -1 && !listed)
@@ -231,9 +259,7 @@ namespace Engine::UI
                         const auto option = [&](int value)
                         {
                             ImGui::PushID(value);
-                            if (ImGui::Selectable(label(value).c_str(), value == activeValue))
-                                Apply(variable, std::to_string(value));
-                            if (value == activeValue) ImGui::SetItemDefaultFocus();
+                            DrawOption(variable, label(value), value, value == activeValue, true);
                             ImGui::PopID();
                         };
                         if (Name == L"Render.Shadows.Local.Resolution")
@@ -1006,6 +1032,7 @@ namespace Engine::UI
     void ShutdownUI()
     {
         LocalShadowDistribution = {};
+        RenderSettingsCheck = {};
         ScreenAtlas = {};
         if (!ImGui::GetCurrentContext()) return;
         if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplDX12_Shutdown();
@@ -1051,6 +1078,10 @@ namespace Engine::UI
     {
         SettingsReset = std::move(reset);
         SettingsResetStatus.clear();
+    }
+    void SetRenderSettingsCheck(std::function<std::string(const ConsoleVariablePatch&)> check)
+    {
+        RenderSettingsCheck = std::move(check);
     }
     std::string SetSceneTexturesVisible(bool visible)
     {

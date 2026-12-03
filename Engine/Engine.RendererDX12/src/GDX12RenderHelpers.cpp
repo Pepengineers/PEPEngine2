@@ -2,6 +2,7 @@
 #include "Engine.RendererDX12/GDX12DeviceResources.h"
 #include "Engine.RendererDX12/GDX12Device.h"
 #include "Engine.RendererDX12/GDX12ShaderCompiler.h"
+#include "Engine.RendererDX12/GDX12TextureResource.h"
 
 namespace
 {
@@ -50,6 +51,14 @@ void GDX12RenderHelpers::InitializeComputeTexture(GDX12Texture& texture, GDX12De
         desc.RTVDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     }
     texture.Initialize(desc);
+}
+
+uint64_t GDX12RenderHelpers::AllocatedTextureBytes(GDX12Texture* texture, UINT width, UINT height)
+{
+    if (!texture || !texture->IsInitialized() || texture->GetWidth() != width || texture->GetHeight() != height)
+        return 0;
+    const auto* allocation = texture->GetResource()->D3DResource.GetAllocation();
+    return allocation ? allocation->GetSize() : 0;
 }
 
 ComPtr<ID3D12PipelineState> GDX12RenderHelpers::CreateComputePipeline(GDX12Device* device, GDX12RootSignature* root,

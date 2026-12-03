@@ -12,6 +12,7 @@ class SceneWater
   public:
 	SceneWater(GDX12DeviceResources&, RenderPipelineCommonData&);
 	~SceneWater();
+	uint64_t SharedBytes(Id owner) const;
 	static int SecondaryAdapter();
 	void SetRetirement(std::function<void()> retire);
 	void Prepare(float delta, Executor&, Id device);

@@ -11,6 +11,7 @@
 #include "Engine.RendererDX12/GDX12RenderGeometry.h"
 #include <optional>
 #include <functional>
+#include <unordered_set>
 
 class GDX12Device;
 class GameTimer;
@@ -45,9 +46,47 @@ public:
     struct TextureReplicaLoader
     {
         uint64_t Revision = 0;
+        uint64_t CPUSourceBytes = 0;
         std::function<GDX12Texture*(GDX12DeviceResources&)> Load;
     };
     std::unordered_map<std::string, TextureReplicaLoader> TextureReplicaLoaders;
+    uint64_t TextureReplicaSourceRevision = 0;
+
+    struct SceneReplica
+    {
+        GDX12GeometryBuffer::RecordingBinding Geometry{};
+        std::unique_ptr<GDX12DeviceResources> Assets;
+        std::unordered_map<std::string, uint64_t> TextureRevisions;
+        std::unordered_map<const GDX12Texture*, GDX12Texture*> SourceTextures;
+        std::unordered_map<UINT, GDX12Texture*> TextureSlots;
+        bool Ready = false;
+        uint64_t RetryBudget = 0, RetryUsage = 0, RetrySettings = 0;
+        uint64_t MeshRevision = 0, TextureRevision = 0, SourceRevision = 0, MaterialRevision = 0;
+
+        GDX12GeometryBuffer::RecordingBinding BorrowGeometry() const
+        {
+            // Scene replica retirement drains the consumers' queues.
+            return {Geometry.Vertices, Geometry.Indices, Geometry.VertexResource, Geometry.IndexResource, {}, {}};
+        }
+
+        GDX12Texture* TextureAt(UINT index) const
+        {
+            const auto it = TextureSlots.find(index);
+            return it == TextureSlots.end() ? nullptr : it->second;
+        }
+
+        GDX12Texture* FindTexture(const GDX12Texture& source) const
+        {
+            const auto it = SourceTextures.find(&source);
+            return it == SourceTextures.end() ? nullptr : it->second;
+        }
+    };
+    std::unordered_map<const GDX12Device*, SceneReplica> SceneReplicas;
+    const SceneReplica* FindSceneReplica(const GDX12Device& owner) const
+    {
+        const auto it = SceneReplicas.find(&owner);
+        return it == SceneReplicas.end() || !it->second.Ready ? nullptr : &it->second;
+    }
 
     std::vector<IRenderGeometrySource*> GeometrySources; // Borrowed from the pipeline owner.
     GDX12RenderPrimitiveRegistry Primitives;

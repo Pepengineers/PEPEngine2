@@ -9,9 +9,13 @@
 
 namespace Engine::Core
 {
+	struct MeshLoadFootprint;
 	class MeshImporter
 	{
 	public:
+		[[nodiscard]] static bool DescribeCachedMesh(const std::filesystem::path& sourcePath,
+			const MeshImportOptions&, MeshLoadFootprint&);
+
 		/// Imports one logical mesh asset from sourcePath.
 		/// This path is intended for files that represent a single model asset,
 		/// not a whole scene with multiple independent objects.

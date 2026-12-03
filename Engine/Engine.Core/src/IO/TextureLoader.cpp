@@ -518,11 +518,15 @@ namespace
 
 namespace Engine::Core
 {
-	std::uint64_t TextureLoader::EstimateTransientBytes(const std::filesystem::path& sourcePath)
+	bool TextureLoader::DescribeTextureAsset(const std::filesystem::path& sourcePath, DirectX::TexMetadata& metadata,
+		bool compressedCache, ETextureType type)
 	{
 		// DirectXTex caches its WIC factory across calls, so keep this apartment alive.
 		thread_local ScopedComInitialization com;
-		DirectX::TexMetadata metadata = {};
+		const auto cache = compressedCache ? AssetCachePath(sourcePath,
+			type == ETextureType::Color ? "bc7-srgb-v2.dds" : "bc7-linear-v2.dds") : std::filesystem::path{};
+		if (!cache.empty() && SUCCEEDED(DirectX::GetMetadataFromDDSFile(cache.c_str(), DirectX::DDS_FLAGS_NONE, metadata)))
+			return true;
 		HRESULT result = E_FAIL;
 		const auto extension = ToLowerExtension(sourcePath);
 		if (com.IsUsable())
@@ -532,8 +536,20 @@ namespace Engine::Core
 			else if (extension == L".hdr") result = DirectX::GetMetadataFromHDRFile(sourcePath.c_str(), metadata);
 			else result = DirectX::GetMetadataFromWICFile(sourcePath.c_str(), DirectX::WIC_FLAGS_NONE, metadata);
 		}
+		if (FAILED(result)) return false;
+		if (extension != L".dds" && extension != L".tga" && extension != L".hdr")
+			metadata.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		if (CanGenerateMipMaps(metadata))
+			for (auto edge = (std::max)(metadata.width, metadata.height); edge > 1; edge >>= 1)
+				++metadata.mipLevels;
+		return true;
+	}
+
+	std::uint64_t TextureLoader::EstimateTransientBytes(const std::filesystem::path& sourcePath)
+	{
+		DirectX::TexMetadata metadata{};
 		const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
-		if (FAILED(result)) return maximum; // Unknown size runs alone; the loader reports the actual failure.
+		if (!DescribeTextureAsset(sourcePath, metadata)) return maximum; // Unknown size runs alone; the loader reports the actual failure.
 		// shortcut: decoder/importer allocations are opaque, measure process peaks before treating estimates as hard limits.
 		std::uint64_t estimate = 32;
 		for (const auto factor : { metadata.width, metadata.height, metadata.depth, metadata.arraySize })

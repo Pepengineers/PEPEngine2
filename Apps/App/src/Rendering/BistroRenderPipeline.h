@@ -24,6 +24,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 		{
 			_executor->Drain();
 			_geometry->DrainSkinning();
+			_executor->Submissions()->Drain();
 		}
 		if (_post)
 		{
@@ -50,6 +51,20 @@ class BistroRenderPipeline final : public IRenderPipeline
 	std::pair<size_t, size_t> GetWorldProbeReadiness() const override
 	{
 		return _lighting ? _lighting->Readiness() : std::pair<size_t, size_t>{};
+	}
+	auto AllocatedShadowMemory(BistroRender::Id owner, UINT sunResolution) const
+	{
+		return _lighting ? _lighting->AllocatedShadowMemory(owner, sunResolution) : BistroRender::SceneLighting::ShadowMemory{};
+	}
+	uint64_t ReusableNisTargets(UINT width, UINT height, UINT outputWidth, UINT outputHeight,
+	                            bool ssr, bool dof, bool motionBlur) const
+	{
+		const auto lighting = ssr && _lighting ? _lighting->AllocatedSsrTargets(width, height) : 0;
+		return lighting + (_post ? _post->ReusableNisTargets(width, height, outputWidth, outputHeight, dof, motionBlur) : 0);
+	}
+	uint64_t WaterSharedBytes(BistroRender::Id owner) const
+	{
+		return _lighting ? _lighting->Water().SharedBytes(owner) : 0;
 	}
 	void PrepareFrame(RenderPipelineContext&) override;
 	void RebuildExecution(RenderPipelineContext&) override;
