@@ -260,6 +260,7 @@ struct Trial
     bool PlacementRecheck = false;
     bool SharedBandwidthSaturated = false;
     bool NativeHybrid = false;
+    size_t WinningTransferSource = 0;
 
     TrialPurpose Purpose() const;
 };
@@ -341,7 +342,9 @@ public:
     const Result* NativeHybridFinalist(bool extraOnly = false) const;
     std::optional<Trial> ConfirmNativeHybrid(bool continueSearch);
     const Result* FinalStageChallenger(bool extraOnly) const;
-    std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch);
+    const Trial* PendingWinningTransferProbe(bool extraOnly = false) const;
+    std::optional<Trial> NextWinningTransferProbe();
+    std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch, size_t winningTransferSource = 0);
     bool ReservesAnotherFinal(const Trial& trial) const;
     std::optional<Trial> NextPlacementRecheck(double available, double cost, double nextProbeCost,
         BistroBenchmarkData::RunJournal& journal);
@@ -407,10 +410,11 @@ private:
     std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     std::optional<Trial> ProbeInheritedChallenger(bool canCompare, const Result*& best);
-    std::vector<size_t> TransferredRoles(const Config& before, const Config& after) const;
+    std::vector<size_t> TransferredRoles(const Config& before, const Config& after, bool allowReassignment = false) const;
     bool UsesStagePeer(const Config& config) const;
     void QueuePerformanceRestorations();
     const Result* PlacementSample(size_t id) const;
+    const Result* MeasuredPlacement(size_t id) const;
     const Result* TransferControl(const Result& result) const;
     const Result& WithExtraWindows(const Result& result) const;
     std::vector<const Result*> StageFinalists(bool extraOnly) const;
@@ -418,12 +422,13 @@ private:
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
-    bool PreservesPlacementQuality(const Config& config) const;
+    bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
     bool PreservesNativeHybridActivity(const Result& result) const;
     void InheritNativeHybrid(const Config& config, size_t sourceTrial);
     bool EligiblePlacement(const Result& result) const;
     void SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial);
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    void PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal);
     struct TransferObservation
     {
         std::vector<size_t> Roles;
@@ -445,7 +450,7 @@ private:
     const ImageSteps& Steps(int owner) const;
     std::optional<std::pair<int, int>> ExtraPostMode(int owner) const;
     bool ApplyLockedImage(Config& config) const;
-    bool SupportsImage(const Config& config) const;
+    bool SupportsImage(const Config& config, const Config* qualityFloor = nullptr) const;
     bool FullRouteCovered(const Result& result) const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
@@ -585,6 +590,7 @@ private:
     };
     std::optional<NativeHybridSearch> _nativeHybrid;
     std::set<Config> _nativeHybridFamily;
+    std::map<Config, int> _nativeHybridTransferPresent;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
@@ -663,6 +669,7 @@ private:
     std::set<Config> _dispatched;
     std::set<Config> _scheduled;
     std::multimap<Config, Result> _short;
+    std::optional<Trial> _winningTransferProbe;
     std::vector<TransferObservation> _transfers;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;

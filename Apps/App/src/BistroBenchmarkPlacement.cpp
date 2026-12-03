@@ -1491,22 +1491,50 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         }
         if (!_trial.Full && Seconds(now, _phaseDeadline) < fullCost && _placementSearch.NativeHybridFinalist(true))
             TryUsePlacementExtra(now, fullCost);
-        const auto remaining = Seconds(now, _phaseDeadline);
+        auto remaining = Seconds(now, _phaseDeadline);
         if (!_trial.Full && remaining >= fullCost)
             if (auto confirmation = _placementSearch.ConfirmNativeHybrid(remaining >= fullCost + fullReserve))
             {
                 start(std::move(*confirmation));
                 return;
             }
+        const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
+        const auto postReserveAvailable = [&] {
+            return _placementSearch.RemoteUpscaled() && !_placementSearch.ExtraPlacementActive() &&
+                Seconds(now, baseEnd) >= fullReserve;
+        };
+        const auto fitsAdapterBudget = [&](const BistroPlacement::Trial& trial) {
+            const auto& budget = _comparisonBudgets.at(trial.Settings.Owners[BistroPlacement::Post]);
+            const double cost = trial.InspectImage ? SdkCheckCost : PlacementProbeCost();
+            return !budget.Released && _comparisonBudgetPerGpu - budget.Spent >= cost;
+        };
+        if (const auto* promoted = _placementSearch.PendingWinningTransferProbe())
+        {
+            const bool canStart = promoted->PostComparison ?
+                postReserveAvailable() && Seconds(now, _placementDeadline) >= probeAndFull && fitsAdapterBudget(*promoted) :
+                remaining >= probeAndFull || (_placementSearch.PendingWinningTransferProbe(true) && TryUsePlacementExtra(now, probeAndFull));
+            if (canStart)
+            {
+                if (auto trial = _placementSearch.NextWinningTransferProbe())
+                {
+                    start(std::move(*trial));
+                    return;
+                }
+            }
+            else
+                _journal.TrialField(promoted->Id, "PlacementPriority", promoted->PostComparison ?
+                    "promoted probe does not fit the Post adapter budget and full-route reserve" :
+                    "insufficient placement time for the promoted probe and full route");
+            remaining = Seconds(now, _phaseDeadline);
+        }
         if ((!_trial.Full || _trial.NativeHybrid) && remaining >= fullCost)
-            if (auto confirmation = _placementSearch.ConfirmHotPlacement(_trial.Id, remaining >= fullCost + probeAndFull))
+            if (auto confirmation = _placementSearch.ConfirmHotPlacement(_trial.Id,
+                remaining >= fullCost + probeAndFull, _trial.WinningTransferSource))
             {
                 start(std::move(*confirmation));
                 return;
             }
-        const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
-        const bool canUsePostReserve = _placementSearch.RemoteUpscaled() && !_placementSearch.ExtraPlacementActive() &&
-            Seconds(now, baseEnd) >= fullReserve;
+        const bool canUsePostReserve = postReserveAvailable();
         const bool canInspect = canUsePostReserve && Seconds(now, _placementDeadline) >= inspectAndMeasure;
         const bool canCompare = canUsePostReserve && Seconds(now, _placementDeadline) >= probeAndFull;
         const auto recheckCost = PlacementSupplementalCost();
@@ -1525,9 +1553,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
             if (trial->InspectImage || trial->PostComparison)
             {
                 const auto owner = trial->Settings.Owners[BistroPlacement::Post];
-                const auto& budget = _comparisonBudgets.at(owner);
-                const double cost = trial->InspectImage ? SdkCheckCost : PlacementProbeCost();
-                if (budget.Released || _comparisonBudgetPerGpu - budget.Spent < cost)
+                if (!fitsAdapterBudget(*trial))
                 {
                     _journal.Config("ReconstructionOwner." + std::to_string(owner) + ".Status",
                         "SDK comparison limited by adapter budget");

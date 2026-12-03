@@ -22,6 +22,7 @@ constexpr Provider NativeProviders[]{Provider::TAA, Provider::DLSS, Provider::FS
 constexpr Preset ImageOrder[]{Preset::UltraPerformance, Preset::Performance, Preset::Balanced,
     Preset::Quality, Preset::UltraQuality, Preset::UltraQualityPlus};
 constexpr std::array UpscaleComparisonProviders{Provider::DLSS, Provider::FSR, Provider::XeSS, Provider::NIS};
+constexpr size_t CommonPlacementWindowCount = 4;
 bool CanRequestMode(int provider, int preset);
 size_t ImageRank(int preset);
 
@@ -403,6 +404,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _inheritedImageReference.reset();
     _nativeHybrid.reset();
     _nativeHybridFamily.clear();
+    _nativeHybridTransferPresent.clear();
     _stageAnchor.reset();
     _transferAnchor.reset();
     if (Upscaled() && !_allowUpscalers) return false;
@@ -460,14 +462,16 @@ bool RetainsAssignedOwners(const Config& before, const Config& after)
 
 bool Search::PreservesStageAssignments(const Config& config) const
 {
-    const auto& base = _nativeHybridFamily.count(config) ? _nativeHybrid->Settings : _transferAnchor->Settings;
+    const auto& base = _nativeHybridFamily.count(config) && !_nativeHybridTransferPresent.count(config) ?
+        _nativeHybrid->Settings : _transferAnchor->Settings;
     return RetainsAssignedOwners(base, config);
 }
 
-bool Search::PreservesPlacementQuality(const Config& config) const
+bool Search::PreservesPlacementQuality(const Config& config, const Config* qualityFloor) const
 {
     if (_profile != Quality || !_stageAnchor) return true;
-    const auto& base = _nativeHybridFamily.count(config) ? _nativeHybrid->Settings : _stageAnchor->Settings;
+    const auto& base = qualityFloor ? *qualityFloor :
+        _nativeHybridFamily.count(config) ? _nativeHybrid->Settings : _stageAnchor->Settings;
     return std::equal(base.Levels.begin(), base.Levels.end(), config.Levels.begin(),
         [](Level minimum, Level level) { return level >= minimum; }) &&
         config.ProbeFrequency >= base.ProbeFrequency &&
@@ -486,7 +490,7 @@ void Search::InheritNativeHybrid(const Config& config, size_t sourceTrial)
     const auto& base = _nativeHybrid->Settings;
     if (config.Provider != base.Provider || config.Preset != base.Preset || config.Owners[Post] != base.Owners[Post] ||
         !RetainsAssignedOwners(base, config)) return;
-    const auto* source = PlacementSample(sourceTrial);
+    const auto* source = MeasuredPlacement(sourceTrial);
     if (sourceTrial == _nativeHybrid->Full || (source && _nativeHybridFamily.count(source->Settings)))
         _nativeHybridFamily.insert(config);
 }
@@ -504,8 +508,12 @@ bool Search::EligiblePlacement(const Result& result) const
         else if (result.Render.first < base.Render.first || result.Render.second < base.Render.second ||
             result.Render == base.Render) return false;
         if (_nativeHybridFamily.count(result.Settings) &&
-            !(_nativeHybrid->SharedProbe && result.Settings == _nativeHybrid->Settings) &&
-            (result.PresentOwner != _nativeHybrid->PresentOwner || !PreservesNativeHybridActivity(result))) return false;
+            !(_nativeHybrid->SharedProbe && result.Settings == _nativeHybrid->Settings))
+        {
+            const auto transfer = _nativeHybridTransferPresent.find(result.Settings);
+            const int present = transfer == _nativeHybridTransferPresent.end() ? _nativeHybrid->PresentOwner : transfer->second;
+            if (result.PresentOwner != present || !PreservesNativeHybridActivity(result)) return false;
+        }
     }
     return !result.MixedOwners && (RemoteUpscaled() ? result.Remote : UsesStagePeer(result.Settings)) &&
         PreservesStageAssignments(result.Settings);
@@ -1130,12 +1138,27 @@ bool HasSupplementalPlacementWindows(const Result& result)
         result.ExtraEvidence.size() == count && !result.ExtraIntervals.empty();
 }
 
+bool MeasuredWinningTransferRoute(const Result& result, const Result& base)
+{
+    return result.Valid && !result.Reused && !result.MixedOwners && result.CommonPlacementsConsumed &&
+        result.Activity == base.Activity && result.CommonWindowFrameMs.size() == CommonPlacementWindowCount &&
+        result.CommonEvidence.size() == CommonPlacementWindowCount;
+}
+
 }
 
 const Result* Search::PlacementSample(size_t id) const
 {
     const auto found = std::find_if(_short.begin(), _short.end(), [id](const auto& entry) { return entry.second.Id == id; });
     return found == _short.end() ? nullptr : &found->second;
+}
+
+const Result* Search::MeasuredPlacement(size_t id) const
+{
+    if (const auto* sample = PlacementSample(id)) return sample;
+    if (_stageAnchor && _stageAnchor->Id == id) return &*_stageAnchor;
+    const auto found = std::find_if(_confirmed.begin(), _confirmed.end(), [id](const Result& sample) { return sample.Id == id; });
+    return found == _confirmed.end() ? nullptr : &*found;
 }
 
 const Result* Search::TransferControl(const Result& result) const
@@ -1551,9 +1574,17 @@ bool Search::ReservesAnotherFinal(const Trial& trial) const
         (_nativeHybrid && _nativeHybrid->Full && trial.Id == _nativeHybrid->Full));
 }
 
-std::optional<Trial> Search::ConfirmHotPlacement(size_t sourceTrial, bool continueSearch)
+std::optional<Trial> Search::ConfirmHotPlacement(size_t sourceTrial, bool continueSearch, size_t winningTransferSource)
 {
     if (_profile != Quality || !RemoteUpscaled() || !_stageAnchor || _stageFinalIssued || _hotFullTrial) return {};
+    if (winningTransferSource)
+    {
+        const auto* followUp = PlacementSample(sourceTrial);
+        const auto* original = PlacementSample(winningTransferSource);
+        if (followUp && GateFps(*followUp) >= Threshold[Quality] &&
+            (!original || Better(*followUp, *original, false, true))) return {};
+        sourceTrial = winningTransferSource;
+    }
     if (_nativeHybrid && !_nativeHybrid->Confirmed && !_nativeHybrid->SharedProbe &&
         (sourceTrial == _nativeHybrid->Probe || sourceTrial == _nativeHybrid->Full)) sourceTrial = _nativeHybrid->CleanProbe;
     const auto* sample = PlacementSample(sourceTrial);
@@ -1763,7 +1794,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         if (trial.Settings.Provider == _stageAnchor->Settings.Provider && trial.Settings.Preset == _stageAnchor->Settings.Preset)
             SchedulePlacementSdkAlternatives(trial.Settings, trial.SourcePass, trial.Id);
     }
-    const bool exactSettings = imageTuning || trial.InheritedPlacement ||
+    const bool exactSettings = imageTuning || trial.InheritedPlacement || trial.WinningTransferSource ||
         trial.Candidate == CandidateClass::RaiseQuality || _nativeHybridFamily.count(trial.Settings);
     const bool differentLayout = result.MixedOwners || (exactSettings && !(trial.Settings == result.Settings));
     if (!result.Valid || differentLayout)
@@ -1786,15 +1817,27 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         journal.TrialField(trial.Id, "ComparisonEligibility", "technique activity or Present differs from the SDK reference");
         return;
     }
+    const auto* winningBase = trial.WinningTransferSource ? MeasuredPlacement(trial.SourceTrial) : nullptr;
+    if (trial.WinningTransferSource)
+    {
+        if (!winningBase || !MeasuredWinningTransferRoute(result, *winningBase) || result.Render != trial.ExpectedRender ||
+            result.PresentOwner != trial.ExpectedPresentOwner)
+        {
+            _failedProbes.insert(trial.Settings);
+            journal.TrialField(trial.Id, "ComparisonEligibility", "image, technique activity or Present differs from the measured base");
+            return;
+        }
+    }
     if (_profile == Quality && _stageAnchor && (!EligiblePlacement(result) ||
         trial.Settings.Provider != result.Settings.Provider || trial.Settings.Preset != result.Settings.Preset))
     {
+        if (trial.WinningTransferSource) _failedProbes.insert(trial.Settings);
         journal.TrialField(trial.Id, "ComparisonEligibility", "measured placement did not preserve the stage quality or image");
         return;
     }
     const auto [first, last] = _short.equal_range(result.Settings);
     const auto existing = std::find_if(first, last, [&](const auto& entry) {
-        return SameMeasuredRoute(entry.second, result);
+        return SameMeasuredRoute(entry.second, result) && (!winningBase || MeasuredWinningTransferRoute(entry.second, *winningBase));
     });
     if (existing != last && (!trial.RequireLive || !existing->second.Reused || result.Reused)) return;
     auto& effective = existing == last ? _short.emplace_hint(last, result.Settings, result)->second : existing->second;
@@ -1982,6 +2025,7 @@ void Search::ClearProbeState()
     _failedProbes.clear();
     _proposals.clear();
     _transfers.clear();
+    _winningTransferProbe.reset();
 }
 
 Config Search::OnImageLayout(Config config) const
@@ -2079,7 +2123,7 @@ size_t Search::Step(const Config& settings) const
     return std::distance(steps.begin(), std::find(steps.begin(), steps.end(), settings.Preset));
 }
 
-bool Search::SupportsImage(const Config& config) const
+bool Search::SupportsImage(const Config& config, const Config* qualityFloor) const
 {
     const auto owner = config.Owners[Post];
     if (config.Mode() == ImageMode::NoAA || config.Upscaled() != Upscaled() ||
@@ -2088,7 +2132,7 @@ bool Search::SupportsImage(const Config& config) const
     if (_profile == Quality && _stageAnchor)
     {
         const auto& base = _stageAnchor->Settings;
-        if (!PreservesPlacementQuality(config) || !CanRequestMode(config.Provider, config.Preset)) return false;
+        if (!PreservesPlacementQuality(config, qualityFloor) || !CanRequestMode(config.Provider, config.Preset)) return false;
         if (config.Preset != base.Preset && (!Upscaled() || ImageRank(config.Preset) <= ImageRank(base.Preset)))
             return false;
         if (config.Provider != base.Provider && (owner == base.Owners[Post] ||
@@ -3468,14 +3512,14 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
     _scheduled.insert(std::move(config));
 }
 
-std::vector<size_t> Search::TransferredRoles(const Config& before, const Config& after) const
+std::vector<size_t> Search::TransferredRoles(const Config& before, const Config& after, bool allowReassignment) const
 {
     auto restored = after;
     std::vector<size_t> roles;
     for (size_t i = 0; i < after.Owners.size(); ++i)
     {
         if (before.Owners[i] == after.Owners[i]) continue;
-        if (before.Owners[i] >= 0 || after.Owners[i] < 0 ||
+        if ((!allowReassignment && before.Owners[i] >= 0) || after.Owners[i] < 0 ||
             (!RemoteUpscaled() && after.Owners[i] != _stagePeer) ||
             (!roles.empty() && after.Owners[i] != after.Owners[roles.front()]) ||
             (i == Wind && _windAlgorithm != "1")) return {};
@@ -3522,6 +3566,126 @@ bool Search::ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::Ru
     return true;
 }
 
+void Search::PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal)
+{
+    const Result* best = nullptr;
+    const auto consider = [&](const Result& sample) {
+        if (!sample.Valid || sample.Reused || sample.MixedOwners || !sample.PassId || sample.Output != _stageAnchor->Output ||
+            sample.Settings.Upscaled() != Upscaled() ||
+            (&sample != &*_stageAnchor && !EligiblePlacement(sample))) return;
+        const bool hybrid = _nativeHybridFamily.count(sample.Settings) &&
+            !(_nativeHybrid->SharedProbe && sample.Settings == _nativeHybrid->Settings);
+        const auto& activity = hybrid ? _nativeHybrid->Activity : _stageAnchor->Activity;
+        if (!std::equal(activity.begin(), activity.end(), sample.Activity.begin(),
+            [](bool required, bool active) { return !required || active; })) return;
+        if (!best || Better(sample, *best, false, true)) best = &sample;
+    };
+    consider(*_stageAnchor);
+    for (const auto& full : _confirmed) consider(full);
+    for (const auto& [settings, sample] : _short)
+        if (sample.CommonPlacementsConsumed && sample.CommonWindowFrameMs.size() == CommonPlacementWindowCount && !FullRouteCovered(sample))
+            consider(sample);
+
+    const auto owner = result.Settings.Owners[role];
+    if (!best || !CanAddWorkOn(owner)) return;
+    auto config = best->Settings;
+    config.Owners[role] = owner;
+    config.Sync[role] = result.Settings.Sync[role];
+    if (role == AO) config.RemoteAOFilter = result.Settings.RemoteAOFilter;
+    if (config == best->Settings || !(Canonical(config) == config)) return;
+    const int present = role == Post ? owner : best->PresentOwner;
+    const auto measured = [&](const Result& sample) {
+        return sample.Valid && !sample.Reused && sample.Settings == config && sample.Output == best->Output &&
+            sample.Render == best->Render && sample.PresentOwner == present && sample.Activity == best->Activity;
+    };
+    const auto [first, last] = _short.equal_range(config);
+    if (std::any_of(first, last, [&](const auto& entry) {
+        const auto& sample = entry.second;
+        return measured(sample) && MeasuredWinningTransferRoute(sample, *best);
+    }) ||
+        std::any_of(_confirmed.begin(), _confirmed.end(), measured)) return;
+    if (_failedProbes.count(config)) return;
+
+    const bool fromHybrid = _nativeHybrid && _nativeHybrid->Confirmed && _nativeHybridFamily.count(best->Settings);
+    const bool preservesOwners = fromHybrid ? RetainsAssignedOwners(_transferAnchor->Settings, config) : PreservesStageAssignments(config);
+    if (!preservesOwners || !SupportsImage(config, fromHybrid ? &_nativeHybrid->Settings : nullptr)) return;
+
+    const auto compatible = [&](const Trial& trial) {
+        return trial.Settings == config && (!trial.ExpectedRender.first || trial.ExpectedRender == best->Render) &&
+            (!trial.ExpectedPresentOwner || *trial.ExpectedPresentOwner == present);
+    };
+    const Trial* queued = nullptr;
+    auto candidate = CandidateClass::MeasuredRefinement;
+    const auto find = [&](const Trial& trial, CandidateClass defaultClass) {
+        if (compatible(trial) && (!queued || trial.Id < queued->Id))
+        {
+            queued = &trial;
+            candidate = trial.Candidate == CandidateClass::Default ? defaultClass : trial.Candidate;
+        }
+    };
+    for (const auto* queue : {&_singleTransfers, &_priority, &_pending, &_deferredTransfers})
+        for (const auto& trial : *queue) find(trial, queue == &_priority ? CandidateClass::Priority : CandidateClass::Scheduled);
+    if (const auto proposal = _proposals.find(config); proposal != _proposals.end()) find(proposal->second.Probe, CandidateClass::MeasuredRefinement);
+    if (_winningTransferProbe) find(*_winningTransferProbe, CandidateClass::MeasuredRefinement);
+    const auto source = "repeat winning transfer of " + _placements[role].Owner + " on current best preset / trial " +
+        std::to_string(best->Id) + " using transfer trial " + std::to_string(result.Id);
+    auto probe = queued ? *queued : Make(config, source, false);
+    probe.Candidate = candidate;
+    probe.RequireLive = true;
+    probe.Source = source;
+    probe.SourceTrial = best->Id;
+    probe.SourcePass = best->PassId;
+    probe.WinningTransferSource = result.Id;
+    probe.ExpectedRender = best->Render;
+    probe.ExpectedPresentOwner = present;
+    if (!probe.HasTransferEstimate) EstimateTransfers(probe);
+    if (SkipSaturatedTransfer(probe, journal)) return;
+    if (fromHybrid)
+    {
+        _nativeHybridFamily.insert(config);
+        _nativeHybridTransferPresent.try_emplace(config, present);
+    }
+    journal.TrialField(probe.Id, "Source", probe.Source);
+    journal.TrialField(probe.Id, "SourceTrial", std::to_string(best->Id));
+    journal.TrialField(probe.Id, "WinningTransferSource", std::to_string(result.Id));
+    _scheduled.insert(config);
+    _winningTransferProbe = std::move(probe);
+}
+
+const Trial* Search::PendingWinningTransferProbe(bool extraOnly) const
+{
+    if (!_winningTransferProbe || _stageFinalIssued) return nullptr;
+    const auto& trial = *_winningTransferProbe;
+    if (_failedProbes.count(trial.Settings) || !PreservesStageAssignments(trial.Settings) || !SupportsImage(trial.Settings)) return nullptr;
+    const auto* base = MeasuredPlacement(trial.SourceTrial);
+    if (!base) return nullptr;
+    const auto [first, last] = _short.equal_range(trial.Settings);
+    if (std::any_of(first, last, [&](const auto& entry) {
+        const auto& result = entry.second;
+        return MeasuredWinningTransferRoute(result, *base) && result.Render == trial.ExpectedRender &&
+            result.PresentOwner == trial.ExpectedPresentOwner;
+    })) return nullptr;
+    if ((extraOnly || _extraPlacement) && (!CanContinueWithExtra(trial.Settings) ||
+        trial.ExpectedPresentOwner != ExtraPresentOwner(trial.Settings))) return nullptr;
+    return &trial;
+}
+
+std::optional<Trial> Search::NextWinningTransferProbe()
+{
+    if (!PendingWinningTransferProbe()) return {};
+    auto trial = std::exchange(_winningTransferProbe, {});
+    const auto sameProbe = [&](const Trial& queued) { return queued.Id == trial->Id ||
+        (queued.Settings == trial->Settings && (!queued.ExpectedRender.first || queued.ExpectedRender == trial->ExpectedRender) &&
+            (!queued.ExpectedPresentOwner || queued.ExpectedPresentOwner == trial->ExpectedPresentOwner)); };
+    for (auto* queue : {&_singleTransfers, &_priority, &_pending, &_deferredTransfers})
+        queue->erase(std::remove_if(queue->begin(), queue->end(), sameProbe), queue->end());
+    if (const auto proposal = _proposals.find(trial->Settings); proposal != _proposals.end() && sameProbe(proposal->second.Probe))
+        _proposals.erase(proposal);
+    _dispatched.insert(trial->Settings);
+    ++_otherStageProbes;
+    return trial;
+}
+
 void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     if (trial.Settings.Owners != result.Settings.Owners)
@@ -3534,13 +3698,13 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
         return;
     }
     const auto& config = result.Settings;
-    const auto compare = [&](const Result& sample)
+    const auto compare = [&](const Result& sample, bool allowReassignment = false)
     {
         if (sample.Id == result.Id || sample.Reused || sample.MixedOwners || !sample.CommonPlacementsConsumed ||
             result.Activity != sample.Activity || result.Render != sample.Render || result.Output != sample.Output) return false;
         if (result.PresentOwner != sample.PresentOwner && result.Settings.Owners[Post] == sample.Settings.Owners[Post]) return false;
 
-        auto roles = TransferredRoles(sample.Settings, config);
+        auto roles = TransferredRoles(sample.Settings, config, allowReassignment);
         if (roles.empty() || sample.CommonWindowFrameMs.size() != result.CommonWindowFrameMs.size() ||
             !ComparablePlacementWindows(result, sample, false)) return false;
         const auto peer = config.Owners[roles.front()];
@@ -3558,10 +3722,21 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
             Journal::Number(controlMs - movedMs) + " / faster in " + std::to_string(faster) + " of " +
             std::to_string(sample.CommonWindowFrameMs.size()) + " windows");
         if (!sample.Reused && !result.Reused)
+        {
+            if (_profile == Quality && roles.size() == 1 && faster == CommonPlacementWindowCount &&
+                sample.CommonWindowFrameMs.size() == CommonPlacementWindowCount)
+                PromoteWinningTransfer(roles.front(), result, journal);
             _transfers.push_back({std::move(roles), sample.Settings, config, peer,
                 result.Id, sample.Id, controlMs, movedMs});
+        }
         return true;
     };
+    if (trial.WinningTransferSource)
+        if (const auto* base = MeasuredPlacement(trial.SourceTrial))
+        {
+            const auto* paired = base->CommonWindowFrameMs.empty() ? MatchingControl(*base) : base;
+            if (paired && compare(*paired, true)) return;
+        }
     if (compare(*control) || compare(*_transferAnchor)) return;
     for (const auto& [settings, sample] : _short)
         if (compare(sample)) return;
