@@ -853,16 +853,13 @@ void Search::PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal)
             journal.Config("PlacementDecision", "try Native layout from full-route trial " + std::to_string(native->Id) +
                 " on Upscaled anchor trial " + std::to_string(_stageAnchor->Id));
         }
-        if (_profile == Quality)
-        {
-            auto exact = native->Settings;
-            exact.Provider = _stageAnchor->Settings.Provider;
-            exact.Preset = _stageAnchor->Settings.Preset;
-            const bool sharedProbe = _inheritedLayout && *_inheritedLayout == exact;
-            _nativeHybrid = NativeHybridSearch{std::move(exact), native->Activity, native->PresentOwner,
-                native->Id, native->PassId, sharedProbe};
-            _nativeHybridFamily.insert(_nativeHybrid->Settings);
-        }
+        auto exact = native->Settings;
+        exact.Provider = _stageAnchor->Settings.Provider;
+        exact.Preset = _stageAnchor->Settings.Preset;
+        const bool sharedProbe = _inheritedLayout && *_inheritedLayout == exact;
+        _nativeHybrid = NativeHybridSearch{std::move(exact), native->Activity, native->PresentOwner,
+            native->Id, native->PassId, sharedProbe};
+        if (_profile == Quality) _nativeHybridFamily.insert(_nativeHybrid->Settings);
     }
     if (!_inheritedLayout)
         journal.Config("PlacementDecision",
@@ -880,8 +877,10 @@ const Config* Search::PendingNativeHybrid(bool extraOnly) const
         const auto& clean = *_inheritedLayout;
         if (!_unavailableModes.count({clean.Owners[Post], clean.Provider, clean.Preset})) return nullptr;
     }
-    if (!SupportsImage(config) || ((extraOnly || _extraPlacement) &&
-        (!CanContinueWithExtra(config) || ExtraPresentOwner(config) != _nativeHybrid->PresentOwner))) return nullptr;
+    // Both inherited Performance probes verify the anchor's SDK live, including on a new Post adapter.
+    if (_profile == Quality && !SupportsImage(config)) return nullptr;
+    if ((extraOnly || _extraPlacement) &&
+        (!CanContinueWithExtra(config) || ExtraPresentOwner(config) != _nativeHybrid->PresentOwner)) return nullptr;
     return &config;
 }
 
@@ -1154,7 +1153,7 @@ std::vector<const Result*> Search::StageFinalists(bool extraOnly) const
     const auto* control = MatchingControl(*_stageAnchor);
     if (!control && !_controlSkippedBeforeMeasurement) return candidates;
     for (const auto& [settings, result] : _short)
-        if ((!_nativeHybrid || _nativeHybrid->SharedProbe || !(settings == _nativeHybrid->Settings)) &&
+        if ((_profile != Quality || !_nativeHybrid || _nativeHybrid->SharedProbe || !(settings == _nativeHybrid->Settings)) &&
             EligiblePlacement(result) && !result.Reused && result.CommonPlacementsConsumed && !FullRouteCovered(result) &&
             !result.CommonWindowFrameMs.empty() &&
             (!control || result.CommonWindowFrameMs.size() == control->CommonWindowFrameMs.size()) &&
@@ -1524,7 +1523,7 @@ Trial Search::Confirm(const Result& result)
 
 const Result* Search::NativeHybridFinalist(bool extraOnly) const
 {
-    if (!_nativeHybrid || !_nativeHybrid->Probe || _nativeHybrid->Full || _stageFinalIssued) return nullptr;
+    if (_profile != Quality || !_nativeHybrid || !_nativeHybrid->Probe || _nativeHybrid->Full || _stageFinalIssued) return nullptr;
     const auto* sample = PlacementSample(_nativeHybrid->Probe);
     if (!sample || !sample->Valid || sample->Reused || !sample->PassId || !sample->CommonPlacementsConsumed ||
         !EligiblePlacement(*sample) || !PreservesNativeHybridActivity(*sample) ||
