@@ -652,12 +652,7 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
     const int particleOwner = owner(L"Render.Particles.Adapter");
     if (particles && (primary || owns(particleOwner)))
     {
-        const int authored = v.Int(L"Render.Particles.Count", -1);
-        double scale = BistroParticles::CountScale.GetValue();
-        const auto scaleOverride = v.Override(BistroParticles::CountScale.GetName());
-        if (!scaleOverride.empty() && BistroParticles::CountScale.IsValidString(scaleOverride))
-            ConsoleVariableDetail::ParseValue(scaleOverride, scale);
-        const Bytes count = BistroParticles::GetBudget(authored, scale);
+        const Bytes count = BistroParticles::GetBudget(particles);
         const bool draw = v.Int(L"Render.Particles.DrawEnabled") != 0;
         const Bytes memory = count * ((owns(particleOwner) ? 84 : 0) + (draw ? frames * 32 : 0));
         add(Resource::Particles, memory, {count, frames, draw, OwnerKey(particleOwner)});

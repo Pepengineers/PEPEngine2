@@ -86,6 +86,13 @@ inline void MigrateBistroIniKey(std::wstring& key)
 inline void MigrateBistroConfigKey(std::wstring& key)
 {
     MigrateBistroIniKey(key);
+    // Archived reports still display these settings. Live Bistro uses the particle quality preset.
+    if (_wcsicmp(key.c_str(), L"Render.Particles.Count") == 0 ||
+        _wcsicmp(key.c_str(), L"Render.Particles.CountScale") == 0)
+    {
+        key.clear();
+        return;
+    }
 #if !defined(_DEBUG) && !defined(DEBUG)
     // Older presets and Debug INIs may also contain per-entity bounds.
     for (std::wstring_view group : {L"App.NPC.", L"App.Fox.", L"App.Bounds.", L"Render.Skinning.NPC.",

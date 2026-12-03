@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../src/BistroScene.h"
+#include "Engine.Core/ConsoleModule.h"
 #include <stdexcept>
 
 inline void CheckBistroParticleControls()
@@ -10,13 +11,17 @@ inline void CheckBistroParticleControls()
         if (!condition) throw std::runtime_error(message);
     };
     using namespace BistroParticles;
-    require(Count.GetValue() == -1 && CountScale.GetValue() == 2 && !VolumeEnabled.GetValue() &&
+    auto& quality = ConsoleModule{}.FindConsoleVariable(L"Render.Particles.Quality");
+    auto& enabled = ConsoleModule{}.FindConsoleVariable(L"Render.Particles.Enabled");
+    require(quality.GetInt() == 2 && GetBudget() == 500000 && !VolumeEnabled.GetValue() &&
         Simulation.GetValue() == ParticleSimulation::SemiImplicitEuler,
         "Particle controls must preserve authored defaults");
-    require(!Count.SetFromString("-2") && !Count.SetFromString("4194305") && !Count.SetFromString("1.5") &&
-        !Simulation.SetFromString("2") && !VolumeHalfExtentX.SetFromString("0") &&
-        !VolumeHalfExtentY.SetFromString("nan") && !VolumeHalfExtentZ.SetFromString("1000001"),
+    require(!quality.SetFromString("5") && !Simulation.SetFromString("2"),
         "Particle controls accepted invalid input");
+#if defined(_DEBUG) || defined(DEBUG)
+    require(!VolumeHalfExtentX.SetFromString("0") && !VolumeHalfExtentY.SetFromString("nan") &&
+        !VolumeHalfExtentZ.SetFromString("1000001"), "Particle volumes accepted invalid extents");
+#endif
     World world(WorldDesc{});
     Create(world, nullptr);
     unsigned fountains = 0;
@@ -44,7 +49,7 @@ inline void CheckBistroParticleControls()
         });
         return result;
     };
-    require(budget() == 500000, "Bistro must double the authored particle budget");
+    require(budget() == 500000, "Medium must select 500000 particles");
     world.GetECS().ForEach<NameComponent, TransformComponent, ParticleEmitterComponent>(
         [&](Entity, const NameComponent& name, const TransformComponent& transform, const ParticleEmitterComponent& emitter)
         {
@@ -63,38 +68,29 @@ inline void CheckBistroParticleControls()
                 settings.ConeAngleDegrees == 0 && settings.Wind == Vector3::Zero,
                 "Rain must fall over the pool's exact rotated footprint using MGPU integration");
         });
-    require(CountScale.SetFromString("0.5"), "Particle count scale rejected");
+    require(enabled.SetFromString("false"), "Particle disable rejected");
     Update(world);
-    require(budget() == 125000, "Inherited particle count scale changed");
-    for (const int requested : {1, 7, 17, 4194304})
-    {
-        require(Count.SetValue(requested), "Absolute particle budget rejected");
-        Update(world);
-        require(GetBudget() == static_cast<UINT>(requested) && budget() == static_cast<UINT>(requested),
-            "Absolute count must override the scale exactly, including tiny and maximum budgets");
-        world.GetECS().ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
-        { require(emitter.GetSettings().MaxParticles <= 1048576, "Absolute count exceeded an individual pool limit"); });
-    }
-    require(Count.SetFromString("0"), "Particle disable rejected");
-    Update(world);
-    require(budget() == 0, "Zero absolute count must disable every emitter");
+    require(GetBudget() == 0 && budget() == 0, "Disabled particles must have zero population");
     world.GetECS().ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
     { require(!emitter.IsEnabled(), "Zero budget retained an enabled emitter"); });
 
-    require(Count.SetFromString("-1") && CountScale.SetFromString("1") &&
-        VolumeEnabled.SetFromString("true") && VolumeHalfExtentX.SetFromString("20") &&
-        VolumeHalfExtentY.SetFromString("30") && VolumeHalfExtentZ.SetFromString("40") &&
-        Simulation.SetFromString("1"), "Particle controls update rejected");
+    require(enabled.SetFromString("true") && Simulation.SetFromString("1"), "Particle controls update rejected");
+#if defined(_DEBUG) || defined(DEBUG)
+    require(VolumeEnabled.SetFromString("true") && VolumeHalfExtentX.SetFromString("20") &&
+        VolumeHalfExtentY.SetFromString("30") && VolumeHalfExtentZ.SetFromString("40"), "Particle volume update rejected");
+#endif
     Update(world);
     uint64_t resetSum = 0;
     world.GetECS().ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
     {
         const auto& settings = emitter.GetSettings();
+#if defined(_DEBUG) || defined(DEBUG)
         const auto extents = emitter.GetSettings().Geometry == ParticleGeometry::Firefly ?
             Vector3(BistroArch::SwarmBounds.Extents) - Vector3(10 * (1 + settings.SizeVariation) * settings.RenderScale * 0.707107f) : Vector3(20,30,40);
         require(settings.Shape == ParticleShape::Box && settings.ShapeExtents == extents &&
-            settings.VolumeEnabled && settings.VolumeHalfExtents == extents &&
-            settings.Simulation == ParticleSimulation::SemiImplicitEuler, "Particle controls did not reach each emitter");
+            settings.VolumeEnabled && settings.VolumeHalfExtents == extents, "Particle volume did not reach each emitter");
+#endif
+        require(settings.Simulation == ParticleSimulation::SemiImplicitEuler, "Particle integrator did not reach each emitter");
         resetSum += emitter.GetResetRevision();
     });
     Update(world);
@@ -108,7 +104,10 @@ inline void CheckBistroParticleControls()
     world.GetECS().ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
     { unchangedResetSum += emitter.GetResetRevision(); });
     require(resetSum == unchangedResetSum, "Changing the integrator unnecessarily reset particles");
-    require(VolumeEnabled.SetFromString("false"), "Authored spawn restoration rejected");
+#if defined(_DEBUG) || defined(DEBUG)
+    require(VolumeEnabled.SetFromString("false") && VolumeHalfExtentX.SetFromString("100") &&
+        VolumeHalfExtentY.SetFromString("100") && VolumeHalfExtentZ.SetFromString("100"), "Authored spawn restoration rejected");
+#endif
     Update(world);
     world.GetECS().ForEach<EffectComponent, ParticleEmitterComponent>([&](Entity, const EffectComponent& effect,
         const ParticleEmitterComponent& emitter)
@@ -116,21 +115,19 @@ inline void CheckBistroParticleControls()
         require(emitter.GetSettings().Shape == effect.AuthoredShape && emitter.GetSettings().ShapeExtents == effect.AuthoredExtents &&
             emitter.GetSettings().VolumeEnabled == effect.LayoutVolume, "Disabling the volume must preserve authored confinement");
     });
-    require(CountScale.SetFromString("2") && Simulation.SetFromString("1"), "Particle defaults restore failed");
+    require(Simulation.SetFromString("1"), "Particle defaults restore failed");
     Update(world);
-    require(budget() == 500000 && VolumeHalfExtentX.SetFromString("100") &&
-        VolumeHalfExtentY.SetFromString("100") && VolumeHalfExtentZ.SetFromString("100"), "Particle defaults restore failed");
+    require(budget() == 500000, "Particle budget restoration failed");
 
     require(!EdgeSamples.SetFromString("0") && !EdgeSamples.SetFromString("5") &&
         !MinPixelSize.SetFromString("nan"), "Invalid particle presentation budgets accepted");
     constexpr float minPixels[] = {1.5f, 0.75f, 0.375f, 0.0f};
     for (const UINT tier : {1u, 2u, 3u, 4u, 1u})
     {
-        const UINT expected = 125000u * tier;
-        require(Count.SetValue(static_cast<int>(expected)) && EdgeSamples.SetValue(tier) &&
+        require(quality.SetFromString(std::to_string(tier)) && EdgeSamples.SetValue(tier) &&
             MinPixelSize.SetValue(minPixels[tier - 1]), "Valid particle tier rejected");
         Update(world);
-        require(budget() == expected, "Particle tier must set the combined emitter budget exactly");
+        require(budget() == GetBudget(tier), "Particle tier must set the combined emitter budget exactly");
         world.GetECS().ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
         {
             const auto& settings = emitter.GetSettings();
@@ -139,7 +136,7 @@ inline void CheckBistroParticleControls()
                 "Every particle effect must stay enabled and keep its collision step budget");
         });
     }
-    require(Count.SetValue(-1) && EdgeSamples.SetValue(1) && MinPixelSize.SetValue(0), "Particle tier restore failed");
+    require(quality.SetFromString("2") && EdgeSamples.SetValue(1) && MinPixelSize.SetValue(0), "Particle tier restore failed");
     Update(world);
-    require(budget() == 500000, "Legacy particle budget did not restore after tier changes");
+    require(budget() == 500000, "Medium population did not restore after tier changes");
 }

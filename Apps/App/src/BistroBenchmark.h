@@ -560,6 +560,7 @@ private:
     std::optional<double> _preparationSeconds;
     ConsoleVariablePatch _trialRequested;
     GDX12UpscalerProvider _trialProvider{};
+    unsigned _trialParticlePopulation = 0;
     GDX12FrameGenerationProvider _trialFrameGeneration{};
     TrialFailure _trialFailure = TrialFailure::None;
     PassId _trialLastPass = 0;

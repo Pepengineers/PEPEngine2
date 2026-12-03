@@ -14,7 +14,8 @@ namespace
     static AutoConsoleVariable<bool> SimulationEnabled(L"Render.Particles.SimulationEnabled", true,
         L"Advance particles and spawn; false freezes simulation", EConsoleVariableFlags::Default);
     static AutoConsoleVariable<GDX12Quality> Quality(L"Render.Particles.Quality", GDX12Quality::Mid,
-        L"GPU particles: 0 Off, 1 Low, 2 Mid, 3 High, 4 Epic", EConsoleVariableFlags::Default);
+        L"GPU particle quality. Bistro population: Off 0, Low 250000, Mid 500000, High 1000000, Epic 2000000.",
+        EConsoleVariableFlags::Default);
 
     bool InRange(const float value, const float low, const float high)
     {

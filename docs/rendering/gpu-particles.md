@@ -98,8 +98,8 @@ and expiry, simulation freeze, master disable, pending bursts and reset while
 both stages are disabled. Performance and long-run stability were not measured.
 
 `ParticleEmitterComponent` is a WorldECS component. A component needs an existing
-entity's `TransformComponent`. Bistro installs eight App-owned effects with a shared
-`App.Particles.CountScale` multiplier; see [scene techniques](scene-techniques.md). Each emitter has its own GPU pool, counters, random stream, author settings,
+entity's `TransformComponent`. Bistro splits the population selected by `Render.Particles.Quality` between eight App-owned effects.
+[Particle presets](bistro-particle-controls.md). Each emitter has its own GPU pool, counters, random stream, author settings,
 reset revision and pending burst requests. Component copies get a new identity;
 ECS moves preserve identity, so dense-pool compaction does not reset simulation.
 Copying a component copies author settings and burst requests, not live GPU state.

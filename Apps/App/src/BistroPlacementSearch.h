@@ -162,14 +162,13 @@ struct Config
     Frequency ProbeFrequency = Frequency::Low;
     int ProbeCapture = 1, ProbeDelivery = 0;
     bool RemoteAOFilter = false;
-    unsigned ParticleCount = 0; // Zero preserves the launch Count and CountScale.
     void WriteCacheKey(std::ostream& key) const;
 
     bool operator<(const Config& rhs) const
     {
-        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter, ParticleCount) <
+        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter) <
             std::tie(rhs.Provider, rhs.Preset, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
-                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.ParticleCount);
+                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter);
     }
     bool operator==(const Config& rhs) const
     {
@@ -285,7 +284,7 @@ public:
     void SetTransferAtmosphere(AtmospherePayloads payloads) { _atmospherePayloads = payloads; }
     bool HasTransferAtmosphere() const { return _atmospherePayloads.has_value(); }
     void ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
-        uint64_t interaction, bool depth);
+        uint64_t interaction, bool depth, unsigned population);
     std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
         bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
@@ -305,6 +304,7 @@ public:
     const auto& Candidates() const { return _placements; }
     Config EffectiveConfig(Config config) const { return Canonical(std::move(config)); }
     int QualityValue(size_t technique, Level level) const { return _values[technique][level]; }
+    unsigned ParticlePopulation(Level level) const;
 
     ConsoleVariablePatch Patch(const Config& config) const;
     ConsoleVariablePatch ControlledSettings() const { return Patch(_high); }
@@ -484,7 +484,6 @@ private:
         size_t sourceTrial = 0, bool singleTransfer = false, bool postComparison = false);
     void ScheduleReflectionVariants(const Config& config, const std::string& source, bool priority = false);
     void ScheduleMeasured(Config config, std::string source, const Result& parent, CandidateClass kind);
-    void ScheduleParticleCountIncrease(const Result& result);
     void CombinePlacements(const Result& result);
     static double MeanFrameMs(const Result& result) { return 1000. / result.Fps; }
 
@@ -544,8 +543,6 @@ private:
     std::optional<ImageComparison> _comparison;
     size_t _nextComparison = 0;
     std::string _windAlgorithm;
-    int _launchParticleCount = -1;
-    unsigned _launchParticleBudget = 0;
     Config _high, _medium, _minimum;
     PerformanceProgress _performance;
     QualityProgress _quality;
@@ -631,6 +628,7 @@ private:
         bool DepthCamera = false;
     };
     std::array<ParticleTransfer, 2> _minParticleTransfer{};
+    unsigned _particleTransferPopulation = 0;
     struct PeerCoverage
     {
         size_t Attempt = 0, Completed = 0, Consumed = 0;

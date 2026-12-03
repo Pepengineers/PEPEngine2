@@ -77,16 +77,6 @@ PEP_ENUM_METADATA(ExampleQuality,
 и автоматически загружаются при следующем запуске. Параметры **readonly** можно
 сохранить в UI; активное значение меняется только после перезапуска.
 
-`App.Particles.CountScale` — runtime-CVar **Bistro App**, default **1**.
-Домножает авторские количества частиц восьми эффектов: **1** = 250000,
-**4** = 1000000, **1.25** = 312500, **0.6** = 150000, **0.5** = 125000.
-Любые положительные дробные множители сохраняются. Только при **<=0** используется default **1**.
-Нефинитные значения и множители выше **4194304/250000** отклоняются.
-Доступна через INI рядом с App.exe, `-App.Particles.CountScale=4` и C++ `SetFromString`.
-Изменение пересоздаёт пулы и сбрасывает симуляцию; переходный кадр не включать
-в бенчмарк. Эту CVar не добавлять в общий INI программ, которые не подключают
-настройку Bistro. [Эффекты, доли и команды измерения](rendering/scene-techniques.md).
-
 `App.RenderInBackground` (`bool`, по умолчанию `true`) оставляет рендер, таймер и генерацию кадров работающими после Alt+Tab. `false` возвращает паузу при потере фокуса. Настройка доступна в INI и во время работы через `SetFromString("0")` / `SetFromString("1")`; применяется даже когда приложение уже на паузе. В фоне управление камерой с клавиатуры отключено. Сворачивание и перетаскивание/изменение размера окна по-прежнему ставят приложение на паузу.
 
 `Render.Graph.ReuseTextures` (`bool`, по умолчанию `true`) включает переиспользование совместимых временных текстур render graph. Изменение во время работы дожидается GPU и пересобирает граф; `false` оставляет отдельные ресурсы для сравнения изображения и памяти. Подробности: [render graph](rendering/render-graph.md).
@@ -195,12 +185,11 @@ defaults and ranges are listed in [ambient-occlusion.md](ambient-occlusion.md).
 
 ## GPU particles
 
-`Render.Particles.Enabled=true` и `Render.Particles.Quality=2` — единственные
-глобальные controls техники, оба runtime `Default`. Quality принимает 0 Off,
-1 Low, 2 Mid, 3 High. Параметры отдельных эмиттеров задаются через
-`ParticleEmitterComponent::SetSettings`, без CVar-дублей. API, единицы, значения,
-наследование и ограничения описаны в [gpu-particles.md](rendering/gpu-particles.md).
-Регистрация — `GDX12Particles.cpp`; проверки реализации пока не запускались.
+`Render.Particles.Quality` задаёт уровень частиц. В Bistro это также определяет
+суммарное количество для восьми эмиттеров. Доступны Off (0), Low (1), Mid (2, по умолчанию),
+High (3) и Epic (4). Общий переключатель `Render.Particles.Enabled` включает и отключает
+эффект. [Количество частиц на каждом уровне](rendering/bistro-particle-controls.md).
+
 ## Depth of field
 
 `Render.DOF.*` uses runtime-writable Default variables for enable, Off/Low/Mid/High,

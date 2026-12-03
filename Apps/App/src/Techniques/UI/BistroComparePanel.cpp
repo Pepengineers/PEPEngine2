@@ -63,9 +63,18 @@ const std::string& Value(const Settings& settings, const std::string& key)
     return it == settings.end() ? empty : it->second;
 }
 
+// Historic presets retain overrides in the database. Display the measured population once, with the technique.
+void OmitMeasuredParticleOverrides(Settings& displaySettings, const Settings& fields)
+{
+    if (Value(fields, "ParticlePopulation").empty()) return;
+    displaySettings.erase("Render.Particles.Count");
+    displaySettings.erase("Render.Particles.CountScale");
+}
+
 std::string DisplayValue(const std::string& key, const std::string& value)
 {
     if (value.empty()) return "--";
+    if (key == "Render.Particles.Count" && value == "-1") return "Automatic (uses count scale)";
     if (value == "local") return "Local";
     if (value == "true") return "On";
     if (value == "false") return "Off";
@@ -135,6 +144,8 @@ std::string SettingGroup(std::string_view key)
 
 std::string SettingLabel(std::string_view key)
 {
+    if (key == "Render.Particles.Count") return "Particles / Configured count";
+    if (key == "Render.Particles.CountScale") return "Particles / Automatic count scale";
     if (key == "Provider") return "Requested provider";
     if (key == "CrossSync") return "Cross-GPU synchronization";
     if (key == "Render.Display.OutputResolution") return "Output resolution";
@@ -170,6 +181,7 @@ Change SettingChange(const std::string& key, const std::string& before, const st
                      const std::string& beforeLabel, const std::string& afterLabel)
 {
     if (before.empty() || after.empty() || before == after) return Change::None;
+    if (key == "Render.Particles.Count" && (before == "-1" || after == "-1")) return Change::Switched;
     if (const auto a = SettingNumber(before); a && a == SettingNumber(after)) return Change::None;
     if ((beforeLabel == "On" || beforeLabel == "Off") && (afterLabel == "On" || afterLabel == "Off"))
     {
@@ -298,6 +310,17 @@ ComparedField SettingRow(const std::string& key, const Settings& before, const S
 
 using namespace BistroReport;
 
+bool BistroComparePanel::PlacementResult::HasTechniqueDetails() const
+{
+    return !Techniques.empty() || !GpuSettings.empty() || !Value(Fields, "ParticlePopulation").empty();
+}
+
+bool BistroComparePanel::PlacementResult::CanCompareTechniques(const PlacementResult& other) const
+{
+    return (!Techniques.empty() && !other.Techniques.empty()) || (!GpuSettings.empty() && !other.GpuSettings.empty()) ||
+        (!Value(Fields, "ParticlePopulation").empty() && !Value(other.Fields, "ParticlePopulation").empty());
+}
+
 std::vector<ComparedField> BistroComparePanel::PlacementResult::CompareTechniques(const PlacementResult& other, bool all) const
 {
     std::vector<ComparedField> rows;
@@ -315,12 +338,11 @@ std::vector<ComparedField> BistroComparePanel::PlacementResult::CompareTechnique
     group(Techniques, other.Techniques, FieldKind::Technique);
     const auto& before = Value(Fields, "ParticlePopulation");
     const auto& after = Value(other.Fields, "ParticlePopulation");
-    auto count = CompareField("Render.Particles.Count", before, after, FieldKind::Setting, false);
+    ComparedField count{"ParticlePopulation", "Particle population", before, after, Change::None};
+    const auto left = Number(before), right = Number(after);
+    if (left && right && *left != *right) count.Delta = *right > *left ? Change::Higher : Change::Lower;
     if (count.Delta != Change::None || (all && (!before.empty() || !after.empty())))
-    {
-        count.Label = "Particle population";
         rows.push_back(std::move(count));
-    }
     return rows;
 }
 
@@ -709,6 +731,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
     {
         for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
         {
+            OmitMeasuredParticleOverrides(result->Settings, result->Fields);
             if (const auto& post = Value(result->Fields, "PostDevice"); !post.empty())
                 result->GpuSettings["Render.Post.Adapter"] = post;
             if (const auto& present = Value(result->Fields, "PresentDevice"); !present.empty())
@@ -1004,6 +1027,7 @@ void BistroComparePanel::LoadPassDetails(Selection& selection)
                 owners += value;
             }
         }
+        OmitMeasuredParticleOverrides(selection.Settings, selection.Observed.Fields);
         if (selection.Mode == "Async")
         {
             const auto& run = _runs[selection.RunIndex];
@@ -2178,8 +2202,7 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
     }
     if (!result.Single.Settings.empty() || !result.Multi.Settings.empty())
         DrawSettings(result.Multi.Settings, result.Single.Settings, "Preset settings", right, left);
-    if ((!result.Single.Techniques.empty() || !result.Multi.Techniques.empty() ||
-         !result.Single.GpuSettings.empty() || !result.Multi.GpuSettings.empty()) &&
+    if ((result.Single.HasTechniqueDetails() || result.Multi.HasTechniqueDetails()) &&
         ImGui::TreeNode("GPU placement and techniques"))
     {
         DrawTechniques(result.Single, result.Multi, "Measured placement", left, right);
@@ -2191,10 +2214,8 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
 void BistroComparePanel::DrawTechniques(const PlacementResult& single, const PlacementResult& multi,
     const char* title, const char* left, const char* right)
 {
-    const bool bothHaveTechniques = !single.Techniques.empty() && !multi.Techniques.empty();
-    const bool bothHaveOwners = !single.GpuSettings.empty() && !multi.GpuSettings.empty();
     ImGui::PushID(title);
-    const bool all = ShowAllSettings(title, bothHaveTechniques || bothHaveOwners);
+    const bool all = ShowAllSettings(title, single.CanCompareTechniques(multi));
     if (BeginComparisonTable("Placement details", left, "Technique or setting", right))
     {
         const auto rows = single.CompareTechniques(multi, all);
@@ -2627,7 +2648,7 @@ void BistroComparePanel::DrawRun(int index, PresetSelection& pendingPreset)
     if (!showSearchResult && hasTrace)
     {
         if (const auto image = ImageSummary(selection.Settings); !image.empty()) ImGui::TextWrapped("%s", image.c_str());
-        if (!selection.Observed.Techniques.empty() || !selection.Observed.GpuSettings.empty())
+        if (selection.Observed.HasTechniqueDetails())
             DrawTechniques({}, selection.Observed, "Measured techniques and owners", nullptr, "Measured value");
         DrawSettings(selection.Settings, {}, "Settings used for this pass");
     }
@@ -2918,7 +2939,7 @@ void BistroComparePanel::DrawComparison()
         }
         ImGui::TreePop();
     }
-    if (!a.Observed.Techniques.empty() || !b.Observed.Techniques.empty() || !a.Observed.GpuSettings.empty() || !b.Observed.GpuSettings.empty())
+    if (a.Observed.HasTechniqueDetails() || b.Observed.HasTechniqueDetails())
         DrawTechniques(a.Observed, b.Observed, "Measured GPU placement and techniques", reference.c_str(), comparison.c_str());
     DrawSettings(b.Settings, a.Settings, "Recorded pass settings", comparison.c_str(), reference.c_str());
 }

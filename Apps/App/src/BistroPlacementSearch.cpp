@@ -117,7 +117,6 @@ void Config::WriteCacheKey(std::ostream& key) const
     key << Provider << ' ' << Preset << ' ' << int(ProbeFrequency) << ' ' << ProbeCapture << ' ' << ProbeDelivery << ' ' << RemoteAOFilter;
     for (auto level : Levels) key << ' ' << int(level);
     for (size_t i = 0; i < Owners.size(); ++i) key << ' ' << Owners[i] << '/' << Sync[i];
-    if (ParticleCount) key << " particles=" << ParticleCount;
 }
 
 const char* PurposeName(TrialPurpose purpose)
@@ -211,8 +210,6 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
     _customCloudPicture = {console.FindConsoleVariable(L"Render.CloudPicture.Width").GetUInt(),
         console.FindConsoleVariable(L"Render.CloudPicture.Height").GetUInt()};
     _remote = remote;
-    _launchParticleCount = BistroParticles::Count.GetValue();
-    _launchParticleBudget = BistroParticles::GetBudget();
     _aoDepthNormals = console.FindConsoleVariable(L"Render.DepthNormals.PrepassEnabled").GetBool();
     _windAlgorithm = console.FindConsoleVariable(L"Render.Wind.Algorithm").GetString();
     _output = output;
@@ -312,8 +309,6 @@ ConsoleVariablePatch Search::Patch(const Config& config) const
         {L"Render.ReflectionProbes.Schedule.Enabled", "false"},
         {L"Render.ReflectionProbes.TransferMode", std::to_string(config.ProbeDelivery)},
     };
-    if (_remote && _profile == Quality)
-        patch.emplace_back(BistroParticles::Count.GetName(), std::to_string(config.ParticleCount ? int(config.ParticleCount) : _launchParticleCount));
     for (size_t i = 0; i < std::size(Techniques); ++i)
     {
         if (_techniques[i].Enable)
@@ -329,6 +324,11 @@ ConsoleVariablePatch Search::Patch(const Config& config) const
                 _placements[i].Modes.front() : config.Sync[i]));
     }
     return patch;
+}
+
+unsigned Search::ParticlePopulation(Level level) const
+{
+    return level == Off ? 0u : BistroParticles::GetBudget(QualityValue(size_t(TechniqueId::Particles), level));
 }
 
 Trial Search::InitialTrial(const std::function<std::string(const ConsoleVariablePatch&)>& check)
@@ -467,7 +467,7 @@ bool Search::PreservesPlacementQuality(const Config& config) const
     const auto& base = _stageAnchor->Settings;
     return std::equal(base.Levels.begin(), base.Levels.end(), config.Levels.begin(),
         [](Level minimum, Level level) { return level >= minimum; }) &&
-        config.ParticleCount >= base.ParticleCount && config.ProbeFrequency >= base.ProbeFrequency &&
+        config.ProbeFrequency >= base.ProbeFrequency &&
         (base.Levels[ProbeQuality] == Off || config.ProbeCapture == base.ProbeCapture);
 }
 
@@ -1708,14 +1708,6 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
     const Result* native = nullptr;
     const auto changes = [&](const std::string& key, const Result& before, const Result& after, bool improvementsOnly)
     {
-        if (after.Activity[size_t(TechniqueId::Particles)] && before.Activity[size_t(TechniqueId::Particles)] &&
-            before.Settings.ParticleCount != after.Settings.ParticleCount &&
-            (!improvementsOnly || after.Settings.ParticleCount > before.Settings.ParticleCount))
-        {
-            const auto prior = before.Settings.ParticleCount ? before.Settings.ParticleCount : _launchParticleBudget;
-            const auto current = after.Settings.ParticleCount ? after.Settings.ParticleCount : _launchParticleBudget;
-            journal.Config(key, "particle population " + std::to_string(prior) + " -> " + std::to_string(current));
-        }
         static constexpr const char* names[] = {"Off", "Low", "Medium", "High", "Epic"};
         for (size_t i = 0; i < std::size(Techniques); ++i)
         {
@@ -1865,7 +1857,6 @@ Config Search::OnImageLayout(Config config) const
     config.RemoteAOFilter = _imageLayout.RemoteAOFilter;
     config.ProbeCapture = _imageLayout.ProbeCapture;
     config.ProbeDelivery = _imageLayout.ProbeDelivery;
-    config.ParticleCount = _imageLayout.ParticleCount;
     return Canonical(std::move(config));
 }
 
@@ -3209,7 +3200,7 @@ std::optional<std::vector<ReferenceSeed>> Search::TakeReferenceUpdate()
     std::vector<ReferenceSeed> references;
     const auto append = [&](const Result& result, bool selected)
     {
-        if (!result.PassId || result.Settings.ParticleCount) return;
+        if (!result.PassId) return;
         const auto& settings = result.Settings;
         references.push_back({selected, result.PassId, result.Id, settings.Provider, settings.Preset,
             result.Output, result.Render, result.Fps, result.P95, settings.ProbeFrequency, settings.ProbeCapture,
@@ -3238,7 +3229,6 @@ bool Search::SameImage(const Result& a, const Result& b)
         return false;
     return a.Output == b.Output && a.Render == b.Render && a.Settings.Provider == b.Settings.Provider &&
         a.Settings.Preset == b.Settings.Preset && a.Activity == b.Activity && a.Settings.Levels == b.Settings.Levels &&
-        a.Settings.ParticleCount == b.Settings.ParticleCount &&
         a.Settings.Owners[Wind] == b.Settings.Owners[Wind] &&
         a.Settings.ProbeFrequency == b.Settings.ProbeFrequency && a.Settings.ProbeCapture == b.Settings.ProbeCapture &&
         a.Settings.ProbeDelivery == b.Settings.ProbeDelivery && a.Settings.Sync == b.Settings.Sync;
@@ -3340,20 +3330,6 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
         trial.SourcePass = parent.PassId;
     }
     _scheduled.insert(std::move(config));
-}
-
-void Search::ScheduleParticleCountIncrease(const Result& result)
-{
-    constexpr auto particles = size_t(TechniqueId::Particles);
-    if (_profile != Quality || !RemotePhase() || !result.Remote || !result.CommonPlacementsConsumed ||
-        !result.Activity[particles] || !_launchParticleBudget || GateFps(result) < TargetFps[Quality]) return;
-
-    auto next = result.Settings;
-    const unsigned current = next.ParticleCount ? next.ParticleCount : _launchParticleBudget;
-    if (current >= unsigned(BistroParticles::MaxCount)) return;
-    next.ParticleCount = (std::min)(unsigned(BistroParticles::MaxCount), current + (current + 3) / 4);
-    ScheduleMeasured(next, "increase particle population from " + std::to_string(current) + " to " +
-        std::to_string(next.ParticleCount), result, CandidateClass::RaiseQuality);
 }
 
 std::vector<size_t> Search::TransferredRoles(const Config& before, const Config& after) const
@@ -3539,11 +3515,6 @@ void Search::ImprovePlacementQuality(const Result& result, bool qualityIncrease)
     const auto source = " on measured placement / trial " + std::to_string(result.Id);
     for (size_t i = 0; i < config.Levels.size(); ++i)
     {
-        if (i == size_t(TechniqueId::Particles))
-        {
-            ScheduleParticleCountIncrease(result);
-            continue;
-        }
         if (!result.Activity[i] || _fixedQuality[i]) continue;
         for (int level = config.Levels[i] + 1; level <= Epic; ++level)
         {
@@ -3730,8 +3701,7 @@ auto Search::QualityImageRank(const Result& result) const
     const uint64_t pixels = uint64_t(result.Render.first) * result.Render.second;
     const auto probe = result.Activity[ProbeQuality] ? result.Settings.Levels[ProbeQuality] : Off;
     return std::tuple{QualityComplete(result), active, allHigh, allHigh ? pixels : 0, high, medium, pixels, epic,
-        probe, probe == Off ? Frequency::Off : result.Settings.ProbeFrequency,
-        result.Activity[size_t(TechniqueId::Particles)] ? result.Settings.ParticleCount : 0u};
+        probe, probe == Off ? Frequency::Off : result.Settings.ProbeFrequency};
 }
 
 bool Search::QualityOutranks(const Result& full, const Result& sample) const
@@ -3774,8 +3744,6 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
                 for (size_t i = 0; i < r.Activity.size(); ++i)
                     if (native->Activity[i] && (!r.Activity[i] || r.Settings.Levels[i] < native->Settings.Levels[i]))
                         return false;
-                if (native->Activity[size_t(TechniqueId::Particles)] && r.Settings.ParticleCount < native->Settings.ParticleCount)
-                    return false;
                 return !native->Activity[ProbeQuality] || r.Settings.ProbeFrequency >= native->Settings.ProbeFrequency;
             };
             const bool preservesA = preserves(a), preservesB = preserves(b);
@@ -3796,7 +3764,7 @@ bool Search::Better(const Result& a, const Result& b, bool preferDetail, bool sh
             *criterion = leftImage < rightImage || rightImage < leftImage ? RankCriterion(leftImage, rightImage,
                 {"complete High composition", "active techniques", "all active techniques at High",
                  "internal resolution at High", "High technique count", "Medium technique count",
-                 "internal resolution", "Epic technique count", "reflection probe level", "reflection probe frequency", "particle population"}) :
+                 "internal resolution", "Epic technique count", "reflection probe level", "reflection probe frequency"}) :
                 RankCriterion(left, right, {"image quality", "FPS", "P95"});
         }
         return left > right;
@@ -3860,8 +3828,7 @@ bool Search::Dominates(const Result& a, const Result& b)
     if (a.Settings.Provider != b.Settings.Provider || a.Settings.Preset != b.Settings.Preset ||
         a.Output.first < b.Output.first || a.Output.second < b.Output.second ||
         a.Render.first < b.Render.first || a.Render.second < b.Render.second ||
-        a.Settings.ProbeFrequency < b.Settings.ProbeFrequency ||
-        (b.Activity[size_t(TechniqueId::Particles)] && a.Settings.ParticleCount < b.Settings.ParticleCount))
+        a.Settings.ProbeFrequency < b.Settings.ProbeFrequency)
         return false;
     // Keep layouts whose short-window results are indistinguishable within measurement noise.
     if (a.Fps <= b.Fps * 1.04) return false;
@@ -3878,8 +3845,7 @@ const Result* Search::Best(bool upscaled, bool remote) const
 {
     std::vector<const Result*> candidates;
     for (const auto& result : _confirmed)
-        if (result.Settings.Mode() == (upscaled ? ImageMode::Upscaled : ImageMode::NativeAA) && result.Remote == remote &&
-            (remote || !result.Settings.ParticleCount))
+        if (result.Settings.Mode() == (upscaled ? ImageMode::Upscaled : ImageMode::NativeAA) && result.Remote == remote)
             candidates.push_back(&result);
     return SelectBest(candidates);
 }
@@ -3908,7 +3874,7 @@ void Search::ReportResult(BistroBenchmarkData::RunJournal& journal, const std::s
     journal.Config(prefix + "Preset", std::to_string(r->Settings.Preset));
     journal.Config(prefix + "ImageMode", ImageModeName(r->Settings.Mode()));
     if (r->Activity[size_t(TechniqueId::Particles)])
-        journal.Config(prefix + "ParticlePopulation", std::to_string(r->Settings.ParticleCount ? r->Settings.ParticleCount : _launchParticleBudget));
+        journal.Config(prefix + "ParticlePopulation", std::to_string(ParticlePopulation(r->Settings.Levels[size_t(TechniqueId::Particles)])));
     journal.Config(prefix + "PostDevice", r->PostDevice);
     if (!r->PresentDevice.empty()) journal.Config(prefix + "PresentDevice", r->PresentDevice);
     for (size_t i = 0; i < r->Settings.Owners.size(); ++i)

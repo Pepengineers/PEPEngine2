@@ -1270,7 +1270,8 @@ bool SceneParticles::BenchmarkReady() const
 SceneParticles::TransferPayload SceneParticles::BenchmarkTransferPayload(bool ownerDraw) const
 {
 	TransferPayload result;
-	const bool draw = GetParticleSettings().DrawEnabled;
+	const auto settings = GetParticleSettings();
+	if (!settings.Enabled) return result;
 	for (const auto& emitter : _resources.ParticleEmitters)
 	{
 		const auto lane = ParticleTransferLane(emitter, ownerDraw, true);
@@ -1278,17 +1279,13 @@ SceneParticles::TransferPayload SceneParticles::BenchmarkTransferPayload(bool ow
 		if (*lane == Inputs::Depth) result.DepthCamera = true;
 		else if (*lane == Inputs::Interaction && _interaction.Resource)
 			result.Interaction = _interaction.Resource->D3DResource->GetDesc().Width;
-		if (!draw) continue;
+		if (!settings.DrawEnabled) continue;
 		const auto source = std::find_if(_renderFrame.Sources.begin(), _renderFrame.Sources.end(),
 		    [&](const auto& item) { return item.Emitter.Id == emitter.Id; });
 		if (source == _renderFrame.Sources.end() || !source->Emitter.MaxParticles) continue;
 		const auto resources = SnapshotResources(*source);
 		const auto width = [&](size_t i) { return resources[i]->D3DResource->GetDesc().Width; };
-		const auto stride = (width(0) + width(1)) / source->Emitter.MaxParticles;
-		auto& snapshots = result.Snapshots[size_t(*lane)];
-		for (size_t tier = 0; tier < snapshots.size(); ++tier)
-			snapshots[tier] += stride * ResolveParticleEmitterSettings(emitter, int(tier + 1)).MaxParticles +
-			    width(2) + width(3);
+		result.Snapshots[size_t(*lane)][settings.Quality - 1] += width(0) + width(1) + width(2) + width(3);
 	}
 	return result;
 }

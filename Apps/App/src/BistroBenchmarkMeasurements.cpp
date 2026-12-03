@@ -44,6 +44,7 @@ BistroBenchmark::WindowObservation BistroBenchmark::ObserveWindow(const BistroRe
     WindowObservation result{_trialConfig, _measurementChanges, _legMeasurements.Activity, _legMeasurements.ActiveOwners,
         _legMeasurements.UsefulOwners, _legMeasurements.Publications};
     result.Effective.emplace_back("EffectivePresentDevice", _trialResult.PresentDevice);
+    result.Effective.emplace_back("ParticlePopulation", std::to_string(_trialParticlePopulation));
     const auto& links = pipeline.BenchmarkLinks();
     const auto& packets = pipeline.BenchmarkSchedule()->Packets;
     result.Imports.reserve(links.size());

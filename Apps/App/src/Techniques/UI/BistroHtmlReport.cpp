@@ -230,8 +230,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
 
     const auto writeTechniques = [&](const PlacementResult& a, const PlacementResult& b, const char* title,
                                      const char* left, const char* right) {
-        const bool compare = (!a.Techniques.empty() && !b.Techniques.empty()) || (!a.GpuSettings.empty() && !b.GpuSettings.empty());
-        SettingsFilter(html, title, compare, [&](bool all) {
+        SettingsFilter(html, title, a.CanCompareTechniques(b), [&](bool all) {
             const auto rows = a.CompareTechniques(b, all);
             if (rows.empty())
                 Text(html, all ? "No placement details recorded." : "No recorded placement or technique changes.");
@@ -275,8 +274,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
         }
         if (!result.Single.Settings.empty() || !result.Multi.Settings.empty())
             WriteSettings(html, result.Single.Settings, result.Multi.Settings, "Preset settings", single, multi);
-        if (!result.Single.GpuSettings.empty() || !result.Multi.GpuSettings.empty() ||
-            !result.Single.Techniques.empty() || !result.Multi.Techniques.empty())
+        if (result.Single.HasTechniqueDetails() || result.Multi.HasTechniqueDetails())
         {
             html << "<details><summary>GPU placement and techniques</summary>";
             writeTechniques(result.Single, result.Multi, "Measured placement", single, multi);
@@ -423,7 +421,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
         if (!search && hasTrace)
         {
             Text(html, ImageSummary(current.Settings));
-            if (!current.Observed.Techniques.empty() || !current.Observed.GpuSettings.empty())
+            if (current.Observed.HasTechniqueDetails())
                 writeTechniques({}, current.Observed, "Measured techniques and owners", nullptr, "Measured value");
             WriteSettings(html, {}, current.Settings, "Settings used for this pass", nullptr, "Measured pass");
         }

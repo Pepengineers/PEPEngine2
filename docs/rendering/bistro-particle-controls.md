@@ -1,23 +1,30 @@
 # Bistro particle controls
 
-These application-only runtime CVars appear in the settings UI (search for
-`App.Particles.`). They can also be set in `[ConsoleVariables]` in the App
-executable's own `Config/Engine.ini`. Keep them out of other applications' INIs.
+Set `Render.Particles.Quality` in Setup or in the Bistro `[ConsoleVariables]` section.
+Each preset sets the total simulation budget across the eight emitters.
 
-| CVar | Default | Meaning |
+| Quality | INI value | Particles |
+|---|---:|---:|
+| Off | 0 | 0 |
+| Low | 1 | 250 000 |
+| Mid (default) | 2 | 500 000 |
+| High | 3 | 1 000 000 |
+| Epic | 4 | 2 000 000 |
+
+The same budget drives the emitters, the benchmark and its VRAM estimate.
+The emitters share it in proportions of 4, 3, 2, 2, 2, 1, 1 and 1.
+`Render.Particles.Enabled=false` disables the effect for any preset.
+
+When loading an older INI, Bistro uses its saved quality level, or the current quality
+if the file only specifies `Count` or `CountScale`. To carry forward a configuration
+that used `Count=0` to disable particles, select Off. Historical results retain
+the population recorded during the original pass.
+
+| Other particle controls | Default | Meaning |
 |---|---:|---|
-| `App.Particles.Count` | -1 | Exact total live simulation budget, 0..4194304; -1 uses `CountScale` |
-| `App.Particles.CountScale` | 1 | Existing authored 250000 budget multiplier; <=0 retains the existing fallback to 1 |
-| `App.Particles.Simulation` | 0 | 0 analytic drag/trapezoidal position; 1 MGPU-style semi-implicit Euler |
-| `App.Particles.Volume.Enabled` | false | Override all eight emitters with a bounded box and box spawn |
-| `App.Particles.Volume.HalfExtentX` | 100 | Emitter-local box half-width in cm, 0.01..1000000 |
-| `App.Particles.Volume.HalfExtentY` | 100 | Emitter-local box half-height in cm, 0.01..1000000 |
-| `App.Particles.Volume.HalfExtentZ` | 100 | Emitter-local box half-depth in cm, 0.01..1000000 |
-
-`Count=0` disables all eight effect components. Positive counts are distributed
-with the existing 4:3:2:2:2:1:1:1 weights and exact accumulated rounding. The
-maximum keeps each pool at or below its existing 1048576-particle limit. Global
-`Render.Particles.Enabled` remains available independently.
+| `Render.Particles.Integrator` | 1 | 0 for analytic drag, 1 for semi-implicit Euler |
+| `Render.Particles.Volume.Enabled` (Debug) | false | Override the spawn box for emitters without a map-authored volume |
+| `Render.Particles.Volume.HalfExtentX/Y/Z` (Debug) | 100 | Emitter-local box half-size per axis, in cm |
 
 With the volume override off, every effect retains its authored spawn shape and
 dimensions. Turning it on fills the selected box at spawn and confines particle

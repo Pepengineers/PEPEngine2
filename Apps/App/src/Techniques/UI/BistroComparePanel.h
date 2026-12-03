@@ -57,6 +57,8 @@ class BistroComparePanel
     {
         Values Fields, Settings, Techniques, GpuSettings;
         bool Confirmed() const;
+        bool HasTechniqueDetails() const;
+        bool CanCompareTechniques(const PlacementResult& other) const;
         std::vector<BistroReport::ComparedField> CompareTechniques(const PlacementResult& other, bool all) const;
         int RunIndex = -1, PassIndex = -1;
     };

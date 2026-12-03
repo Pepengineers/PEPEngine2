@@ -332,6 +332,7 @@ void Search::FinishTransferScene(const Trial& trial, const Result& result)
     _minDirtySunCascades.reset();
     _maxRemoteSunCascades = 0;
     _minParticleTransfer = {};
+    _particleTransferPopulation = 0;
 }
 
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
@@ -364,12 +365,17 @@ void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
 }
 
 void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
-    uint64_t interaction, bool depth)
+    uint64_t interaction, bool depth, unsigned population)
 {
     auto& observed = _minParticleTransfer[ownerDraw];
-    if (!_transferSceneFrames) observed = {snapshots, interaction, depth};
+    if (!_transferSceneFrames)
+    {
+        _particleTransferPopulation = population;
+        observed = {snapshots, interaction, depth};
+    }
     else
     {
+        if (_particleTransferPopulation != population) _particleTransferPopulation = 0;
         for (size_t group = 0; group < snapshots.size(); ++group)
             for (size_t tier = 0; tier < snapshots[group].size(); ++tier)
                 observed.Snapshots[group][tier] = (std::min)(observed.Snapshots[group][tier], snapshots[group][tier]);
@@ -613,9 +619,9 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         }
         else if (role == Particles && enabled(TechniqueId::Particles))
         {
-            if (config.ParticleCount)
+            if (!_particleTransferPopulation || ParticlePopulation(config.Levels[size_t(TechniqueId::Particles)]) != _particleTransferPopulation)
             {
-                unknown("particle transfer at the increased population has not been calibrated");
+                unknown("particle transfer at the requested quality has not been observed");
                 continue;
             }
             const bool remoteWboit = config.Owners[Wboit] >= 0;
@@ -902,7 +908,6 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         baseline.ProbeFrequency = config.ProbeFrequency;
         baseline.ProbeCapture = config.ProbeCapture;
         baseline.ProbeDelivery = config.ProbeDelivery;
-        baseline.ParticleCount = config.ParticleCount;
         baseline = Canonical(std::move(baseline));
     }
     const auto anchorPresent = baseline.Owners[Post] == _transferAnchor->Settings.Owners[Post] &&

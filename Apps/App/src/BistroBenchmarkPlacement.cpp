@@ -96,7 +96,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         if (!exeLength || exeLength == std::size(executable))
             throw std::runtime_error("Cannot identify benchmark executable");
         std::ostringstream conditions;
-        conditions << "native-aa-staged-placement-v6 packet-timing-off measurement-" << BistroBenchmarkData::MeasurementVersion << ' ' <<
+        conditions << "native-aa-staged-placement-v7 packet-timing-off measurement-" << BistroBenchmarkData::MeasurementVersion << ' ' <<
             std::quoted(_launch.Level->Id) << ' ' << std::quoted(_launch.Level->Route) << ' ' <<
             _launch.Output.first << 'x' << _launch.Output.second << ' ' << _launch.AllowUpscalers << ' ' <<
             std::setprecision(17) << Duration() << ' ' << _paintingHold << ' ' << _warmup << ' ' <<
@@ -119,19 +119,22 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         for (size_t technique = 0; technique < std::size(BistroPlacement::Techniques); ++technique)
             for (auto level : {BistroPlacement::Off, BistroPlacement::Low, BistroPlacement::Medium, BistroPlacement::High, BistroPlacement::Epic})
                 conditions << ' ' << _placementSearch.QualityValue(technique, level);
+        conditions << "\nparticle quality populations";
+        for (auto level : {BistroPlacement::Off, BistroPlacement::Low, BistroPlacement::Medium, BistroPlacement::High, BistroPlacement::Epic})
+            conditions << ' ' << _placementSearch.ParticlePopulation(level);
         auto renderConditions = RenderConfig(console);
         std::sort(renderConditions.begin(), renderConditions.end());
         _measurementDefaults.clear();
         _measurementDefaults.insert(renderConditions.begin(), renderConditions.end());
         for (const auto& [name, value] : patch) _measurementDefaults[name] = value;
         for (const auto& [name, value] : controlled)
-            if (name != L"Render.Particles.Count") _measurementDefaults.erase(name);
+            _measurementDefaults.erase(name);
         const auto controls = [](const auto& entries, const auto& name) {
             return std::any_of(entries.begin(), entries.end(), [&](const auto& entry) { return entry.first == name; });
         };
         for (const auto& [name, value] : renderConditions)
             if (name.compare(0, 14, L"App.Benchmark.") != 0 && !controls(patch, name) &&
-                (!controls(controlled, name) || name == L"Render.Wind.Algorithm" || name == L"Render.Particles.Count"))
+                (!controls(controlled, name) || name == L"Render.Wind.Algorithm"))
                 conditions << '\n' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
         if (_placementProfile == BistroPlacement::Performance) conditions << "\nstartup-scene probe windows";
         _measurementConditions = conditions.str();
@@ -231,6 +234,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     _scheduleEvidence.clear();
     _trialWindowCount = (_trial.ExtendedWindows || _trial.PlacementRecheck) ? _placementWindows.size() : _windows.size();
     _trialConfig.clear();
+    _trialParticlePopulation = 0;
     _trialFallback.clear();
     _trialReconstructionFailed = false;
     _trialSdkFrameVerified = false;
@@ -500,6 +504,7 @@ void BistroBenchmark::ObservePlacement(BistroRenderPipeline& pipeline)
     ++measurements.SectionShadowSamples[section];
     const auto skySource = pipeline.BenchmarkSkySource();
     auto effectiveActivity = activity;
+    effectiveActivity[size_t(BistroPlacement::TechniqueId::Particles)] &= _trialParticlePopulation != 0;
     effectiveActivity[size_t(BistroPlacement::TechniqueId::VolumetricClouds)] = pipeline.BenchmarkCloudsActive();
     effectiveActivity[size_t(BistroPlacement::TechniqueId::ReflectionProbes)] = measurements.HasPublishedProbes;
     effectiveActivity[size_t(BistroPlacement::TechniqueId::DepthOfField)] = dof;
@@ -519,6 +524,7 @@ void BistroBenchmark::ObservePlacement(BistroRenderPipeline& pipeline)
 void BistroBenchmark::ObservePlacementImage(RenderModule& render, BistroRenderPipeline& pipeline)
 {
     _trialConfig = EffectiveConfig(render);
+    _trialParticlePopulation = BistroParticles::GetBudget();
     const auto& common = *render.GetRenderPipelineCommonData();
     _trialResult.Output = {common.WindowWidth, common.WindowHeight};
     _trialResult.Render = {common.DownscaledWidth, common.DownscaledHeight};
@@ -565,7 +571,10 @@ void BistroBenchmark::ObservePlacementImage(RenderModule& render, BistroRenderPi
         }
         if (_trialFailure == TrialFailure::None)
         {
-            if (_trial.ExpectedRender.first && _trialResult.Render != _trial.ExpectedRender)
+            if (_trialParticlePopulation != _placementSearch.ParticlePopulation(
+                _trial.Settings.Levels[size_t(BistroPlacement::TechniqueId::Particles)]))
+                _trialFailure = TrialFailure::RenderSettingsChanged;
+            else if (_trial.ExpectedRender.first && _trialResult.Render != _trial.ExpectedRender)
                 _trialFailure = TrialFailure::DifferentInternalResolution;
             else if (_trial.ExpectedPresentOwner && _trialResult.PresentOwner != *_trial.ExpectedPresentOwner)
                 _trialFailure = TrialFailure::PresentationChanged;
@@ -623,6 +632,9 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
         _trialFailure = TrialFailure::PostAdapterChanged;
     if (!_manualPlacement && int(pipeline.BenchmarkPresentationDevice()) - 1 != _trialResult.PresentOwner)
         _trialFailure = TrialFailure::PresentationChanged;
+    const auto particlePopulation = BistroParticles::GetBudget();
+    if (_trialFailure == TrialFailure::None && particlePopulation != _trialParticlePopulation)
+        _trialFailure = TrialFailure::RenderSettingsChanged;
     CheckPlacementReconstruction(pipeline, provider);
     if (_trialFailure != TrialFailure::None && !_calibrating)
     {
@@ -635,7 +647,7 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
         for (const bool ownerDraw : {false, true})
         {
             const auto [snapshots, interaction, depth] = pipeline.BenchmarkParticleTransfer(ownerDraw);
-            _placementSearch.ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth);
+            _placementSearch.ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth, particlePopulation);
         }
         const auto [lights, waterPayload, transparency, wind, atmosphere, sun] = pipeline.BenchmarkTransferScene();
         _placementSearch.ObserveTransferScene(lights, waterPayload, transparency.Observed, transparency.Invariant,
@@ -707,8 +719,8 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
     auto& measurements = _trialMeasurements;
     const bool reachedEnd = _elapsed >= LegWarmup() + _window.End - _preroll;
     const bool covered = BistroBenchmarkData::CoversWindow(_frames, _window.Begin, _window.End);
-    if (_trialFailure == TrialFailure::None && (RenderConfig(console) != _trialRequested ||
-        (_trial.Settings.ParticleCount && BistroParticles::GetBudget() != _trial.Settings.ParticleCount)))
+    if (_trialFailure == TrialFailure::None &&
+        (RenderConfig(console) != _trialRequested || BistroParticles::GetBudget() != _trialParticlePopulation))
         _trialFailure = TrialFailure::RenderSettingsChanged;
     if (_trialFailure == TrialFailure::None && _reusedPass == 0 && (!reachedEnd || !covered))
         _trialFailure = TrialFailure::IncompleteCoverage;
@@ -966,7 +978,7 @@ std::vector<BistroBenchmarkData::Field> BistroBenchmark::PlacementObservations(c
 {
     std::vector<BistroBenchmarkData::Field> fields;
     if (activity[size_t(BistroPlacement::TechniqueId::Particles)])
-        fields.push_back({"ParticlePopulation", std::to_string(BistroParticles::GetBudget())});
+        fields.push_back({"ParticlePopulation", std::to_string(_trialParticlePopulation)});
     const auto& submissions = pipeline.BenchmarkSubmissions();
     for (const auto& [name, owners] : measurements.ActiveOwners)
         for (const auto owner : owners) fields.push_back({name, submissions.AdapterLabel(owner)});

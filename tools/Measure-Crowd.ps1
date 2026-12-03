@@ -21,7 +21,7 @@ $fixture = (git -C $repo show 206b3b08f2ee9d629797e5ccedfdd4d4fc79d8b9:Config/En
 if ($LASTEXITCODE) { throw 'Cannot load committed benchmark fixture' }
 $settings = [ordered]@{
     'App.NPC.Count' = "$People"; 'App.Fox.Count' = "$Foxes"; 'App.Window.RenderInBackground' = 'true'
-    'App.ReflectionProbes.Count' = '0'; 'App.Grass.Count' = '0'; 'App.Water.Count' = '0'; 'App.Particles.Count' = '0'
+    'App.ReflectionProbes.Count' = '0'; 'App.Grass.Count' = '0'; 'App.Water.Count' = '0'; 'Render.Particles.Enabled' = 'false'
     'App.ReflectionProbes.ShowSpheres' = 'false'; 'App.Bounds.Show' = 'false'
     'Render.Skinning.Enabled' = 'true'; 'Render.Skinning.Quality' = '3'
     'Render.Upscaler.Provider' = '0'; 'Render.FrameGeneration.Provider' = '0'; 'Render.AO.Enabled' = '0'

@@ -17,8 +17,9 @@ static void Require(bool condition, const char* message)
 
 static void CheckParticleBudgets()
 {
-    const double original = BistroParticles::CountScale.GetValue();
-    Require(BistroParticles::CountScale.SetValue(1), "Default particle scale must be writable");
+    auto& quality = ConsoleModule{}.FindConsoleVariable(L"Render.Particles.Quality");
+    const auto original = quality.GetString();
+    Require(quality.SetFromString("1"), "Low particle quality must be writable");
     World world(WorldDesc{});
     BistroParticles::Create(world, nullptr);
     auto& ecs = world.GetECS();
@@ -27,12 +28,10 @@ static void CheckParticleBudgets()
     ecs.ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
     { baseline.push_back(emitter.GetSettings().MaxParticles); });
     Require(baseline.front() == 62500, "Entrance fountain must own one quarter of the budget");
-    const std::pair<double, UINT> cases[] = {{4,1000000}, {4194304.0/250000,4194304},
-        {1.25,312500}, {0.6,150000}, {0.5,125000}, {0.000028,7}, {0.000004,1},
-        {0.000000001,0}, {0,250000}, {-2,250000}, {1,250000}};
-    for (const auto& [scale, budget] : cases)
+    const std::pair<int, UINT> cases[] = {{1,250000}, {2,500000}, {3,1000000}, {4,2000000}, {0,0}, {1,250000}};
+    for (const auto& [tier, budget] : cases)
     {
-        Require(BistroParticles::CountScale.SetValue(scale), "Valid particle scale rejected");
+        Require(quality.SetFromString(std::to_string(tier)), "Valid particle quality rejected");
         BistroParticles::Update(world);
         UINT sum = 0; size_t index = 0;
         ecs.ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
@@ -48,10 +47,8 @@ static void CheckParticleBudgets()
                 Require(settings.MaxParticles == baseline[index] * 4, "Million budget must scale every active effect by four");
             ++index;
         });
-        Require(sum == static_cast<UINT>(budget), "Emitter capacities must sum to the exact App budget, including rounding and Off");
+        Require(sum == budget && BistroParticles::GetBudget() == budget, "Emitter capacities must sum to the quality budget");
     }
-    Require(!BistroParticles::CountScale.SetFromString("17") && !BistroParticles::CountScale.SetFromString("nan") &&
-        !BistroParticles::CountScale.SetFromString("inf"), "Invalid particle scale accepted");
     ecs.ForEach<NameComponent, ParticleEmitterComponent>([](Entity, const NameComponent& name, const ParticleEmitterComponent& emitter)
     {
         const auto& settings = emitter.GetSettings();
@@ -67,8 +64,8 @@ static void CheckParticleBudgets()
     size_t index = 0;
     ecs.ForEach<ParticleEmitterComponent>([&](Entity, const ParticleEmitterComponent& emitter)
     { Require(emitter.GetBurstTotal() == bursts[index++], "Paused world must not queue replenishment"); });
-    Require(BistroParticles::CountScale.SetValue(original), "Cannot restore particle scale");
-    std::cout << "Bistro particle scales: default, 4x, fractions, <=0 fallback, maximum, rounding, pause and visible mesh settings passed.\n";
+    Require(quality.SetFromString(original), "Cannot restore particle quality");
+    std::cout << "Bistro particle quality budgets, pause and visible mesh settings passed.\n";
 }
 
 static void CheckPartition()

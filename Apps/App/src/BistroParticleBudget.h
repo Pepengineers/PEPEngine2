@@ -1,26 +1,19 @@
 #pragma once
 
-#include "Common/ConsoleVariables.h"
-#include <cmath>
+#include "Engine.RendererDX12/GDX12Particles.h"
+#include <array>
 
 namespace BistroParticles
 {
-inline constexpr int AuthoredCount = 250000;
-inline constexpr int MaxCount = 4194304;
-inline AutoConsoleVariable<int> Count(L"Render.Particles.Count", -1,
-    L"Total live Bistro particles: -1 uses CountScale, 0 disables, maximum 4194304",
-    EConsoleVariableFlags::Default, [](int value) { return value >= -1 && value <= MaxCount; });
-inline AutoConsoleVariable<double> CountScale(L"Render.Particles.CountScale", 2.0,
-    L"Multiply authored Bistro particle counts; <=0 uses 1, maximum 4194304/250000",
-    EConsoleVariableFlags::Default, [](double value) { return value <= double(MaxCount) / AuthoredCount; });
-
-inline unsigned GetBudget(int count, double scale)
+inline constexpr unsigned GetBudget(int quality)
 {
-    return count >= 0 ? unsigned(count) : unsigned(std::round(AuthoredCount * (scale > 0 ? scale : 1)));
+    constexpr std::array<unsigned, 5> population{0, 250000, 500000, 1000000, 2000000};
+    return population.at(quality);
 }
 
 inline unsigned GetBudget()
 {
-    return GetBudget(Count.GetValue(), CountScale.GetValue());
+    const auto settings = GetParticleSettings();
+    return GetBudget(settings.Enabled ? settings.Quality : 0);
 }
 }
