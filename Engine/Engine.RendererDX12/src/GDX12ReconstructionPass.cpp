@@ -61,6 +61,35 @@ namespace
     }
 }
 
+std::pair<uint32_t, uint32_t> QuerySdkRenderSize(GDX12Device& device, GDX12UpscalerProvider provider,
+    GDX12UpscalerQuality quality, uint32_t outputWidth, uint32_t outputHeight)
+{
+    if (!outputWidth || !outputHeight || quality >= GDX12UpscalerQuality::Count) return {};
+    try
+    {
+        auto pass = CreateProvider({provider, quality});
+        if (provider == GDX12UpscalerProvider::XeSS)
+        {
+            xess_context_handle_t context{};
+            if (xessD3D12CreateContext(device.GetDevice().Get(), &context) < XESS_RESULT_SUCCESS) return {};
+            xess_2d_t input{};
+            const auto code = static_cast<GDX12XeSSUpscalePass&>(*pass).QuerySize(context, {outputWidth, outputHeight}, input);
+            xessDestroyContext(context);
+            if (code >= XESS_RESULT_SUCCESS) return {input.x, input.y};
+        }
+        else if (provider == GDX12UpscalerProvider::FSR)
+        {
+            UINT width{}, height{};
+            if (static_cast<GDX12FSRUpscalePass&>(*pass).QuerySize(nullptr, outputWidth, outputHeight, width, height))
+                return {width, height};
+        }
+        else if (provider == GDX12UpscalerProvider::DLSS)
+            return static_cast<GDX12DLSSUpscalePass&>(*pass).OptimalGrid(device, outputWidth, outputHeight);
+    }
+    catch (const std::exception&) {} // Unsupported adapter/preset or SDK initialization failure.
+    return {};
+}
+
 GDX12ReconstructionPass::GDX12ReconstructionPass()
 {
     _flags = RENDER_PASS_FLAG_UPSCALER;
@@ -100,11 +129,7 @@ void GDX12ReconstructionPass::Configure()
         _status.FallbackReason = e.what();
         Log::Warning("Reconstruction", "SR fallback to native: ", _status.FallbackReason);
     }
-    if (!_provider)
-    {
-        _commonData->DownscaledWidth = _commonData->WindowWidth;
-        _commonData->DownscaledHeight = _commonData->WindowHeight;
-    }
+    CheckAdmittedGrid();
     _flags = RENDER_PASS_FLAG_UPSCALER | (_provider ? _provider->GetFlags() : 0);
     _commonData->Upscaler = this;
     _commonData->RequestHistoryReset = _commonData->ResetUpscalerHistory = true;
@@ -173,10 +198,35 @@ void GDX12ReconstructionPass::CancelRecording() { if (auto* taa = TAA()) taa->Ca
 void GDX12ReconstructionPass::QueryRenderTargetResolution()
 {
     if (_provider) _provider->QueryRenderTargetResolution();
-    else
+    CheckAdmittedGrid();
+}
+
+void GDX12ReconstructionPass::CheckAdmittedGrid()
+{
+    const bool limited = _commonData->FallbackGridLimitWidth && _commonData->FallbackGridLimitHeight;
+    if (limited && _provider && (_commonData->DownscaledWidth > _commonData->FallbackGridLimitWidth ||
+        _commonData->DownscaledHeight > _commonData->FallbackGridLimitHeight))
+    {
+        _provider->ClearDenendencies();
+        _provider.reset();
+        _output.Target = nullptr;
+        _status.Effective = GDX12UpscalerProvider::Native;
+        _status.FallbackReason = "SDK render grid exceeds the admitted GPU memory budget";
+        ++_status.Generation;
+        _needsInitialize = true;
+        _flags = RENDER_PASS_FLAG_UPSCALER;
+        _commonData->Upscaler = this;
+        _commonData->RequestHistoryReset = _commonData->ResetUpscalerHistory = true;
+    }
+    if (!_provider)
     {
         _commonData->DownscaledWidth = _commonData->WindowWidth;
         _commonData->DownscaledHeight = _commonData->WindowHeight;
+        if (!_status.FallbackReason.empty() && limited)
+        {
+            _commonData->DownscaledWidth = (std::min)(_commonData->DownscaledWidth, _commonData->FallbackGridLimitWidth);
+            _commonData->DownscaledHeight = (std::min)(_commonData->DownscaledHeight, _commonData->FallbackGridLimitHeight);
+        }
     }
 }
 

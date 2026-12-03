@@ -285,6 +285,9 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
     _fixedQuality[WaterQuality] = fixedWaterSubsteps;
     _minimum.Levels[SunShadowQuality] = _minimum.Levels[LocalShadowQuality] = Low;
     _minimum = Canonical(std::move(_minimum));
+    _medium = _high;
+    _medium.Levels.fill(Medium);
+    _medium = Canonical(std::move(_medium));
     if (_adapters.empty() && _remote)
         journal.Config("MultiGPU.Reason", "no secondary GPU available");
 }
@@ -327,14 +330,21 @@ ConsoleVariablePatch Search::Patch(const Config& config) const
     return patch;
 }
 
-Trial Search::Calibration(const std::function<std::string(const ConsoleVariablePatch&)>& check)
+Trial Search::InitialTrial(const std::function<std::string(const ConsoleVariablePatch&)>& check)
 {
+    if (_profile == Performance)
+    {
+        const bool mediumFits = !check || check(Patch(_medium)).empty();
+        auto trial = Make(mediumFits ? _medium : _minimum, mediumFits ? "first Native Medium probe" :
+            "first Native minimum probe after Medium exceeded the estimated memory budget", false);
+        trial.RequireLive = true;
+        return trial;
+    }
     const auto* saved = SavedPreset(false);
     if (!check)
     {
-        auto trial = Make(saved ? saved->Settings : LowFirst() ? _minimum : _high,
-            saved ? "remeasure saved preset and capture route checkpoints" :
-            LowFirst() ? "Native minimum active levels and route checkpoints" : "Native High and route checkpoints", true);
+        auto trial = Make(saved ? saved->Settings : _high, saved ? "remeasure saved preset and capture route checkpoints" :
+            "Native High and route checkpoints", true);
         trial.IsCalibration = true;
         if (saved) trial.SourcePass = saved->PassId;
         return trial;
@@ -420,7 +430,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
         return true;
     }
     if (HighFirst()) _quality = {};
-    if (LowFirst()) _performance = {};
+    if (LocalNativePerformance()) _performance = {};
     return true;
 }
 
@@ -618,14 +628,18 @@ void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::strin
 
 std::optional<Trial> Search::InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal)
 {
-    if (_phase != SearchPhase::LocalNative || _nativeInspection == std::size(NativeProviders)) return {};
+    if (_phase != SearchPhase::LocalNative) return {};
+    if (LocalNativePerformance())
+        while (_nativeInspection < std::size(NativeProviders) && _nativeProviders[-1].count(int(NativeProviders[_nativeInspection])))
+            ++_nativeInspection;
+    if (_nativeInspection == std::size(NativeProviders)) return {};
     if (!canInspect)
     {
         journal.Config("NativeDiscovery", "remaining modes skipped to reserve a probe and a full route");
         _nativeInspection = std::size(NativeProviders);
         return {};
     }
-    auto config = LowFirst() ? _minimum : _high;
+    auto config = LocalNativePerformance() ? _minimum : _high;
     config.Provider = int(NativeProviders[_nativeInspection++]);
     auto trial = Make(config, "verify Native AA on the scene adapter", false);
     trial.RequireLive = trial.InspectImage = true;
@@ -1315,7 +1329,7 @@ bool Search::SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJ
 
 std::optional<Trial> Search::PerformanceConfirmation(BistroBenchmarkData::RunJournal& journal)
 {
-    if (!LowFirst()) return {};
+    if (!LocalNativePerformance()) return {};
     for (;;)
     {
         if (_performance.Full.empty() && _pending.empty() && _priority.empty()) AdvancePerformance(journal);
@@ -1380,6 +1394,8 @@ const Result* Search::Finalist() const
         if (!dominated) candidates.push_back(result);
     }
     const auto* best = SelectBest(candidates, true);
+    if (LocalNativePerformance() && best && GateFps(*best) < Threshold[Performance])
+        return incumbent ? nullptr : best;
     if ((!incumbent || incumbent->Fps < Threshold[_profile]) && _triedClosest &&
         (!best || GateFps(*best) < Threshold[_profile]))
     {
@@ -1413,7 +1429,8 @@ Trial Search::Confirm(const Result& result)
     if (SingleStageConfirmation()) _stageFinalIssued = true;
     if (GateFps(result) < Threshold[_profile]) _triedClosest = true;
     const auto source = _retryFullRoutes.count({result.ConfirmationSettings, result.Render, result.PresentOwner}) ?
-        "retry finalist of trial " : "finalist of trial ";
+        "retry finalist of trial " : LocalNativePerformance() && GateFps(result) < Threshold[Performance] ?
+        "confirm fastest below-target Native probe for reference / trial " : "finalist of trial ";
     auto trial = Make(result.ConfirmationSettings, source + std::to_string(result.Id), true);
     trial.SourceTrial = result.Id;
     trial.SourcePass = result.PassId;
@@ -1425,6 +1442,7 @@ Trial Search::Confirm(const Result& result)
 void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
     bool placementExtra)
 {
+    FinishTransferScene(trial, result);
     if (trial.PlacementRecheck)
     {
         const auto* source = PlacementSample(trial.SourceTrial);
@@ -1537,7 +1555,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 _failedFullRoutes.insert(route);
         }
         if (_tuningImage && (result.MixedOwners || !(trial.Settings == result.Settings))) return;
-        if (LowFirst() && _performance.ConfirmingHigh && trial.Settings == _performance.Quality)
+        if (LocalNativePerformance() && _performance.ConfirmingHigh && trial.Settings == _performance.Quality)
         {
             _performance.ConfirmingHigh = false;
             if (!result.Valid || result.Fps < Threshold[Performance])
@@ -1643,13 +1661,15 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         return;
     }
     if (trial.InheritedPlacement) return;
-    if (imageTuning)
+    if (LocalNativePerformance() || imageTuning)
     {
         ObserveComposition(result);
+        if (LocalNativePerformance() && !result.Reused && !result.Remote && trial.Settings == result.Settings)
+            _nativeProviders[-1].insert(result.Settings.Provider);
         return;
     }
-    if (!LowFirst() && (!RemotePhase() || (EligiblePlacement(effective) && SupportsImage(effective.Settings) &&
-        (!RemoteUpscaled() || effective.CommonPlacementsConsumed))))
+    if (!RemotePhase() || (EligiblePlacement(effective) && SupportsImage(effective.Settings) &&
+        (!RemoteUpscaled() || effective.CommonPlacementsConsumed)))
         Expand(effective, journal, trial.Candidate == CandidateClass::RaiseQuality);
 }
 
@@ -2114,14 +2134,18 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& jou
     if (!_imageNative)
     {
         const auto* full = _profile == Quality && !RemotePhase() ? BestReference(false) : ModeLeader(false);
-        if (!full)
+        if (full)
+            journal.Config(ownerPrefix + "NativeTrial", std::to_string(full->Id));
+        else
         {
             journal.Config(ownerPrefix + "NativeStatus", "no confirmed local Native route");
-            journal.Config(ownerPrefix + "Status", "upscaled search skipped without confirmed Native");
-            return {};
+            if (_profile != Performance || RemotePhase())
+            {
+                journal.Config(ownerPrefix + "Status", "upscaled search skipped without confirmed Native");
+                return {};
+            }
         }
         _imageNative = true;
-        journal.Config(ownerPrefix + "NativeTrial", std::to_string(full->Id));
     }
     if (_imageReferenceIssued) return {};
     if (!_discoveryInterruptedByBudget)
@@ -2783,13 +2807,27 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
         auto next = progress.Anchor;
         switch (progress.Stage)
         {
+        case PerformanceStage::Medium:
+        {
+            const auto* result = LocalNativePerformance() ? QualityShort(_medium) : nullptr;
+            if (!result)
+                result = measureStep(_tuningImage ? OnImageLayout(_medium) : _medium, 0, "measure Medium at the first image step");
+            if (!_pending.empty()) return;
+            if (passes(result))
+            {
+                progress.Anchor = result->Settings;
+                progress.Stage = PerformanceStage::Raise;
+            }
+            else progress.Stage = PerformanceStage::Lower;
+            break;
+        }
         case PerformanceStage::Lower:
         {
             const auto* result = measureStep(_tuningImage ? OnImageLayout(_minimum) : _minimum, 0, "minimum internal size with all effects at minimum active levels");
             if (!_pending.empty()) return;
             if (!result) { progress.Stage = PerformanceStage::Done; break; }
             progress.Anchor = result->Settings;
-            progress.Stage = passes(result) ? PerformanceStage::Raise : PerformanceStage::Remove;
+            progress.Stage = passes(result) ? PerformanceStage::RecoverMedium : PerformanceStage::Remove;
             break;
         }
         case PerformanceStage::Remove:
@@ -2817,17 +2855,53 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
             const auto* base = PerformanceMeasure(progress.Anchor, true);
             const Result* best = nullptr;
             for (const auto& candidate : progress.Alternatives)
-                if (const auto* result = PerformanceMeasure(candidate); base && result && result->Fps > base->Fps &&
+                if (const auto* result = PerformanceMeasure(candidate); base && result && (passes(result) || result->Fps > base->Fps) &&
                     (!best || Better(*result, *best, false, true))) best = result;
             if (!best) { progress.Stage = PerformanceStage::Done; break; }
             progress.Anchor = best->Settings;
-            progress.Stage = passes(best) ? PerformanceStage::Raise : PerformanceStage::Remove;
+            progress.Stage = passes(best) ? PerformanceStage::RecoverMedium : PerformanceStage::Remove;
+            break;
+        }
+        case PerformanceStage::RecoverMedium:
+        {
+            const auto* base = PerformanceMeasure(progress.Anchor, true);
+            if (!base) { progress.Stage = PerformanceStage::Done; break; }
+            for (; progress.NextMediumTechnique < progress.Anchor.Levels.size(); ++progress.NextMediumTechnique)
+            {
+                const auto i = progress.NextMediumTechnique;
+                if (!base->Activity[i] || !PerformanceScale(i) || progress.Anchor.Levels[i] != Low ||
+                    _medium.Levels[i] != Medium || QualityValue(i, Low) == QualityValue(i, Medium)) continue;
+                auto candidate = progress.Anchor;
+                candidate.Levels[i] = Medium;
+                candidate = Canonical(std::move(candidate));
+                const auto* result = PerformanceMeasure(candidate);
+                if (!result)
+                {
+                    if (!_failedProbes.count(candidate))
+                        Schedule(candidate, "raise " + std::string(_techniques[i].Pass) + " from Low to Medium",
+                            false, base->PassId, base->Id);
+                    if (!_pending.empty()) return;
+                    continue;
+                }
+                if (passes(result) && Better(*result, *base, false, true))
+                {
+                    progress.Anchor = result->Settings;
+                    base = result;
+                }
+            }
+            progress.AfterResolution = PerformanceStage::Improve;
+            progress.Stage = PerformanceStage::Raise;
             break;
         }
         case PerformanceStage::Raise:
         {
             const size_t current = Step(next);
-            if (current + 1 >= StepCount(owner)) { progress.Stage = PerformanceStage::High; break; }
+            if (current + 1 >= StepCount(owner))
+            {
+                progress.Quality = progress.Anchor;
+                progress.Stage = progress.AfterResolution;
+                break;
+            }
             const size_t step = (std::min)(StepCount(owner) - 1, current + (StepCount(owner) - current) / 2);
             const auto* result = measureStep(next, step, "increase internal size with the same active levels");
             if (!_pending.empty()) return;
@@ -2841,7 +2915,12 @@ void Search::AdvancePerformance(BistroBenchmarkData::RunJournal& journal)
         }
         case PerformanceStage::Refine:
         {
-            if (progress.RefineStep <= Step(next)) { progress.Stage = PerformanceStage::High; break; }
+            if (progress.RefineStep <= Step(next))
+            {
+                progress.Quality = progress.Anchor;
+                progress.Stage = progress.AfterResolution;
+                break;
+            }
             const auto* result = measureStep(next, progress.RefineStep, "refine internal size after a missed target");
             if (!_pending.empty()) return;
             if (passes(result)) progress.Anchor = result->Settings;
@@ -3008,7 +3087,8 @@ void Search::ImprovePerformance(const Config& settings)
     for (const auto current : {Off, Low, Medium, High})
         for (size_t i = 0; i < settings.Levels.size(); ++i)
         {
-            if (settings.Levels[i] != current || (current == Off ? !_available[i] : !measured->Activity[i])) continue;
+            if (settings.Levels[i] != current ||
+                (current == Off ? !_available[i] : !measured->Activity[i] || !PerformanceScale(i))) continue;
             auto next = settings;
             int level = current == Off ? int(_minimum.Levels[i]) : int(current) + 1;
             while (level <= Epic && current != Off && (QualityValue(i, Level(level)) < 0 ||

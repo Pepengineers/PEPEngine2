@@ -34,6 +34,7 @@ private:
         bool IsInitialized() override { return Target && Target->IsInitialized(); }
     } _output;
     void Configure();
+    void CheckAdmittedGrid();
     void LinkOutput();
     std::unique_ptr<GDX12RenderPass> _provider;
     GDX12ReconstructionStatus _status;

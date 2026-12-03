@@ -433,6 +433,10 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
                 if (!_placementPreparationFence) _placementPreparationFence = pipeline.BenchmarkFrameFence();
                 _placementInitialProbesReady = _placementPreparationFence &&
                     pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
+                // GPU preparation takes a different amount of time for each placement.
+                // Start each short Performance warmup with the same actors and physics.
+                if (_placementInitialProbesReady && !_trial.Full && _placementProfile == BistroPlacement::Performance)
+                    _replayScene();
             }
             else _placementPreparationFence = {};
             // The first fully prepared GPU frame starts the warmup at the same route position.
@@ -1003,9 +1007,10 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     {
         if (_stage == Stage::Placement)
         {
-            const auto& restore = _trial.Full ? _replayScene :
-                _placementWindows[window.Id].Restore;
-            restore();
+            if (_trial.Full || _placementProfile == BistroPlacement::Performance)
+                _replayScene();
+            else
+                _placementWindows[window.Id].Restore();
             pipeline.RetireLocalShadows();
         }
         else if (_stage == Stage::FinalControl || _stage == Stage::Final || _stage == Stage::Exhaustive) _initialScene();

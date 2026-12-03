@@ -140,15 +140,21 @@ public:
 
 	void QueryRenderTargetResolution() override
 	{
+		if (!QuerySize(&_FFXContext, _commonData->WindowWidth, _commonData->WindowHeight,
+		    _commonData->DownscaledWidth, _commonData->DownscaledHeight))
+			throw std::runtime_error("FSR render-resolution query failed");
+	}
+
+	bool QuerySize(ffxContext* context, UINT width, UINT height, UINT& inputWidth, UINT& inputHeight) const
+	{
 		ffxQueryDescUpscaleGetRenderResolutionFromQualityMode queryDesc = {};
 		queryDesc.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE;
-		queryDesc.displayHeight = _commonData->WindowHeight;
-		queryDesc.displayWidth = _commonData->WindowWidth;
+		queryDesc.displayHeight = height;
+		queryDesc.displayWidth = width;
 		queryDesc.qualityMode = _FSRQualityMode;
-		queryDesc.pOutRenderHeight = &_commonData->DownscaledHeight;
-		queryDesc.pOutRenderWidth = &_commonData->DownscaledWidth;
-		if (ffxQuery(&_FFXContext, &queryDesc.header) != FFX_API_RETURN_OK)
-            throw std::runtime_error("FSR render-resolution query failed");
+		queryDesc.pOutRenderHeight = &inputHeight;
+		queryDesc.pOutRenderWidth = &inputWidth;
+		return ffxQuery(context, &queryDesc.header) == FFX_API_RETURN_OK;
 	}
 
 	void ClearDenendencies() override

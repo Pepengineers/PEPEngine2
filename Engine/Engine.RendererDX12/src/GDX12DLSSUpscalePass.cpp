@@ -55,7 +55,12 @@ GDX12DLSSUpscalePass::~GDX12DLSSUpscalePass() { ReleaseNGX(); }
 void GDX12DLSSUpscalePass::Setup(GDX12DeviceResources* resources, RenderPipelineCommonData* common)
 {
     GDX12RenderPass::Setup(resources, common);
-    auto* device = resources->Device->GetDevice().Get();
+    QueryRenderTargetResolution();
+}
+
+void GDX12DLSSUpscalePass::AcquireCapabilities(GDX12Device& gpu)
+{
+    auto* device = gpu.GetDevice().Get();
     const auto runtimeDirectory = Engine::Core::GetExecutableDirectory().wstring();
     const auto dataDirectory = GetNGXDataDirectory();
     const wchar_t* paths[] = {runtimeDirectory.c_str()};
@@ -70,7 +75,7 @@ void GDX12DLSSUpscalePass::Setup(GDX12DeviceResources* resources, RenderPipeline
     discovery.ApplicationDataPath = dataDirectory.c_str();
     discovery.FeatureInfo = &info;
 
-    auto* adapter = resources->Device->GetAdapter();
+    auto* adapter = gpu.GetAdapter();
     {
         std::scoped_lock lock(NgxMutex);
         NVSDK_NGX_FeatureRequirement requirement = {};
@@ -91,20 +96,26 @@ void GDX12DLSSUpscalePass::Setup(GDX12DeviceResources* resources, RenderPipeline
         _device = device;
         CheckNGX(NVSDK_NGX_D3D12_GetCapabilityParameters(&_parameters), "capability parameters");
     }
-    QueryRenderTargetResolution();
 }
 
 void GDX12DLSSUpscalePass::QueryRenderTargetResolution()
 {
+    const auto [width, height] = OptimalGrid(*_resources->Device, _commonData->WindowWidth, _commonData->WindowHeight);
+    _commonData->DownscaledWidth = width;
+    _commonData->DownscaledHeight = height;
+}
+
+std::pair<UINT, UINT> GDX12DLSSUpscalePass::OptimalGrid(GDX12Device& device, UINT outputWidth, UINT outputHeight)
+{
+    if (!_parameters) AcquireCapabilities(device);
     UINT width = 0, height = 0, maxWidth, maxHeight, minWidth, minHeight;
     float sharpness = 0.0f;
     std::scoped_lock lock(NgxMutex);
-    CheckNGX(NGX_DLSS_GET_OPTIMAL_SETTINGS(_parameters, _commonData->WindowWidth,
-        _commonData->WindowHeight, _quality, &width, &height, &maxWidth, &maxHeight,
+    CheckNGX(NGX_DLSS_GET_OPTIMAL_SETTINGS(_parameters, outputWidth, outputHeight,
+        _quality, &width, &height, &maxWidth, &maxHeight,
         &minWidth, &minHeight, &sharpness), "optimal resolution");
     if (!width || !height) throw std::runtime_error("DLSS returned an empty render grid");
-    _commonData->DownscaledWidth = width;
-    _commonData->DownscaledHeight = height;
+    return {width, height};
 }
 
 void GDX12DLSSUpscalePass::Initialize()

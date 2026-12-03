@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include "Common/EnumMetadata.h"
 
 enum class GDX12UpscalerProvider : std::uint8_t { Native, XeSS, FSR, DLSS, NIS, TAA = 5, Count };
@@ -33,5 +34,9 @@ struct GDX12ReconstructionStatus
 };
 
 GDX12ReconstructionSettings GetReconstructionSettings();
+class GDX12Device;
+// Query temporal SDK dimensions without creating frame resources. An empty size means unavailable.
+std::pair<uint32_t, uint32_t> QuerySdkRenderSize(GDX12Device&, GDX12UpscalerProvider,
+    GDX12UpscalerQuality, uint32_t outputWidth, uint32_t outputHeight);
 float GetTAAHistoryWeight();
 float GetTAAVarianceGamma();

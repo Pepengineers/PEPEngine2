@@ -7,6 +7,7 @@
 #include "Techniques/SceneEnvironment.h"
 #include "Techniques/UI/BistroUICanvases.h"
 #include "Engine.Core/ConsoleModule.h"
+#include "Engine.RendererDX12/GDX12AmbientOcclusion.h"
 #include "Engine.RendererDX12/GDX12Device.h"
 #include "Engine.RendererDX12/GDX12LocalLights.h"
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
@@ -493,9 +494,38 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
     const UINT ao = quality(L"Render.AO.Enabled", L"Render.AO.Quality");
     const int aoOwner = owner(L"Render.AO.Adapter");
     const UINT aoImpl = value(L"Render.AO.Implementation"), aoResolution = value(L"Render.AO.Resolution");
-    // shortcut: SDK/internal pass scratch is a conservative byte estimate, refine with provider allocation descriptions.
     if (ao && (primary || owns(aoOwner)))
-        add(Resource::AmbientOcclusion, pixels * (aoResolution == 1 ? 12 : 24), {ao, aoImpl, aoResolution, width, height, OwnerKey(aoOwner)});
+    {
+        const bool half = aoResolution == UINT(GDX12AOResolution::Half);
+        if (primary && local(aoOwner) && aoImpl < 3)
+        {
+            // SceneLighting owns one SceneAO per frame slot. Grid textures persist across sample-count changes.
+            const UINT w = half ? (width + 1) / 2 : width, h = half ? (height + 1) / 2 : height;
+            const auto work = [&](DXGI_FORMAT format) { return texture(format, w, h, 1, 1, uav); };
+            const auto point = GDX12AOExecutionPoint(value(L"Render.AO.ExecutionPoint"));
+            const bool early = v.Int(L"Render.DepthNormals.PrepassEnabled") &&
+                (point == GDX12AOExecutionPoint::AfterDepthPrepass || (point == GDX12AOExecutionPoint::Auto &&
+                    v.Int(L"Render.Queues.AsyncEnabled") && v.Int(L"Render.AO.AsyncCompute")));
+            const bool denoise = v.Int(L"Render.AO.DenoisePasses", -1) != 0;
+            const auto scalar = work(DXGI_FORMAT_R32_FLOAT);
+            Bytes bytes = Add(texture(DXGI_FORMAT_R32_FLOAT, width, height, 1, 1, uav), work(hdr));
+            bytes = Add(bytes, Multiply(scalar, UINT(half) + UINT(half || early))); // half visibility and prepared depth
+            if (aoImpl == 2)
+            {
+                bytes = Add(bytes, Add(Multiply(work(DXGI_FORMAT_R8_UINT), 1 + denoise), work(DXGI_FORMAT_R8_UNORM)));
+                bytes = Add(bytes, texture(DXGI_FORMAT_R32_FLOAT, (w + 15) / 16 * 16, (h + 15) / 16 * 16, 1, 5, uav));
+            }
+            else bytes = Add(bytes, Multiply(scalar, 1 + denoise)); // visibility and optional filter scratch
+            add(Resource::AmbientOcclusion, Multiply(bytes, frames), {aoImpl, aoResolution, width, height, frames,
+                UINT(half || early), UINT(denoise), OwnerKey(aoOwner)});
+        }
+        else
+        {
+            // Remote sharing/history and the CACAO SDK still use a per-slot estimate.
+            add(Resource::AmbientOcclusion, Multiply(pixels * (half ? 12 : 24), frames),
+                {ao, aoImpl, aoResolution, width, height, frames, OwnerKey(aoOwner)});
+        }
+    }
     const int gridOwner = owner(L"Render.LightGrid.Adapter");
     if (primary || owns(gridOwner))
     {

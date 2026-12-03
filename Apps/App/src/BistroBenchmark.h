@@ -187,6 +187,10 @@ public:
         _memoryCheck = std::move(check);
     }
     const BistroRun::Launch* PendingLaunch() const { return !_active && _action != Action::None ? &_launch : nullptr; }
+    bool PerformanceSearch() const
+    {
+        return _active && _stage == Stage::Placement && !_manualPlacement && _placementProfile == BistroPlacement::Performance;
+    }
     double HudRemainingSeconds() const;
     std::optional<double> HudPhaseRemainingSeconds() const;
     std::string HudPhase() const;
@@ -304,7 +308,8 @@ private:
     static constexpr double SdkCheckCost = 2.;
 
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
-    void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
+    void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
+        bool firstProbe = false);
     void ClosePlacementPhase();
     void AdvancePlacementPhase();
     void BeginPlacementStage();

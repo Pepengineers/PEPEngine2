@@ -73,12 +73,16 @@ public:
 
     void QueryRenderTargetResolution() override
     {
-        const xess_2d_t output = { _commonData->WindowWidth, _commonData->WindowHeight };
-        xess_2d_t input = {}, minimum = {}, maximum = {};
-        Check(xessGetOptimalInputResolution(_context, &output, _quality,
-            &input, &minimum, &maximum));
+        xess_2d_t input{};
+        Check(QuerySize(_context, {_commonData->WindowWidth, _commonData->WindowHeight}, input));
         _commonData->DownscaledWidth = input.x;
         _commonData->DownscaledHeight = input.y;
+    }
+
+    xess_result_t QuerySize(xess_context_handle_t context, xess_2d_t output, xess_2d_t& input) const
+    {
+        xess_2d_t minimum{}, maximum{};
+        return xessGetOptimalInputResolution(context, &output, _quality, &input, &minimum, &maximum);
     }
 
     void Resize() override

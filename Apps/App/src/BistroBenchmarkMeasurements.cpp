@@ -7,6 +7,7 @@
 std::string BistroBenchmark::RequestedWindowKey(const Window& window) const
 {
     std::ostringstream key;
+    if (_placementProfile == BistroPlacement::Performance) key << "startup-scene ";
     key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ';
     _trial.Settings.WriteCacheKey(key);
     return key.str();

@@ -302,6 +302,38 @@ void Search::ObserveTransferLayout(const Config& config, Size render, int presen
     observe(_transferRenderSizes, mode, render);
 }
 
+bool Search::ShouldObserveTransferScene(const Trial& trial) const
+{
+    return trial.IsCalibration || (_profile == Performance && trial.Full && !RemotePhase() && !_transferSceneSource);
+}
+
+void Search::FinishTransferScene(const Trial& trial, const Result& result)
+{
+    if (!_transferSceneFrames || !ShouldObserveTransferScene(trial)) return;
+    if (result.Valid && !result.MixedOwners && !result.Remote && trial.Settings == result.Settings)
+    {
+        _transferSceneSource = TransferSceneSource{trial.Id, result.Settings.Provider, result.Settings.Preset,
+            QualityValue(SunShadowQuality, result.Settings.Levels[SunShadowQuality]), result.Render};
+        return;
+    }
+    if (_profile != Performance) return;
+    // A replacement full route must start with its own observations, including the minimum payloads.
+    _transferSceneFrames = 0;
+    _minTransferLights.reset();
+    _minWaterPayload.reset();
+    _wboitTransferFrames = {};
+    _wboitInvariantFrames = {};
+    _wboitPossible = {};
+    _wboitAlwaysOwnsParticles = true;
+    _wboitMayOwnParticles = false;
+    _minWindPayload = {};
+    _atmosphereUpdateFrames = {};
+    _atmospherePayloads.reset();
+    _minDirtySunCascades.reset();
+    _maxRemoteSunCascades = 0;
+    _minParticleTransfer = {};
+}
+
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
     const std::array<std::array<bool, 2>, 2>& transparency, const std::array<std::array<bool, 2>, 2>& invariantTransparency,
     const std::array<std::array<bool, 2>, 2>& possibleTransparency,
@@ -636,8 +668,7 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
             if (resolution > 0 && _maxRemoteSunCascades)
             {
                 const auto slice = ShadowDepthTransfer::SlicePayloadBytes(resolution);
-                const auto observedResolution = _calibration ? QualityValue(SunShadowQuality,
-                    _calibration->Settings.Levels[SunShadowQuality]) : 0;
+                const auto observedResolution = _transferSceneSource ? _transferSceneSource->SunResolution : 0;
                 const auto required = mode(role) == 1 && observedResolution == resolution
                     ? _minDirtySunCascades.value_or(0) : 0;
                 exchange("Sun shadow Exact", owner, 0, slice * required, true);
@@ -935,11 +966,12 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         report(PathName(path, _adapters) + ".EstimatedMaximumMBps", RunJournal::Number(flow(candidate, path).MBps + optional));
     for (const auto& [name, hz] : candidate.ObservedPublicationHz)
         report(name + ".EstimatedRequestsPerSecond", RunJournal::Number(hz));
-    if (!candidate.ObservedPublicationHz.empty() && _calibration)
+    if (!candidate.ObservedPublicationHz.empty() && _transferSceneSource)
     {
-        const auto& observed = *_calibration;
-        report("PublicationObservationSource", "initial route, provider " + std::to_string(observed.Settings.Provider) +
-            ", preset " + std::to_string(observed.Settings.Preset) + ", internal " + std::to_string(observed.Render.first) +
+        const auto& observed = *_transferSceneSource;
+        report("PublicationObservationSource", "full route trial " + std::to_string(observed.TrialId) +
+            ", provider " + std::to_string(observed.Provider) +
+            ", preset " + std::to_string(observed.Preset) + ", internal " + std::to_string(observed.Render.first) +
             "x" + std::to_string(observed.Render.second) + "; cadence is a forecast for changed settings");
     }
     for (const auto& [name, bytes] : candidate.PayloadBytes)

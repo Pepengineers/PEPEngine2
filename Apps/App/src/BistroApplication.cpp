@@ -31,6 +31,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <tuple>
 #include <WindowsX.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -242,7 +243,17 @@ class BistroApplication final : public App
 				return std::string{};
 			return error;
 		});
-		_benchmark.SetMemoryCheck([this](const auto& patch) { return CheckMemory(_memoryOutput, patch); });
+		_benchmark.SetMemoryCheck([this](const auto& patch) {
+			const auto grid = _benchmark.PerformanceSearch() ? PredictSdkGrid(_memoryOutput, patch) : BistroMemory::Size{};
+			const auto reason = CheckMemory(_memoryOutput, patch, grid);
+			if (reason.empty())
+			{
+				auto* common = Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData();
+				common->FallbackGridLimitWidth = grid.first;
+				common->FallbackGridLimitHeight = grid.second;
+			}
+			return reason;
+		});
 		Engine::UI::SetDebugReconstructionStatusVisible(false);
 #if !defined(_DEBUG) && !defined(DEBUG)
 		_autoBenchmarkPending = BistroBenchmark::AutoStart.GetValue() && !SkipAutomaticBenchmark();
@@ -601,6 +612,9 @@ class BistroApplication final : public App
 #endif
 		Engine::UI::HideSettings();
 		auto render = Locator.GetModule<RenderModule>();
+		render->GetRenderPipelineCommonData()->FallbackGridLimitWidth = 0;
+		render->GetRenderPipelineCommonData()->FallbackGridLimitHeight = 0;
+		_sdkGrids.clear();
 		render->BeginSettingsRendering();
 		Locator.GetModule<SceneManagerModule>()->Uninitialize();
 		_map.reset();
@@ -729,6 +743,35 @@ class BistroApplication final : public App
 		return size == _residentOutput && reconstruction == _residentReconstruction ? _residentInternal : BistroPlacement::Size{};
 	}
 
+	BistroMemory::Size PredictSdkGrid(BistroMemory::Size output, const ConsoleVariablePatch& patch)
+	{
+		const auto console = Locator.GetModule<ConsoleModule>();
+		const BistroMemory::Detail::Settings settings{*console, patch};
+		const auto provider = GDX12UpscalerProvider(settings.Int(L"Render.Upscaler.Provider"));
+		if (provider != GDX12UpscalerProvider::XeSS && provider != GDX12UpscalerProvider::FSR &&
+		    provider != GDX12UpscalerProvider::DLSS) return {};
+		const auto quality = GDX12UpscalerQuality(settings.Int(L"Render.Upscaler.Quality"));
+		auto& submit = _bistroPipeline->BenchmarkSubmissions();
+		const auto owner = submit.SelectAdapter(settings.Int(L"Render.Post.Adapter", -1));
+		const auto query = [&](BistroRender::Id id) {
+			const auto key = std::make_tuple(output, id, provider, quality);
+			const auto found = _sdkGrids.find(key);
+			if (found != _sdkGrids.end()) return found->second;
+			const auto grid = QuerySdkRenderSize(submit.Device(id), provider, quality, output.first, output.second);
+			return _sdkGrids.emplace(key, grid).first->second;
+		};
+		auto grid = query(owner);
+		if (!grid.first || !grid.second) return output;
+		if (owner)
+		{
+			// A rejected remote Post can switch back to a differently sized primary SDK context.
+			const auto local = query(0);
+			grid.first = (std::max)(grid.first, local.first);
+			grid.second = (std::max)(grid.second, local.second);
+		}
+		return grid;
+	}
+
 	BistroMemory::Scene LiveMemoryScene()
 	{
 		auto result = _memoryScene;
@@ -740,11 +783,11 @@ class BistroApplication final : public App
 		return result;
 	}
 
-	BistroMemory::Footprint MemoryDemand(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	BistroMemory::Footprint MemoryDemand(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {})
 	{
 		const auto console = Locator.GetModule<ConsoleModule>();
 		auto* device = Locator.GetModule<RenderModule>()->GetPrimaryDevice();
-		const auto internal = ReuseInternalSize(*console, size, patch);
+		if (!internal.first) internal = ReuseInternalSize(*console, size, patch);
 		if (!_map)
 			return BistroMemory::Demand(*console, *device, size, LiveMemoryScene(), patch, internal);
 		auto active = patch;
@@ -815,13 +858,13 @@ class BistroApplication final : public App
 		return owner >= 0 ? _bistroPipeline->WaterSharedBytes(BistroRender::Id(owner + 1)) : 0;
 	}
 
-	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {})
 	{
 		if (!size.first || !size.second) return {};
 		if (const auto error = ReplicaPlacementError(patch); !error.empty()) return error;
 		const auto console = Locator.GetModule<ConsoleModule>();
 		auto* device = Locator.GetModule<RenderModule>()->GetPrimaryDevice();
-		const auto required = MemoryDemand(size, patch);
+		const auto required = MemoryDemand(size, patch, internal);
 		auto resident = _memoryResident.value_or(BistroMemory::Footprint{});
 		const auto render = Locator.GetModule<RenderModule>();
 		const auto* common = render->GetRenderPipelineCommonData();
@@ -858,13 +901,14 @@ class BistroApplication final : public App
 			before.Ssr && next.Ssr, before.Dof && next.Dof, before.MotionBlur && next.MotionBlur) : 0;
 		const auto admission = BistroMemory::Check(*device, required, resident, retainedPost);
 		if (!admission.Fits()) return admission.Reason();
-		return CheckPeerMemory(size, patch);
+		return CheckPeerMemory(size, patch, internal);
 	}
 
-	std::string CheckPeerMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch)
+	std::string CheckPeerMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {})
 	{
 		if (_peerReplicaStatus.empty()) return {};
 		const auto console = Locator.GetModule<ConsoleModule>();
+		if (!internal.first) internal = ReuseInternalSize(*console, size, patch);
 
 		auto& submit = _bistroPipeline->BenchmarkSubmissions();
 		for (const auto& [index, status] : _peerReplicaStatus)
@@ -873,12 +917,12 @@ class BistroApplication final : public App
 			if (!id)
 			{
 				auto& primary = submit.Device(0);
-				if (BistroMemory::Demand(*console, primary, size, _memoryScene, patch, {}, index).ResidentBytes())
+				if (BistroMemory::Demand(*console, primary, size, _memoryScene, patch, internal, index).ResidentBytes())
 					return status;
 				continue;
 			}
 			auto& peer = submit.Device(id);
-			const auto demand = BistroMemory::Demand(*console, peer, size, LiveMemoryScene(), patch, ReuseInternalSize(*console, size, patch), index);
+			const auto demand = BistroMemory::Demand(*console, peer, size, LiveMemoryScene(), patch, internal, index);
 			if (!demand.ResidentBytes()) continue;
 			const auto previous = _residentPeerMemory.find(index);
 			auto resident = previous == _residentPeerMemory.end() ? BistroMemory::Footprint{} : previous->second;
@@ -939,6 +983,13 @@ class BistroApplication final : public App
 				found->second = std::move(value);
 				return size_t(std::distance(patch.begin(), found));
 			};
+			const bool performance = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
+			if (performance)
+			{
+				set(L"Render.FrameGeneration.Provider", "0");
+				set(L"Render.Upscaler.Provider", std::to_string(int(GDX12UpscalerProvider::TAA)));
+				set(L"Render.Upscaler.Quality", std::to_string(int(GDX12UpscalerQuality::NativeAA)));
+			}
 			constexpr std::wstring_view suffix = L".Adapter";
 			for (const auto* variable : console->GetConsoleVariables(L"Render."))
 			{
@@ -970,12 +1021,31 @@ class BistroApplication final : public App
 				if (choices.empty() || (technique.ScaledOff && !variable.GetInt())) continue;
 				if (technique.Id == BistroPlacement::TechniqueId::ReflectionProbes)
 					set(L"Render.ReflectionProbes.UseQualityPreset", "true");
-				const size_t index = set(technique.Quality, std::to_string(choices.back()));
+				int initial = choices.back();
+				if (performance)
+				{
+					if (technique.Id == BistroPlacement::TechniqueId::SunShadows) initial = 1024;
+					else if (technique.Id == BistroPlacement::TechniqueId::LocalShadows)
+						initial = GetLocalShadowProfile(GDX12LocalShadowLevel::Medium).Face;
+					else
+					{
+						initial = variable.GetInt();
+						for (int level : choices)
+						{
+							const auto name = variable.GetEnumValueName(level);
+							if (name == "High") initial = level;
+							if (name == "Mid" || name == "Medium") { initial = level; break; }
+						}
+					}
+				}
+				const size_t index = set(technique.Quality, std::to_string(initial));
 				levels.emplace_back(index, std::move(choices));
 			}
 			if (!CheckMemory(_memoryOutput, patch).empty())
 			{
 				for (const auto& [index, choices] : levels) patch[index].second = std::to_string(choices.front());
+				if (performance && launch->AllowUpscalers && !CheckMemory(_memoryOutput, patch).empty())
+					set(L"Render.Upscaler.Quality", std::to_string(int(GDX12UpscalerQuality::Performance)));
 				if (!CheckMemory(_memoryOutput, patch).empty())
 				{
 					const auto limit = RenderModule::MaterialMaxDimension.GetValue();
@@ -986,7 +1056,7 @@ class BistroApplication final : public App
 						if (CheckMemory(_memoryOutput, patch).empty()) break;
 					}
 				}
-				if (CheckMemory(_memoryOutput, patch).empty())
+				if (!performance && CheckMemory(_memoryOutput, patch).empty())
 					for (const auto& [index, choices] : levels)
 						for (auto it = choices.rbegin(); it != choices.rend(); ++it)
 						{
@@ -1049,7 +1119,12 @@ class BistroApplication final : public App
 		const auto console = Locator.GetModule<ConsoleModule>();
 		const ConsoleVariablePatch sceneSettings{{std::wstring(RenderModule::MaterialMaxDimension.GetName()), std::to_string(_loadedMaterialLimit)}};
 		_memoryResident = BistroMemory::Demand(*console, *render.GetPrimaryDevice(), _memoryOutput, LiveMemoryScene(), sceneSettings, internal);
-		_residentInternal = internal;
+		const auto& reconstruction = render.GetReconstructionStatus();
+		_residentInternal = common->FallbackGridLimitWidth && !reconstruction.FallbackReason.empty() ? BistroMemory::Size{} : internal;
+		if (common->FallbackGridLimitWidth && reconstruction.FallbackReason.empty() &&
+		    reconstruction.Effective == reconstruction.Requested.Provider && internal.first && internal.second)
+			_sdkGrids[{_memoryOutput, _bistroPipeline->BenchmarkPostDevice(), reconstruction.Effective,
+			    reconstruction.Requested.Quality}] = internal;
 		const BistroMemory::Detail::Settings settings{*console, sceneSettings};
 		_residentReconstruction = {settings.Int(L"Render.Upscaler.Provider"), settings.Int(L"Render.Upscaler.Quality"),
 		    settings.Int(L"Render.Post.Adapter", -1)};
@@ -1138,6 +1213,8 @@ class BistroApplication final : public App
 	bool _memoryPreviewAttempted = false;
 	UINT _loadedMaterialLimit = 0;
 	std::array<int, 3> _residentReconstruction{};
+	std::map<std::tuple<BistroMemory::Size, BistroRender::Id, GDX12UpscalerProvider, GDX12UpscalerQuality>,
+	    BistroMemory::Size> _sdkGrids;
 	BistroPlacement::Size _memoryOutput{}, _residentOutput{}, _residentInternal{}, _memoryUiSize{};
 	uint64_t _memoryRevision = UINT64_MAX, _memoryUiRevision = UINT64_MAX;
 	std::map<int, std::string> _peerReplicaStatus;

@@ -270,6 +270,7 @@ public:
     void CalibrateTransfers(BistroRender::QueueSubmission& submissions, std::chrono::steady_clock::time_point deadline);
     void ObserveTransferLayout(const Config& config, Size render, int presentOwner);
     using AtmospherePayloads = std::array<std::array<uint64_t, 2>, size_t(GDX12LegacyQuality::High)>;
+    bool ShouldObserveTransferScene(const Trial& trial) const;
     void ObserveTransferScene(unsigned lights, uint64_t waterPayload,
         const std::array<std::array<bool, 2>, 2>& transparency,
         const std::array<std::array<bool, 2>, 2>& invariantTransparency,
@@ -304,10 +305,10 @@ public:
     ConsoleVariablePatch Patch(const Config& config) const;
     ConsoleVariablePatch ControlledSettings() const { return Patch(_high); }
 
-    bool LowFirst() const { return _profile == Performance && !RemotePhase() && !Upscaled(); }
+    bool LocalNativePerformance() const { return _profile == Performance && _phase == SearchPhase::LocalNative; }
     bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
-    Trial Calibration(const std::function<std::string(const ConsoleVariablePatch&)>& check = {});
+    Trial InitialTrial(const std::function<std::string(const ConsoleVariablePatch&)>& check = {});
     bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal, bool reuseControl = true);
     const Result* ModeLeader(bool upscaled) const;
     void BeginExtraPlacement(BistroBenchmarkData::RunJournal& journal);
@@ -363,7 +364,7 @@ private:
         std::vector<Config> Alternatives;
     };
 
-    enum class PerformanceStage { Lower, Remove, RemovalResults, Raise, Refine, High, Reduce,
+    enum class PerformanceStage { Medium, Lower, Remove, RemovalResults, RecoverMedium, Raise, Refine, High, Reduce,
         ReductionResults, NeighborHigh, Improve, ImprovementResults, Done };
 
     struct PerformanceProgress
@@ -375,9 +376,10 @@ private:
             size_t SourceTrial;
             std::int64_t SourcePass;
         };
-        PerformanceStage Stage = PerformanceStage::Lower;
+        PerformanceStage Stage = PerformanceStage::Medium;
+        PerformanceStage AfterResolution = PerformanceStage::High;
         Config Anchor, Quality;
-        size_t RefineStep = 0;
+        size_t RefineStep = 0, NextMediumTechnique = 0;
         double RemainingDeficit = 0;
         bool ConfirmingHigh = false;
         bool DeepReduction = false;
@@ -536,7 +538,7 @@ private:
     std::string _windAlgorithm;
     int _launchParticleCount = -1;
     unsigned _launchParticleBudget = 0;
-    Config _high, _minimum;
+    Config _high, _medium, _minimum;
     PerformanceProgress _performance;
     QualityProgress _quality;
     std::optional<Result> _calibration;
@@ -579,6 +581,7 @@ private:
         double MBps;
     };
     struct TransferTraffic;
+    void FinishTransferScene(const Trial& trial, const Result& result);
     TransferTraffic DescribeTraffic(const Config& config, Size render, std::optional<int> present) const;
     std::map<TransferPath, std::vector<TransferSample>> _transferPaths;
     std::map<std::pair<TransferPath, JointPacket>, TransferSample> _nativeTransferPaths;
@@ -592,6 +595,13 @@ private:
     const IConsoleVariable* _transferAsyncQueues = nullptr;
     bool _calibratedAsyncQueues = false;
     Size _customCloudPicture{};
+    struct TransferSceneSource
+    {
+        size_t TrialId;
+        int Provider, Preset, SunResolution;
+        Size Render;
+    };
+    std::optional<TransferSceneSource> _transferSceneSource;
     std::optional<unsigned> _minTransferLights;
     std::optional<uint64_t> _minWaterPayload;
     size_t _transferSceneFrames = 0;

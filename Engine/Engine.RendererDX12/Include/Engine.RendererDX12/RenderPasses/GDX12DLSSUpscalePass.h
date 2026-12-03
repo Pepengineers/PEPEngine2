@@ -1,6 +1,7 @@
 #pragma once
 #include "Engine.RendererDX12/RenderPasses/GDX12RenderPass.h"
 #include <ngx/nvsdk_ngx_defs.h>
+#include <utility>
 
 class GDX12DLSSUpscalePass final : public GDX12RenderPass
 {
@@ -10,6 +11,7 @@ public:
 
     void Setup(GDX12DeviceResources* resources, RenderPipelineCommonData* common) override;
     void QueryRenderTargetResolution() override;
+    std::pair<UINT, UINT> OptimalGrid(GDX12Device& device, UINT width, UINT height);
     void Initialize() override;
     void Resize() override;
     void Execute(GDX12CommandList* commands) override;
@@ -19,6 +21,7 @@ private:
     friend class GDX12StreamlineSDK;
     static void ShutdownStreamlineDevice(ID3D12Device* device);
 
+    void AcquireCapabilities(GDX12Device& device);
     void CreateFeature();
     void ReleaseFeature();
     void ReleaseNGX();

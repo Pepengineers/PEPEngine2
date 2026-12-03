@@ -139,6 +139,8 @@ public:
     UINT WindowHeight = 0;
     UINT DownscaledWidth = 0;
     UINT DownscaledHeight = 0;
+    // A rejected benchmark SDK trial may only allocate the render grid admitted for that trial.
+    UINT FallbackGridLimitWidth = 0, FallbackGridLimitHeight = 0;
     GDX12RenderPass* Upscaler = nullptr;
     sl::FrameToken* StreamlineFrame = nullptr;
     bool ResetUpscalerHistory = true;
