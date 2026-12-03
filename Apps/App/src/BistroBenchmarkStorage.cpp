@@ -549,7 +549,7 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
     Statement trials(db, R"sql(
         SELECT trial_id,name,value FROM trial_field WHERE run_id=? AND (name IN (
             'Scope','Source','SourceTrial','ReconstructionFallback','ReconstructionComparison','RequestedPostDevice','EffectivePostDevice',
-            'EffectivePresentDevice','PlacementPriority','MatchedTransfer','FullRouteCredit','MeanLocalShadowTexels','OverTargetPct',
+            'EffectivePresentDevice','PlacementPriority','MatchedTransfer','FullRouteCredit','MeanLocalShadowTexels','ParticlePopulation','OverTargetPct',
             'ComparisonRole','ComparisonEligibility','RequestedImageMode','Render.Display.ImageMode',
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',

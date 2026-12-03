@@ -6,13 +6,9 @@
 
 std::string BistroBenchmark::RequestedWindowKey(const Window& window) const
 {
-    const auto& settings = _trial.Settings;
     std::ostringstream key;
-    key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ' <<
-        settings.Provider << ' ' << settings.Preset << ' ' << int(settings.ProbeFrequency) << ' ' <<
-        settings.ProbeCapture << ' ' << settings.ProbeDelivery << ' ' << settings.RemoteAOFilter;
-    for (auto level : settings.Levels) key << ' ' << int(level);
-    for (size_t i = 0; i < settings.Owners.size(); ++i) key << ' ' << settings.Owners[i] << '/' << settings.Sync[i];
+    key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ';
+    _trial.Settings.WriteCacheKey(key);
     return key.str();
 }
 

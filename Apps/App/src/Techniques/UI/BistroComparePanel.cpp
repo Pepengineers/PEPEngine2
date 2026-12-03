@@ -2048,6 +2048,8 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
         {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
     };
+    if (!Value(Single.Fields, "ParticlePopulation").empty() || !Value(Multi.Fields, "ParticlePopulation").empty())
+        rows.push_back({"Particle population", Value(Single.Fields, "ParticlePopulation"), Value(Multi.Fields, "ParticlePopulation")});
     if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
     {
         char label[64];
@@ -2330,6 +2332,8 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Transf
             rows.emplace_back(key.substr(prefix.size()), value);
     for (const auto* key : {"BudgetSource", "PlacementPriority", "MatchedTransfer", "MeanLocalShadowTexels"})
         if (const auto& value = Value(fields, key); !value.empty()) rows.emplace_back("", value);
+    if (const auto& population = Value(fields, "ParticlePopulation"); !population.empty())
+        rows.emplace_back("Particle population", population);
     if (const auto& fps = Value(fields, "FPS"); !fps.empty())
         rows.emplace_back("", fps + " FPS  /  p95 " + Value(fields, "P95ms") + " ms");
     return rows;

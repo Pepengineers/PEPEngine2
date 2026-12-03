@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <iosfwd>
 #include <map>
 #include <optional>
 #include <set>
@@ -143,7 +144,7 @@ const char* ReasonText(TrialFailure reason);
 enum class TrialPurpose { Calibration, Probe, FullRoute, SdkAvailability, Reference, ChallengerProbe, ChallengerFullRoute };
 const char* PurposeName(TrialPurpose purpose);
 
-enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed, NativeAA, RetainQuality, RaiseQuality };
+enum class CandidateClass { Default, Scheduled, Priority, MeasuredRefinement, Mixed, NativeAA, RaiseQuality };
 const char* CandidateClassName(CandidateClass candidate);
 
 struct Config
@@ -157,12 +158,14 @@ struct Config
     Frequency ProbeFrequency = Frequency::Low;
     int ProbeCapture = 1, ProbeDelivery = 0;
     bool RemoteAOFilter = false;
+    unsigned ParticleCount = 0; // Zero preserves the launch Count and CountScale.
+    void WriteCacheKey(std::ostream& key) const;
 
     bool operator<(const Config& rhs) const
     {
-        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter) <
+        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter, ParticleCount) <
             std::tie(rhs.Provider, rhs.Preset, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
-                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter);
+                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.ParticleCount);
     }
     bool operator==(const Config& rhs) const
     {
@@ -305,7 +308,8 @@ public:
     bool HighFirst() const { return _profile == Quality && !RemotePhase() && !Upscaled(); }
 
     Trial Calibration(const std::function<std::string(const ConsoleVariablePatch&)>& check = {});
-    bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal);
+    bool BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJournal& journal, bool reuseControl = true);
+    const Result* ModeLeader(bool upscaled) const;
     void BeginExtraPlacement(BistroBenchmarkData::RunJournal& journal);
     bool ExtraPlacementActive() const { return _extraPlacement; }
     bool CanContinueWithExtra(const Config& config) const;
@@ -386,9 +390,6 @@ private:
     void ClearProbeState();
     void SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool postOnly = false);
     void PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal);
-    std::optional<Config> AtNativeLevels(const Config& config, const Config& native) const;
-    void ScheduleSingleQualityReductions(const Trial& rejected, const Result& measured);
-    void RecoverUpscaledPlacement(const Trial& trial, const Result& result, TrialFailure rejection);
     std::optional<Trial> ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     std::optional<Trial> ProbeInheritedChallenger(bool canCompare, const Result*& best);
@@ -403,7 +404,9 @@ private:
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
+    bool PreservesPlacementQuality(const Config& config) const;
     bool EligiblePlacement(const Result& result) const;
+    void SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial);
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
     struct TransferObservation
     {
@@ -423,11 +426,9 @@ private:
     };
     StageSelection SelectStage() const;
     const Result* MatchingControl(const Result& full) const;
-    const Result* ModeLeader(bool upscaled) const;
     const ImageSteps& Steps(int owner) const;
     std::optional<std::pair<int, int>> ExtraPostMode(int owner) const;
     bool ApplyLockedImage(Config& config) const;
-    bool CanCompeteWithQualityAnchor(const Result& parent, const Config& config) const;
     bool SupportsImage(const Config& config) const;
     bool FullRouteCovered(const Result& result) const;
     size_t StepCount(int owner) const { return Upscaled() ? Steps(owner).size() : 1; }
@@ -447,7 +448,7 @@ private:
     const Result* QualityShort(const Config& settings, const Result* route = nullptr, size_t trialId = 0) const;
     const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
     void QueueQualityAlternative(Config settings, const std::string& source);
-    bool HasQueuedProbes() const { return _nextMemoryProbe || SingleTransfersPending() || !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
+    bool HasQueuedProbes() const { return SingleTransfersPending() || !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
     void EstimateTransfers(Trial& trial);
     void EstimateTransfers(Trial& trial, bool asyncQueues);
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
@@ -471,14 +472,16 @@ private:
     Trial Make(const Config& config, std::string source, bool full);
 
     void Schedule(Config config, const std::string& source, bool priority = false, std::int64_t sourcePass = 0,
-        size_t sourceTrial = 0, bool singleTransfer = false);
+        size_t sourceTrial = 0, bool singleTransfer = false, bool postComparison = false);
     void ScheduleReflectionVariants(const Config& config, const std::string& source, bool priority = false);
     void ScheduleMeasured(Config config, std::string source, const Result& parent, CandidateClass kind);
+    void ScheduleParticleCountIncrease(const Result& result);
     void CombinePlacements(const Result& result);
     static double MeanFrameMs(const Result& result) { return 1000. / result.Fps; }
 
     void ExpandPolicies(size_t trialId, const Result& result);
-    void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal);
+    void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal, bool qualityIncrease = false);
+    void ImprovePlacementQuality(const Result& result, bool qualityIncrease);
 
     bool HasQualityScale(size_t i) const;
     bool PerformanceScale(size_t i) const;
@@ -501,6 +504,7 @@ private:
     const Technique* _techniques;
     bool _remote = false, _aoDepthNormals = false;
     unsigned _probeIndex = 0;
+    size_t _qualityUpgradeParent = 0;
     size_t _nextId = 0;
     bool _allowUpscalers = false;
     Size _output{};
@@ -530,6 +534,8 @@ private:
     std::optional<ImageComparison> _comparison;
     size_t _nextComparison = 0;
     std::string _windAlgorithm;
+    int _launchParticleCount = -1;
+    unsigned _launchParticleBudget = 0;
     Config _high, _minimum;
     PerformanceProgress _performance;
     QualityProgress _quality;
@@ -551,9 +557,6 @@ private:
     size_t _nextPlacementImagePeer = 0;
     std::optional<Config> _inheritedLayout;
     std::optional<Result> _inheritedImageReference;
-    std::optional<Trial> _nextMemoryProbe;
-    std::optional<std::pair<size_t, Config>> _retryAfterNativeLevels;
-    std::map<Config, bool> _retriedFromSingleReduction;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
@@ -618,7 +621,6 @@ private:
     {
         double ParentFrameMs;
         Trial Probe;
-        unsigned MissingLevels = 0;
     };
     std::map<Config, MeasuredProposal> _proposals;
     std::set<Config> _dispatched;

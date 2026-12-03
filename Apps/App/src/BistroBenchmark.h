@@ -308,6 +308,8 @@ private:
     void ClosePlacementPhase();
     void AdvancePlacementPhase();
     void BeginPlacementStage();
+    bool GroupPlacementByImage() const;
+    bool IsLivePlacementLeader(bool upscaled) const;
     std::string PlacementPhasePrefix(size_t stage) const;
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
@@ -435,6 +437,8 @@ private:
     size_t _placementStage = 0;
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     double _remoteModeBudget = 0, _remoteBudget = 0;
+    double _localNativeSpent = 0;
+    std::optional<BistroPlacement::Config> _livePlacement;
     double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
     double _nativeStageExtraBudget = 0;
     double _comparisonBudgetPerGpu = 0, _maxProbeSeconds = 0;

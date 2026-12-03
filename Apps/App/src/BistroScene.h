@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BistroProps.h"
+#include "BistroParticleBudget.h"
 #include "BistroArch.h"
 #include "Techniques/Water/BistroWaterLayout.h"
 #include "Techniques/Linden/LindenMesh.h"
@@ -12,13 +13,6 @@
 
 namespace BistroParticles
 {
-inline AutoConsoleVariable<int> Count(L"Render.Particles.Count", -1,
-                                      L"Total live Bistro particles: -1 uses CountScale, 0 disables, maximum 4194304",
-                                      EConsoleVariableFlags::Default,
-                                      [](int value) { return value >= -1 && value <= 4194304; });
-inline AutoConsoleVariable<double> CountScale(
-    L"Render.Particles.CountScale", 2.0, L"Multiply authored Bistro particle counts; <=0 uses 1, maximum 4194304/250000",
-    EConsoleVariableFlags::Default, [](double value) { return value <= 4194304.0 / 250000; });
 inline AutoConsoleVariable<UINT> EdgeSamples(L"Render.Particles.EdgeSamples", 1,
                                              L"Texture samples per particle sprite, 1..4",
                                              EConsoleVariableFlags::Default,
@@ -45,17 +39,6 @@ inline DebugConsoleVariable<float> VolumeHalfExtentZ(L"Render.Particles.Volume.H
                                                     L"Particle box half-size Z in emitter-local cm, 0.01..1000000",
                                                     EConsoleVariableFlags::Default,
                                                     [](float value) { return value >= 0.01f && value <= 1000000; });
-
-inline UINT GetBudget()
-{
-	const int count = Count.GetValue();
-	if (count >= 0)
-	{
-		return static_cast<UINT>(count);
-	}
-	const double scale = CountScale.GetValue();
-	return static_cast<UINT>(std::round(250000 * (scale > 0 ? scale : 1)));
-}
 
 struct EffectComponent : ComponentTag
 {

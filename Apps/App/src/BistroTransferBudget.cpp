@@ -581,6 +581,11 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         }
         else if (role == Particles && enabled(TechniqueId::Particles))
         {
+            if (config.ParticleCount)
+            {
+                unknown("particle transfer at the increased population has not been calibrated");
+                continue;
+            }
             const bool remoteWboit = config.Owners[Wboit] >= 0;
             const bool mayOwn = remoteWboit && (!_transferSceneFrames || _wboitMayOwnParticles);
             const bool alwaysOwn = remoteWboit && _transferSceneFrames && _wboitAlwaysOwnsParticles;
@@ -866,6 +871,7 @@ void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
         baseline.ProbeFrequency = config.ProbeFrequency;
         baseline.ProbeCapture = config.ProbeCapture;
         baseline.ProbeDelivery = config.ProbeDelivery;
+        baseline.ParticleCount = config.ParticleCount;
         baseline = Canonical(std::move(baseline));
     }
     const auto anchorPresent = baseline.Owners[Post] == _transferAnchor->Settings.Owners[Post] &&

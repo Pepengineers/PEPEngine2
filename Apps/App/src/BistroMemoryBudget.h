@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BistroProbeSettings.h"
+#include "BistroParticleBudget.h"
 #include "Techniques/CloudPictureQuality.h"
 #include "Techniques/Grass/GDX12GrassWind.h"
 #include "Techniques/SceneEnvironment.h"
@@ -611,8 +612,11 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
     if (particles && (primary || owns(particleOwner)))
     {
         const int authored = v.Int(L"Render.Particles.Count", -1);
-        const double scale = v.Float(L"Render.Particles.CountScale", 2.f);
-        const Bytes count = authored < 0 ? Bytes(std::round(250000 * (scale > 0 ? scale : 1))) : Bytes(authored);
+        double scale = BistroParticles::CountScale.GetValue();
+        const auto scaleOverride = v.Override(BistroParticles::CountScale.GetName());
+        if (!scaleOverride.empty() && BistroParticles::CountScale.IsValidString(scaleOverride))
+            ConsoleVariableDetail::ParseValue(scaleOverride, scale);
+        const Bytes count = BistroParticles::GetBudget(authored, scale);
         const bool draw = v.Int(L"Render.Particles.DrawEnabled") != 0;
         const Bytes memory = count * ((owns(particleOwner) ? 84 : 0) + (draw ? frames * 32 : 0));
         add(Resource::Particles, memory, {count, frames, draw, OwnerKey(particleOwner)});
