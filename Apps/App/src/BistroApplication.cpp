@@ -244,15 +244,7 @@ class BistroApplication final : public App
 			return error;
 		});
 		_benchmark.SetMemoryCheck([this](const auto& patch) {
-			const auto grid = _benchmark.PerformanceSearch() ? PredictSdkGrid(_memoryOutput, patch) : BistroMemory::Size{};
-			const auto reason = CheckMemory(_memoryOutput, patch, grid);
-			if (reason.empty())
-			{
-				auto* common = Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData();
-				common->FallbackGridLimitWidth = grid.first;
-				common->FallbackGridLimitHeight = grid.second;
-			}
-			return reason;
+			return _benchmark.PlacementSearch() ? CheckBenchmarkMemory(patch) : CheckMemory(_memoryOutput, patch);
 		});
 		Engine::UI::SetDebugReconstructionStatusVisible(false);
 #if !defined(_DEBUG) && !defined(DEBUG)
@@ -413,7 +405,18 @@ class BistroApplication final : public App
 			return;
 		}
 		const auto framesBefore = _bistroPipeline->PresentedFrames();
+		const auto submissionsBefore = render->GetFrameSubmissionId();
 		App::Render(timer);
+		const auto materialRevision = render->ImportedMaterialRevision();
+		if (render->GetFrameSubmissionId() != submissionsBefore &&
+		    (!_map->MaterialMemory || _map->MaterialMemory->Revision != materialRevision))
+		{
+			// The submitted frame includes lazily imported materials such as skeletal meshes.
+			_map->MaterialMemory = MapScene::LoadedMaterials{
+				render->ImportedMaterialBytes(_loadedMaterialLimit), materialRevision};
+			_memoryRevision = UINT64_MAX;
+			_memoryUiResults.clear();
+		}
 		if (_bistroPipeline->PresentedFrames() != framesBefore &&
 		    (_memoryRevision != IConsoleVariable::ValueRevision() || _memoryOutput != _residentOutput))
 			RememberResidentMemory(*render);
@@ -612,8 +615,7 @@ class BistroApplication final : public App
 #endif
 		Engine::UI::HideSettings();
 		auto render = Locator.GetModule<RenderModule>();
-		render->GetRenderPipelineCommonData()->FallbackGridLimitWidth = 0;
-		render->GetRenderPipelineCommonData()->FallbackGridLimitHeight = 0;
+		render->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = {};
 		_sdkGrids.clear();
 		render->BeginSettingsRendering();
 		Locator.GetModule<SceneManagerModule>()->Uninitialize();
@@ -721,7 +723,7 @@ class BistroApplication final : public App
 		{
 			if (!LoadWithProgress(L"Reading scene sizes", [&] {
 				if (const auto assets = WorldLoader::PrepareObjSceneFootprint(directory, false))
-					_memoryScene = DescribeMemoryScene(*assets, false);
+					_memoryScene = DescribeMemoryScene(map, *assets, false);
 			}))
 				_autoBenchmarkPending = false;
 		}
@@ -743,7 +745,7 @@ class BistroApplication final : public App
 		return size == _residentOutput && reconstruction == _residentReconstruction ? _residentInternal : BistroPlacement::Size{};
 	}
 
-	BistroMemory::Size PredictSdkGrid(BistroMemory::Size output, const ConsoleVariablePatch& patch)
+	RenderPipelineCommonData::ReconstructionGridAdmission PredictSdkGrid(BistroMemory::Size output, const ConsoleVariablePatch& patch)
 	{
 		const auto console = Locator.GetModule<ConsoleModule>();
 		const BistroMemory::Detail::Settings settings{*console, patch};
@@ -761,25 +763,35 @@ class BistroApplication final : public App
 			return _sdkGrids.emplace(key, grid).first->second;
 		};
 		auto grid = query(owner);
-		if (!grid.first || !grid.second) return output;
-		if (owner)
+		if (!grid.first || !grid.second) grid = output;
+		else if (owner)
 		{
 			// A rejected remote Post can switch back to a differently sized primary SDK context.
 			const auto local = query(0);
-			grid.first = (std::max)(grid.first, local.first);
-			grid.second = (std::max)(grid.second, local.second);
+			if (!local.first || !local.second) grid = output;
+			else grid = {(std::max)(grid.first, local.first), (std::max)(grid.second, local.second)};
 		}
-		return grid;
+		return {output, grid, provider, quality, &submit.Device(0), &submit.Device(owner)};
+	}
+
+	std::string CheckBenchmarkMemory(const ConsoleVariablePatch& patch)
+	{
+		const auto admission = PredictSdkGrid(_memoryOutput, patch);
+		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid);
+		if (reason.empty())
+			Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = admission;
+		return reason;
 	}
 
 	BistroMemory::Scene LiveMemoryScene()
 	{
 		auto result = _memoryScene;
-		{
-			const auto [vertex, index] = Locator.GetModule<RenderModule>()->SceneGeometrySizes();
-			result.VertexBytes = (std::max)(result.VertexBytes, vertex);
-			result.IndexBytes = (std::max)(result.IndexBytes, index);
-		}
+		const auto render = Locator.GetModule<RenderModule>();
+		const auto [vertex, index] = render->SceneGeometrySizes();
+		result.VertexBytes = (std::max)(result.VertexBytes, vertex);
+		result.IndexBytes = (std::max)(result.IndexBytes, index);
+		if (_map && _map->MaterialMemory && _map->MaterialMemory->Revision == render->ImportedMaterialRevision())
+			result.LoadedMaterialBytes = _map->MaterialMemory->Bytes;
 		return result;
 	}
 
@@ -876,7 +888,13 @@ class BistroApplication final : public App
 		auto& geometry = resident.Allocations[size_t(BistroMemory::Resource::Geometry)];
 		geometry.Size = (std::min)(geometry.Size, render->SceneGeometryAllocatedBytes());
 		auto& material = resident.Allocations[size_t(BistroMemory::Resource::Textures)];
-		if (!material.Shape.empty())
+		if (_map && _map->MaterialMemory)
+		{
+			if (_map->MaterialMemory->Revision == render->ImportedMaterialRevision())
+				material = required.Allocations[size_t(BistroMemory::Resource::Textures)];
+			else material = {};
+		}
+		else if (!material.Shape.empty())
 			material.Size = (std::min)(material.Size, render->ImportedMaterialBytes(UINT(material.Shape.front())));
 		ReadAllocatedShadows(resident, 0);
 		auto& sun = resident.Allocations[size_t(BistroMemory::Resource::Sun)];
@@ -954,16 +972,18 @@ class BistroApplication final : public App
 		return _memoryUiResults.try_emplace(patch, CheckMemory(size, patch)).first->second;
 	}
 
-	BistroMemory::Scene DescribeMemoryScene(const WorldLoader::ObjAssetFootprint& assets, bool loadCharacters)
+	BistroMemory::Scene DescribeMemoryScene(const BistroRun::Map& map, const WorldLoader::ObjAssetFootprint& assets, bool loadCharacters)
 	{
 		const auto actors = BistroCharacters::DescribeGeometry(loadCharacters);
+		const auto revision = _memoryScene.Revision + (_memoryScenePath != map.Scene);
+		_memoryScenePath = map.Scene;
 		return {assets.VertexBytes + actors.SourceVertices + actors.PosedVertices, assets.IndexBytes + actors.Indices,
-		    assets.Textures, 0, actors.PosedVertices};
+		    assets.Textures, revision, actors.PosedVertices};
 	}
 
 	void PrepareMapQuality(const BistroRun::Map& map, const WorldLoader::ObjAssetFootprint& assets)
 	{
-		_memoryScene = DescribeMemoryScene(assets, true);
+		_memoryScene = DescribeMemoryScene(map, assets, true);
 		_memoryUiResults.clear();
 		const auto* launch = _benchmark.PendingLaunch();
 		const bool automatic = launch && launch->Kind != BistroRun::Mode::Manual;
@@ -1120,8 +1140,10 @@ class BistroApplication final : public App
 		const ConsoleVariablePatch sceneSettings{{std::wstring(RenderModule::MaterialMaxDimension.GetName()), std::to_string(_loadedMaterialLimit)}};
 		_memoryResident = BistroMemory::Demand(*console, *render.GetPrimaryDevice(), _memoryOutput, LiveMemoryScene(), sceneSettings, internal);
 		const auto& reconstruction = render.GetReconstructionStatus();
-		_residentInternal = common->FallbackGridLimitWidth && !reconstruction.FallbackReason.empty() ? BistroMemory::Size{} : internal;
-		if (common->FallbackGridLimitWidth && reconstruction.FallbackReason.empty() &&
+		const auto& postDevice = _bistroPipeline->BenchmarkSubmissions().Device(_bistroPipeline->BenchmarkPostDevice());
+		const bool admitted = common->AdmittedReconstructionGrid.AppliesTo(_memoryOutput, reconstruction.Requested, &postDevice);
+		_residentInternal = admitted && !reconstruction.FallbackReason.empty() ? BistroMemory::Size{} : internal;
+		if (admitted && reconstruction.FallbackReason.empty() &&
 		    reconstruction.Effective == reconstruction.Requested.Provider && internal.first && internal.second)
 			_sdkGrids[{_memoryOutput, _bistroPipeline->BenchmarkPostDevice(), reconstruction.Effective,
 			    reconstruction.Requested.Quality}] = internal;
@@ -1200,6 +1222,8 @@ class BistroApplication final : public App
 	double _sunCyclePhase = 0;
 	struct MapScene
 	{
+		struct LoadedMaterials { uint64_t Bytes, Revision; };
+		std::optional<LoadedMaterials> MaterialMemory;
 		BistroGrass::Scene Grass;
 		BistroCharacters::Scene Characters{20261122};
 		BistroWater::Scene Water;
@@ -1209,6 +1233,7 @@ class BistroApplication final : public App
 	std::unique_ptr<MapScene> _map;
 	BistroBenchmark _benchmark;
 	BistroMemory::Scene _memoryScene;
+	std::string _memoryScenePath;
 	std::optional<BistroMemory::Footprint> _memoryResident;
 	bool _memoryPreviewAttempted = false;
 	UINT _loadedMaterialLimit = 0;

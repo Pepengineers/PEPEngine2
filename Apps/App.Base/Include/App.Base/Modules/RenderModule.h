@@ -86,6 +86,7 @@ public:
     std::pair<uint64_t, uint64_t> SceneGeometrySizes() const;
     uint64_t SceneGeometryAllocatedBytes() const;
     uint64_t ImportedMaterialBytes(UINT mipLimit) const;
+    uint64_t ImportedMaterialRevision() const { return _importedMaterialRevision; }
     void DrainFrameWork();
     void ResetWorldHistory();
     std::pair<size_t, size_t> GetWorldProbeReadiness() const { return _pipeline->GetWorldProbeReadiness(); }
@@ -315,6 +316,7 @@ private:
     decltype(GpuOwners::PrimaryTimer)& _primaryGPUTimer = _gpu->PrimaryTimer;
     decltype(GpuOwners::Primary)& _primaryResources = _gpu->Primary;
     decltype(GpuOwners::Textures)& _textures = _gpu->Textures;
+    uint64_t _importedMaterialRevision = 0;
     bool _materialTextureBatchDrained = false;
     decltype(GpuOwners::Materials)& _materials = _gpu->Materials;
     decltype(GpuOwners::Uploads)& _textureUploadResources = _gpu->Uploads;

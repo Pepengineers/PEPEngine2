@@ -12,6 +12,7 @@
 #include "Engine.RendererDX12/GDX12Descriptor.h"
 #include "Engine.RendererDX12/IRenderPassLink.h"
 #include "Engine.RendererDX12/GDX12ResourceAccess.h"
+#include "Engine.RendererDX12/GDX12Reconstruction.h"
 
 class GameTimer;
 class JobSystem;
@@ -139,8 +140,20 @@ public:
     UINT WindowHeight = 0;
     UINT DownscaledWidth = 0;
     UINT DownscaledHeight = 0;
-    // A rejected benchmark SDK trial may only allocate the render grid admitted for that trial.
-    UINT FallbackGridLimitWidth = 0, FallbackGridLimitHeight = 0;
+    struct ReconstructionGridAdmission
+    {
+        std::pair<UINT, UINT> Output{}, Grid{};
+        GDX12UpscalerProvider Provider{};
+        GDX12UpscalerQuality Quality{};
+        const GDX12Device* Primary = nullptr;
+        const GDX12Device* Post = nullptr;
+
+        bool AppliesTo(std::pair<UINT, UINT> output, const GDX12ReconstructionSettings& request, const GDX12Device* device) const
+        {
+            return Grid.first && Grid.second && Output == output && Provider == request.Provider && Quality == request.Quality &&
+                (device == Primary || device == Post);
+        }
+    } AdmittedReconstructionGrid;
     GDX12RenderPass* Upscaler = nullptr;
     sl::FrameToken* StreamlineFrame = nullptr;
     bool ResetUpscalerHistory = true;

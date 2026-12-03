@@ -187,9 +187,9 @@ public:
         _memoryCheck = std::move(check);
     }
     const BistroRun::Launch* PendingLaunch() const { return !_active && _action != Action::None ? &_launch : nullptr; }
-    bool PerformanceSearch() const
+    bool PlacementSearch() const
     {
-        return _active && _stage == Stage::Placement && !_manualPlacement && _placementProfile == BistroPlacement::Performance;
+        return _active && _stage == Stage::Placement && !_manualPlacement;
     }
     double HudRemainingSeconds() const;
     std::optional<double> HudPhaseRemainingSeconds() const;

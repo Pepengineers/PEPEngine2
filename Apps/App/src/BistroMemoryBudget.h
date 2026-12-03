@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <optional>
 
 namespace BistroMemory
 {
@@ -39,6 +40,7 @@ struct Scene
     // Use a new revision for a scene whose source resources changed without changing their size.
     uint64_t Revision = 0;
     Bytes PosedVertexBytes = 0;
+    std::optional<Bytes> LoadedMaterialBytes;
 };
 
 constexpr Bytes Add(Bytes a, Bytes b) { return b > Unknown - a ? Unknown : a + b; }
@@ -296,22 +298,26 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
         const Bytes index = buffer(scene.IndexBytes);
         add(Resource::Geometry, Add(vertex, index), {scene.VertexBytes, scene.IndexBytes, scene.Revision}, true);
         const UINT maxMip = value(L"Render.Textures.MaterialMaxDimension");
-        Bytes textureBytes = 0, largestUpload = 0, allUploads = 0;
-        for (auto desc : scene.Textures)
+        Bytes textureBytes = scene.LoadedMaterialBytes.value_or(0);
+        if (!scene.LoadedMaterialBytes)
         {
-            desc = Detail::MaterialTexture(desc, maxMip);
-            textureBytes = Add(textureBytes, size(desc));
-            const Bytes upload = transfer(desc);
-            allUploads = Add(allUploads, upload);
-            largestUpload = (std::max)(largestUpload, upload);
+            Bytes largestUpload = 0, allUploads = 0;
+            for (auto desc : scene.Textures)
+            {
+                desc = Detail::MaterialTexture(desc, maxMip);
+                textureBytes = Add(textureBytes, size(desc));
+                const Bytes upload = transfer(desc);
+                allUploads = Add(allUploads, upload);
+                largestUpload = (std::max)(largestUpload, upload);
+            }
+            const Bytes uploadBudget = Multiply(value(L"Loading.TransientBudgetMiB"), MiB);
+            result.TextureUpload = (std::max)(largestUpload, (std::min)(uploadBudget, allUploads));
         }
         add(Resource::Textures, textureBytes, {maxMip, scene.Revision, scene.Textures.size()}, true);
         // The final skin-output reserve copies from the still-live source VB into the larger VB.
         const auto previousVertex = buffer(scene.VertexBytes - scene.PosedVertexBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         result.PriorGeometry = (std::max)(previousVertex, index);
         result.GeometryUpload = buffer((std::max)(scene.VertexBytes, scene.IndexBytes));
-        const Bytes uploadBudget = Multiply(value(L"Loading.TransientBudgetMiB"), MiB);
-        result.TextureUpload = (std::max)(largestUpload, (std::min)(uploadBudget, allUploads));
         result.TransientBytes = uma ? (std::max)(Add(result.PriorGeometry, result.GeometryUpload), result.TextureUpload)
             : result.PriorGeometry;
 

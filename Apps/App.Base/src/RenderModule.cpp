@@ -349,6 +349,7 @@ GPUTexture* RenderModule::CreateMaterialTexture(const std::string& name, const T
             existing->second->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture, type, limit);
         existing->second->CPUSourceBytes = TextureCPUBytes(*texture);
         existing->second->MaterialMaxDimension = limit;
+        ++_importedMaterialRevision;
         updated = true;
         return existing->second.get();
     }
@@ -356,6 +357,7 @@ GPUTexture* RenderModule::CreateMaterialTexture(const std::string& name, const T
     if (result)
     {
         result->MaterialMaxDimension = limit;
+        ++_importedMaterialRevision;
         updated = true;
     }
     return result;

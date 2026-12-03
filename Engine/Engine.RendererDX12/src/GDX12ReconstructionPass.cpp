@@ -203,9 +203,9 @@ void GDX12ReconstructionPass::QueryRenderTargetResolution()
 
 void GDX12ReconstructionPass::CheckAdmittedGrid()
 {
-    const bool limited = _commonData->FallbackGridLimitWidth && _commonData->FallbackGridLimitHeight;
-    if (limited && _provider && (_commonData->DownscaledWidth > _commonData->FallbackGridLimitWidth ||
-        _commonData->DownscaledHeight > _commonData->FallbackGridLimitHeight))
+    const auto& admitted = _commonData->AdmittedReconstructionGrid;
+    const bool limited = admitted.AppliesTo({_commonData->WindowWidth, _commonData->WindowHeight}, _status.Requested, _resources->Device);
+    if (limited && _provider && (_commonData->DownscaledWidth > admitted.Grid.first || _commonData->DownscaledHeight > admitted.Grid.second))
     {
         _provider->ClearDenendencies();
         _provider.reset();
@@ -224,8 +224,8 @@ void GDX12ReconstructionPass::CheckAdmittedGrid()
         _commonData->DownscaledHeight = _commonData->WindowHeight;
         if (!_status.FallbackReason.empty() && limited)
         {
-            _commonData->DownscaledWidth = (std::min)(_commonData->DownscaledWidth, _commonData->FallbackGridLimitWidth);
-            _commonData->DownscaledHeight = (std::min)(_commonData->DownscaledHeight, _commonData->FallbackGridLimitHeight);
+            _commonData->DownscaledWidth = (std::min)(_commonData->DownscaledWidth, admitted.Grid.first);
+            _commonData->DownscaledHeight = (std::min)(_commonData->DownscaledHeight, admitted.Grid.second);
         }
     }
 }
