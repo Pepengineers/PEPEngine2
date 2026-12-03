@@ -380,6 +380,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
 {
     _phase = phase;
     _stagePeer = peer;
+    _fullMemorySkipsAtStageStart = _fullMemorySkips[Upscaled()];
     _extraPlacement = false;
     _tuningImage = false;
     _comparison.reset();
@@ -390,6 +391,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _retryControl = false;
     _controlSkippedBeforeMeasurement = false;
     _stageFinalIssued = false;
+    _hotFullTrial = 0;
     _saturatedProbes = _otherStageProbes = 0;
     _pendingRecheck = {};
     _completedRecheckControl.reset();
@@ -1439,6 +1441,22 @@ Trial Search::Confirm(const Result& result)
     return trial;
 }
 
+std::optional<Trial> Search::ConfirmHotPlacement(size_t sourceTrial, bool continueSearch)
+{
+    if (_profile != Quality || !RemoteUpscaled() || !_stageAnchor || _stageFinalIssued || _hotFullTrial) return {};
+    const auto* sample = PlacementSample(sourceTrial);
+    if (!sample || !sample->Valid || sample->Reused || !sample->PassId || !sample->CommonPlacementsConsumed ||
+        !EligiblePlacement(*sample) || FullRouteCovered(*sample) || !WinsAtAnchorQuality(*sample)) return {};
+    if (_extraPlacement && (!CanContinueWithExtra(sample->ConfirmationSettings) ||
+        sample->PresentOwner != ExtraPresentOwner(sample->ConfirmationSettings))) return {};
+
+    auto full = Confirm(*sample);
+    full.Source = "confirm winning placement while active / trial " + std::to_string(sourceTrial);
+    _hotFullTrial = full.Id;
+    _stageFinalIssued = !continueSearch;
+    return full;
+}
+
 void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
     bool placementExtra)
 {
@@ -1528,9 +1546,12 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     }
     if (trial.Full)
     {
+        if (RemotePhase() && rejection == TrialFailure::MemoryBudget && !result.PassId)
+            ++_fullMemorySkips[Upscaled()];
         if (SingleStageConfirmation() && !result.Valid && !result.PassId && trial.ExpectedPresentOwner && trial.ExpectedRender.first)
         {
             _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender, *trial.ExpectedPresentOwner});
+            if (ReservesAnotherFinal(trial) && rejection == TrialFailure::MemoryBudget) _hotFullTrial = 0;
             _stageFinalIssued = false;
             journal.TrialField(trial.Id, "ComparisonEligibility", "trying the next measured layout after the finalist was skipped");
             return;
@@ -1540,6 +1561,8 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         if (SingleStageConfirmation() && (!result.Valid || !result.Remote || !EligiblePlacement(result) || lostActivity ||
             !(trial.Settings == result.Settings)))
         {
+            if (_hotFullTrial && trial.Id == _hotFullTrial)
+                _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender, *trial.ExpectedPresentOwner});
             journal.TrialField(trial.Id, "ComparisonEligibility", "finalist did not reproduce the selected route and placement");
             return;
         }
@@ -1751,7 +1774,10 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
             }
             ReportResult(journal, prefix + "SingleGPU.", reference);
             ReportResult(journal, prefix + "MultiGPU.", remote);
-            if (!reference || !remote)
+            if (reference && !remote && _fullMemorySkips[upscaled])
+                journal.Config(prefix + "Comparison", "no confirmed MGPU full route; memory admission skipped " +
+                    std::to_string(_fullMemorySkips[upscaled]) + " full-route attempts before measurement");
+            else if (!reference || !remote)
                 journal.Config(prefix + "Comparison", !reference ?
                     "no confirmed Single GPU route in this run for this image mode" :
                     "no verified route with a consumed remote publication");
@@ -3477,23 +3503,25 @@ void Search::ExpandPolicies(size_t trialId, const Result& result)
         }
 }
 
+bool Search::WinsAtAnchorQuality(const Result& result) const
+{
+    const auto* control = MatchingControl(*_stageAnchor);
+    if (!control || result.Output != control->Output || result.Render != control->Render ||
+        result.CommonWindowFrameMs.size() != control->CommonWindowFrameMs.size()) return false;
+    auto reference = control->Settings;
+    reference.Owners = result.Settings.Owners;
+    reference.Sync = result.Settings.Sync;
+    reference.RemoteAOFilter = result.Settings.RemoteAOFilter;
+    return reference == result.Settings && ComparablePlacementWindows(result, *control, false) &&
+        std::get<0>(PlacementWindowRank(result, *control));
+}
+
 void Search::ImprovePlacementQuality(const Result& result, bool qualityIncrease)
 {
     if (!result.Valid || result.Reused || result.MixedOwners || !result.Remote || !result.CommonPlacementsConsumed ||
         GateFps(result) < TargetFps[Quality]) return;
 
-    if (!qualityIncrease)
-    {
-        const auto* control = MatchingControl(*_stageAnchor);
-        if (!control || result.Output != control->Output || result.Render != control->Render ||
-            result.CommonWindowFrameMs.size() != control->CommonWindowFrameMs.size()) return;
-        auto reference = control->Settings;
-        reference.Owners = result.Settings.Owners;
-        reference.Sync = result.Settings.Sync;
-        reference.RemoteAOFilter = result.Settings.RemoteAOFilter;
-        if (!(reference == result.Settings) || !ComparablePlacementWindows(result, *control, false) ||
-            !std::get<0>(PlacementWindowRank(result, *control))) return;
-    }
+    if (!qualityIncrease && !WinsAtAnchorQuality(result)) return;
 
     const auto* previous = PlacementSample(_qualityUpgradeParent);
     if (previous && !Better(result, *previous, false, true)) return;

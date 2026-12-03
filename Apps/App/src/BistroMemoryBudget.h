@@ -92,6 +92,7 @@ struct Estimate
 {
     Bytes Required = 0, Available = 0;
     bool Known = true;
+    Bytes DxgiBudget = 0, CurrentUsage = 0, Limit = 0, ResidentCredit = 0;
     bool Fits() const { return Known && Required != Unknown && Required <= Available; }
 
     std::string Reason() const
@@ -100,7 +101,10 @@ struct Estimate
         if (Required == Unknown) return "GPU allocation size unavailable";
         if (Fits()) return {};
         return "Estimated memory required " + std::to_string(Required / MiB + (Required % MiB != 0)) +
-            " MiB, available " + std::to_string(Available / MiB) + " MiB";
+            " MiB, available " + std::to_string(Available / MiB) + " MiB (DXGI LOCAL budget " +
+            std::to_string(DxgiBudget / MiB) + ", current usage " + std::to_string(CurrentUsage / MiB) +
+            ", limit after reserve " + std::to_string(Limit / MiB) + ", resident credit " +
+            std::to_string(ResidentCredit / MiB) + " MiB)";
     }
 };
 
@@ -225,7 +229,8 @@ inline Estimate Capacity(GDX12Device& device, Bytes required, Bytes credit)
         const auto dedicated = device.GetDeviceFeatures().DedicatedVideoMemory;
         if (dedicated) budget = (std::min)(budget, Bytes(dedicated));
     }
-    return {required, Headroom(budget, info.CurrentUsage, credit), true};
+    return {required, Headroom(budget, info.CurrentUsage, credit), true, info.Budget, info.CurrentUsage,
+        Headroom(budget, 0), (std::min)(Bytes(info.CurrentUsage), credit)};
 }
 }
 

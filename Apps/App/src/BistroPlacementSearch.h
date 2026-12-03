@@ -320,6 +320,7 @@ public:
     bool StageWon() const;
     bool CanReuseStageControl() const;
     bool StageHasMeasuredFinal() const { return SelectStage().Transfer != nullptr; }
+    unsigned StageFullMemorySkips() const { return _fullMemorySkips[Upscaled()] - _fullMemorySkipsAtStageStart; }
     bool StageBlockedBySharedBandwidth() const
     {
         return _saturatedProbes && !_otherStageProbes && !HasQueuedProbes() && _proposals.empty();
@@ -331,6 +332,8 @@ public:
     std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
     const Result* FinalStageChallenger(bool extraOnly) const;
+    std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch);
+    bool ReservesAnotherFinal(const Trial& trial) const { return _hotFullTrial && trial.Id == _hotFullTrial && !_stageFinalIssued; }
     std::optional<Trial> NextPlacementRecheck(double available, double cost, double nextProbeCost,
         BistroBenchmarkData::RunJournal& journal);
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
@@ -484,6 +487,7 @@ private:
     void ExpandPolicies(size_t trialId, const Result& result);
     void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal, bool qualityIncrease = false);
     void ImprovePlacementQuality(const Result& result, bool qualityIncrease);
+    bool WinsAtAnchorQuality(const Result& result) const;
 
     bool HasQualityScale(size_t i) const;
     bool PerformanceScale(size_t i) const;
@@ -551,6 +555,7 @@ private:
     bool _retryControl = false;
     bool _controlSkippedBeforeMeasurement = false;
     bool _stageFinalIssued = false;
+    size_t _hotFullTrial = 0;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
     std::array<const Result*, 3> _pendingRecheck{};
     std::optional<size_t> _completedRecheckControl;
@@ -649,5 +654,7 @@ private:
     std::string _nativeFailure;
     std::array<std::optional<Result>, 2> _nearest, _detail, _nearMiss;
     std::array<unsigned, 2> _rejected{};
+    std::array<unsigned, 2> _fullMemorySkips{};
+    unsigned _fullMemorySkipsAtStageStart = 0;
 };
 }

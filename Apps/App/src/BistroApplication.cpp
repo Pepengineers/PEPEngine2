@@ -900,7 +900,7 @@ class BistroApplication final : public App
 			next.Grid.first, next.Grid.second, next.Display.first, next.Display.second,
 			before.Ssr && next.Ssr, before.Dof && next.Dof, before.MotionBlur && next.MotionBlur) : 0;
 		const auto admission = BistroMemory::Check(*device, required, resident, retainedPost);
-		if (!admission.Fits()) return admission.Reason();
+		if (!admission.Fits()) return device->GetDeviceFeatures().Name + " " + admission.Reason();
 		return CheckPeerMemory(size, patch, internal);
 	}
 

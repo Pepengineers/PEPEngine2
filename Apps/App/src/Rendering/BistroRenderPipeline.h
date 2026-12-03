@@ -102,9 +102,10 @@ class BistroRenderPipeline final : public IRenderPipeline
 	bool BenchmarkCloudsActive() const { return _environment->BenchmarkCloudsOwner() != BistroRender::Invalid; }
 	const auto& BenchmarkProbeFrame() const { return _lighting->BenchmarkProbeFrame(); }
 	void ResetBenchmarkProbeCaptures() { _lighting->ResetBenchmarkProbeCaptures(); }
-	bool RetireBenchmarkSunAtlases(UINT requestedResolution)
+	bool RetireBenchmarkSunAtlases(UINT requestedResolution, int requestedOwner, bool latest)
 	{
-		return _lighting && _executor && _lighting->RetireBenchmarkSunAtlases(*_executor, requestedResolution);
+		return _lighting && _executor && _lighting->RetireBenchmarkSunAtlases(*_executor, requestedResolution,
+		    requestedOwner < 0 ? 0 : BistroRender::Id(requestedOwner + 1), latest);
 	}
 	BistroRender::CompletionToken BenchmarkFrameFence() const { return _executor->Completions().back(); }
 	bool BenchmarkPublicationsReady() const

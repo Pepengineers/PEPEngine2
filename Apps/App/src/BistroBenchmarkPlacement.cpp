@@ -265,7 +265,8 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     {
         if (!first)
             pipeline.RetireBenchmarkSunAtlases(_placementSearch.QualityValue(BistroPlacement::SunShadowQuality,
-                _trial.Settings.Levels[BistroPlacement::SunShadowQuality]));
+                _trial.Settings.Levels[BistroPlacement::SunShadowQuality]), _trial.Settings.Owners[BistroPlacement::SunShadow],
+                _trial.Settings.Sync[BistroPlacement::SunShadow] == int(ShadowCrossSync::Latest));
         if (_trial.Comparison)
         {
             TrialField("ReconstructionComparison", std::to_string(_trial.Comparison));
@@ -1091,7 +1092,7 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         !_placementInitialProbesReady && Seconds(_placementLegStarted, now) >= PlacementProbeCost();
     // Budget the handoff from discovery to the FPS probe, or from the FPS probe to the full route.
     const double reserve = postOwnerBudget ? 0 : _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve :
-        _trial.Full ? 0 : PlacementFullReserve();
+        _trial.Full && !_placementSearch.ReservesAnotherFinal(_trial) ? 0 : PlacementFullReserve();
     if (!stalled && Seconds(now, deadline) > reserve) return false;
 
     if (!stalled && !postOwnerBudget && !_calibrating && !_trial.InspectImage && !_trial.Comparison && !_imageOwnerActive &&
@@ -1463,6 +1464,12 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
             return;
         }
         const auto remaining = Seconds(now, _phaseDeadline);
+        if (!_trial.Full && remaining >= fullCost)
+            if (auto confirmation = _placementSearch.ConfirmHotPlacement(_trial.Id, remaining >= fullCost + probeAndFull))
+            {
+                start(std::move(*confirmation));
+                return;
+            }
         const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
         const bool canUsePostReserve = _placementSearch.RemoteUpscaled() && inBase && Seconds(now, baseEnd) >= fullReserve;
         const bool canInspect = canUsePostReserve && Seconds(now, _placementDeadline) >= inspectAndMeasure;
@@ -1539,6 +1546,9 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         else if (finalNeedsExtra && _placementSearch.FinalStageChallenger(false))
             _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus",
                 "remaining budget does not allow the finalist Post and Present layout");
+        else if (const auto skipped = _placementSearch.StageFullMemorySkips())
+            _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus",
+                "memory admission skipped " + std::to_string(skipped) + " full-route attempts before measurement");
         else _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus",
             _placementSearch.StageBlockedBySharedBandwidth() ? "matching shared transport at capacity" :
             "no eligible measured finalist");

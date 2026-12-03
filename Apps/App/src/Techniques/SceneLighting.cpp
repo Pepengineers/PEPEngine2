@@ -30,6 +30,16 @@ AutoConsoleVariable<int> SunShadowSync(L"Render.Shadows.Sun.CrossSync", 1,
     L"Remote sun shadow freshness: 1 Exact, 3 Latest", EConsoleVariableFlags::Default,
     [](int mode) { return mode == 1 || mode == 3; });
 
+constexpr bool ReuseSunLane(Id laneOwner, UINT laneResolution, bool latestLane, Id owner, UINT resolution, bool latest)
+{
+	// Latest also needs an Exact producer when its first usable publication is missing.
+	return resolution && laneOwner == owner && laneResolution == resolution && (!latestLane || latest);
+}
+static_assert(!ReuseSunLane(3, 4096, false, 0, 4096, false) && !ReuseSunLane(3, 4096, true, 0, 4096, false));
+static_assert(ReuseSunLane(3, 4096, false, 3, 4096, true) && ReuseSunLane(3, 4096, true, 3, 4096, true));
+static_assert(!ReuseSunLane(3, 4096, true, 3, 4096, false) && ReuseSunLane(3, 4096, false, 3, 4096, false));
+static_assert(!ReuseSunLane(3, 4096, false, 2, 4096, true) && !ReuseSunLane(3, 4096, false, 3, 2048, true));
+
 constexpr UINT LightGridThreads = 64;
 constexpr UINT LightingTileSize = 8;
 constexpr UINT MaxDispatchGroups = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -319,26 +329,58 @@ LocalShadowTileCopy& SceneLighting::MainShadowTileCopy()
 	return *_localShadowTileCopy;
 }
 
-bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution)
+bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution, Id owner, bool latest)
 {
-	bool retired = false;
+	if (SunShadowNearCount.GetValue() >= _resources.ShadowSettings.CascadeCount) owner = 0;
+	const auto staleLane = [&](const auto& entry) {
+		const auto& lane = entry.first;
+		return !lane.Local && !ReuseSunLane(lane.Owner, entry.second->Resources.ShadowQuality.SunResolution,
+		    lane.Latest, owner, requestedResolution, latest);
+	};
+	const auto stalePublication = [&](const std::shared_ptr<ShadowPublication>& p) {
+		return p && p->Sun && (!latest || p->Owner != owner || p->SunResolution != requestedResolution);
+	};
+	const auto largeAtlas = [&](SceneSunShadows::Slot& slot) {
+		return slot.Atlas.IsInitialized() && slot.Resolution > requestedResolution;
+	};
+	const bool stale = std::any_of(_frames.begin(), _frames.end(), [&](const Frame& frame) {
+		return std::any_of(frame.ShadowOwners.begin(), frame.ShadowOwners.end(), [&](const auto& entry) {
+			return staleLane(entry) || (!entry.first.Local && std::any_of(entry.second->Publications.begin(),
+			    entry.second->Publications.end(), stalePublication));
+		}) || std::any_of(frame.ShadowReads.begin(), frame.ShadowReads.end(), stalePublication);
+	}) || std::any_of(_latestSunShadows.begin(), _latestSunShadows.end(), stalePublication);
+	if (!stale && std::none_of(_sunShadows->_slots.begin(), _sunShadows->_slots.end(), largeAtlas)) return false;
+
+	// A Latest producer may still be running after the primary frame completed.
+	primary.Submissions()->Drain();
+	++_sunPlacementEpoch;
+	_latestSunShadows = {};
+	for (auto& frame : _frames)
+	{
+		frame.ShadowReads.erase(std::remove_if(frame.ShadowReads.begin(), frame.ShadowReads.end(),
+		    [](const auto& p) { return bool(p->Sun); }), frame.ShadowReads.end());
+		frame.LatestSunAtlas.Reset();
+		frame.SunShadowOrders.fill(0);
+		frame.CrossSlotShadows &= ~2u;
+	}
 	for (size_t i = 0; i < _sunShadows->_slots.size(); ++i)
 	{
-		auto& slot = _sunShadows->_slots[i];
-		if (!slot.Atlas.IsInitialized() || slot.Resolution <= requestedResolution) continue;
-		if (!retired)
+		auto& owners = _frames[i].ShadowOwners;
+		for (auto it = owners.begin(); it != owners.end();)
 		{
-			primary.Drain();
-			++_sunPlacementEpoch;
-			_latestSunShadows = {};
-			retired = true;
+			if (staleLane(*it)) it = owners.erase(it);
+			else
+			{
+				if (!it->first.Local) it->second->Publications.clear();
+				++it;
+			}
 		}
-		_frames[i].LatestSunAtlas.Reset();
-		_frames[i].SunShadowOrders.fill(0);
-		// Keep the descriptors valid until the next frame builds the admitted (or previous) resolution.
-		_sunShadows->PrepareAtlas(slot, 0);
+		auto& slot = _sunShadows->_slots[i];
+		// A rejected candidate resumes the old owner and regenerates its far cascades on the next frame.
+		slot.Rendered = false;
+		if (largeAtlas(slot)) _sunShadows->PrepareAtlas(slot, 0);
 	}
-	return retired;
+	return true;
 }
 
 void SceneLighting::Reset()
