@@ -1138,11 +1138,16 @@ bool HasSupplementalPlacementWindows(const Result& result)
         result.ExtraEvidence.size() == count && !result.ExtraIntervals.empty();
 }
 
-bool MeasuredWinningTransferRoute(const Result& result, const Result& base)
+bool HasMeasuredPlacementWindows(const Result& result)
 {
     return result.Valid && !result.Reused && !result.MixedOwners && result.CommonPlacementsConsumed &&
-        result.Activity == base.Activity && result.CommonWindowFrameMs.size() == CommonPlacementWindowCount &&
+        result.CommonWindowFrameMs.size() == CommonPlacementWindowCount &&
         result.CommonEvidence.size() == CommonPlacementWindowCount;
+}
+
+bool MeasuredWinningTransferRoute(const Result& result, const Result& base)
+{
+    return HasMeasuredPlacementWindows(result) && result.Activity == base.Activity;
 }
 
 }
@@ -1801,6 +1806,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     {
         _failedProbes.insert(trial.Settings);
         ++_rejected[Upscaled()];
+        ContinuePairedTransfer(trial.Id, journal);
         if (result.Valid && differentLayout)
             journal.TrialField(trial.Id, "ComparisonEligibility", "effective placement differs from requested layout");
         if (!RemotePhase() || imageTuning) return;
@@ -1825,6 +1831,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         {
             _failedProbes.insert(trial.Settings);
             journal.TrialField(trial.Id, "ComparisonEligibility", "image, technique activity or Present differs from the measured base");
+            ContinuePairedTransfer(trial.Id, journal);
             return;
         }
     }
@@ -1833,17 +1840,23 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
     {
         if (trial.WinningTransferSource) _failedProbes.insert(trial.Settings);
         journal.TrialField(trial.Id, "ComparisonEligibility", "measured placement did not preserve the stage quality or image");
+        ContinuePairedTransfer(trial.Id, journal);
         return;
     }
     const auto [first, last] = _short.equal_range(result.Settings);
     const auto existing = std::find_if(first, last, [&](const auto& entry) {
         return SameMeasuredRoute(entry.second, result) && (!winningBase || MeasuredWinningTransferRoute(entry.second, *winningBase));
     });
-    if (existing != last && (!trial.RequireLive || !existing->second.Reused || result.Reused)) return;
+    if (existing != last && (!trial.RequireLive || !existing->second.Reused || result.Reused))
+    {
+        ContinuePairedTransfer(trial.Id, journal);
+        return;
+    }
     auto& effective = existing == last ? _short.emplace_hint(last, result.Settings, result)->second : existing->second;
     if (existing != last) effective = result;
     effective.ConfirmationSettings = effective.Settings;
     if (RemotePhase() && (!imageTuning || trial.InheritedPlacement)) ComparePlacement(trial, effective, journal);
+    ContinuePairedTransfer(trial.Id, journal);
     auto& probe = _nearest[Upscaled()];
     if (!probe || Better(result, *probe, false, true)) probe = result;
     auto& detail = _detail[Upscaled()];
@@ -2026,6 +2039,7 @@ void Search::ClearProbeState()
     _proposals.clear();
     _transfers.clear();
     _winningTransferProbe.reset();
+    _pairedTransfer.reset();
 }
 
 Config Search::OnImageLayout(Config config) const
@@ -3566,7 +3580,7 @@ bool Search::ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::Ru
     return true;
 }
 
-void Search::PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal)
+size_t Search::PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
     const Result* best = nullptr;
     const auto consider = [&](const Result& sample) {
@@ -3587,31 +3601,45 @@ void Search::PromoteWinningTransfer(size_t role, const Result& result, BistroBen
             consider(sample);
 
     const auto owner = result.Settings.Owners[role];
-    if (!best || !CanAddWorkOn(owner)) return;
+    if (!best || !CanAddWorkOn(owner)) return 0;
     auto config = best->Settings;
     config.Owners[role] = owner;
     config.Sync[role] = result.Settings.Sync[role];
     if (role == AO) config.RemoteAOFilter = result.Settings.RemoteAOFilter;
-    if (config == best->Settings || !(Canonical(config) == config)) return;
+    if (config == best->Settings) return best->Id;
     const int present = role == Post ? owner : best->PresentOwner;
+    auto source = "repeat winning transfer of " + _placements[role].Owner + " on current best preset / trial " +
+        std::to_string(best->Id) + " using transfer trial " + std::to_string(result.Id);
+    return PrioritizeWinningTransfer(std::move(config), *best, result.Id, present, std::move(source), journal);
+}
+
+size_t Search::PrioritizeWinningTransfer(Config config, const Result& base, size_t proof, int present, std::string source,
+    BistroBenchmarkData::RunJournal& journal, bool paired, bool queuedOnly)
+{
+    if (!(Canonical(config) == config)) return 0;
     const auto measured = [&](const Result& sample) {
-        return sample.Valid && !sample.Reused && sample.Settings == config && sample.Output == best->Output &&
-            sample.Render == best->Render && sample.PresentOwner == present && sample.Activity == best->Activity;
+        return sample.Valid && !sample.Reused && sample.Settings == config && sample.Output == base.Output &&
+            sample.Render == base.Render && sample.PresentOwner == present && sample.Activity == base.Activity;
     };
     const auto [first, last] = _short.equal_range(config);
-    if (std::any_of(first, last, [&](const auto& entry) {
+    const auto alreadyShort = std::find_if(first, last, [&](const auto& entry) {
         const auto& sample = entry.second;
-        return measured(sample) && MeasuredWinningTransferRoute(sample, *best);
-    }) ||
-        std::any_of(_confirmed.begin(), _confirmed.end(), measured)) return;
-    if (_failedProbes.count(config)) return;
+        return measured(sample) && MeasuredWinningTransferRoute(sample, base);
+    });
+    if (alreadyShort != last) return alreadyShort->second.Id;
+    if (!queuedOnly)
+    {
+        const auto alreadyFull = std::find_if(_confirmed.begin(), _confirmed.end(), measured);
+        if (alreadyFull != _confirmed.end()) return alreadyFull->Id;
+    }
+    if (_failedProbes.count(config)) return 0;
 
-    const bool fromHybrid = _nativeHybrid && _nativeHybrid->Confirmed && _nativeHybridFamily.count(best->Settings);
+    const bool fromHybrid = _nativeHybrid && _nativeHybrid->Confirmed && _nativeHybridFamily.count(base.Settings);
     const bool preservesOwners = fromHybrid ? RetainsAssignedOwners(_transferAnchor->Settings, config) : PreservesStageAssignments(config);
-    if (!preservesOwners || !SupportsImage(config, fromHybrid ? &_nativeHybrid->Settings : nullptr)) return;
+    if (!preservesOwners || !SupportsImage(config, fromHybrid ? &_nativeHybrid->Settings : nullptr)) return 0;
 
     const auto compatible = [&](const Trial& trial) {
-        return trial.Settings == config && (!trial.ExpectedRender.first || trial.ExpectedRender == best->Render) &&
+        return trial.Settings == config && (!trial.ExpectedRender.first || trial.ExpectedRender == base.Render) &&
             (!trial.ExpectedPresentOwner || *trial.ExpectedPresentOwner == present);
     };
     const Trial* queued = nullptr;
@@ -3627,29 +3655,94 @@ void Search::PromoteWinningTransfer(size_t role, const Result& result, BistroBen
         for (const auto& trial : *queue) find(trial, queue == &_priority ? CandidateClass::Priority : CandidateClass::Scheduled);
     if (const auto proposal = _proposals.find(config); proposal != _proposals.end()) find(proposal->second.Probe, CandidateClass::MeasuredRefinement);
     if (_winningTransferProbe) find(*_winningTransferProbe, CandidateClass::MeasuredRefinement);
-    const auto source = "repeat winning transfer of " + _placements[role].Owner + " on current best preset / trial " +
-        std::to_string(best->Id) + " using transfer trial " + std::to_string(result.Id);
+    if (!queued && queuedOnly) return 0;
     auto probe = queued ? *queued : Make(config, source, false);
     probe.Candidate = candidate;
     probe.RequireLive = true;
     probe.Source = source;
-    probe.SourceTrial = best->Id;
-    probe.SourcePass = best->PassId;
-    probe.WinningTransferSource = result.Id;
-    probe.ExpectedRender = best->Render;
+    probe.SourceTrial = base.Id;
+    probe.SourcePass = base.PassId;
+    probe.WinningTransferSource = proof;
+    probe.PairedTransfer = paired;
+    probe.ExpectedRender = base.Render;
     probe.ExpectedPresentOwner = present;
     if (!probe.HasTransferEstimate) EstimateTransfers(probe);
-    if (SkipSaturatedTransfer(probe, journal)) return;
+    if (SkipSaturatedTransfer(probe, journal)) return 0;
     if (fromHybrid)
     {
         _nativeHybridFamily.insert(config);
         _nativeHybridTransferPresent.try_emplace(config, present);
     }
     journal.TrialField(probe.Id, "Source", probe.Source);
-    journal.TrialField(probe.Id, "SourceTrial", std::to_string(best->Id));
-    journal.TrialField(probe.Id, "WinningTransferSource", std::to_string(result.Id));
+    journal.TrialField(probe.Id, "SourceTrial", std::to_string(base.Id));
+    journal.TrialField(probe.Id, "WinningTransferSource", std::to_string(proof));
     _scheduled.insert(config);
     _winningTransferProbe = std::move(probe);
+    return _winningTransferProbe->Id;
+}
+
+void Search::ContinuePairedTransfer(size_t trialId, BistroBenchmarkData::RunJournal& journal)
+{
+    if (!_pairedTransfer) return;
+    auto& pair = *_pairedTransfer;
+    if (trialId != pair.FirstProbe && trialId != pair.SecondProbe && (trialId != pair.First || !MeasuredPlacement(pair.FirstProbe))) return;
+    const auto* control = PlacementSample(pair.Control);
+    const auto* firstProof = PlacementSample(pair.First);
+    const auto* first = PairedTransferBase(pair.FirstProbe, pair.First);
+    if (!control || !firstProof || !first)
+    {
+        _pairedTransfer.reset();
+        return;
+    }
+    const auto role = pair.Role;
+    if (!pair.SecondProbe)
+    {
+        for (const int peer : _adapters)
+        {
+            if (peer == firstProof->Settings.Owners[role] || !CanAddWorkOn(peer)) continue;
+            auto settings = firstProof->Settings;
+            settings.Owners[role] = peer;
+            const auto present = role == Post ? peer : control->PresentOwner;
+            const auto source = "measure the second GPU on the same single-transfer control / trial " + std::to_string(control->Id) +
+                " after measuring the first GPU / trial " + std::to_string(first->Id);
+            pair.SecondProbe = PrioritizeWinningTransfer(std::move(settings), *control, first->Id, present, source, journal, true, true);
+            if (pair.SecondProbe) break;
+        }
+        if (pair.SecondProbe && !PlacementSample(pair.SecondProbe)) return;
+    }
+
+    const auto* second = pair.SecondProbe ? PlacementSample(pair.SecondProbe) : nullptr;
+    if (second && MeasuredWinningTransferRoute(*second, *control) && ComparablePlacementWindows(*second, *control, false) &&
+        WonWindows(second->CommonWindowFrameMs, control->CommonWindowFrameMs) == CommonPlacementWindowCount)
+        CompareWinningPeers(role, *first, *second, journal);
+    _pairedTransfer.reset();
+}
+
+const Result* Search::PairedTransferBase(size_t elevated, size_t original) const
+{
+    if (elevated)
+        if (const auto* first = MeasuredPlacement(elevated))
+        {
+            if (HasMeasuredPlacementWindows(*first)) return first;
+            if (first->CommonWindowFrameMs.empty() && first->Valid && !first->Reused && !first->MixedOwners && first->PassId)
+            {
+                if (const auto* control = MatchingControl(*first)) return control;
+                return first;
+            }
+        }
+    return PlacementSample(original);
+}
+
+void Search::CompareWinningPeers(size_t role, const Result& first, const Result& second, BistroBenchmarkData::RunJournal& journal)
+{
+    const int owner = second.Settings.Owners[role];
+    if (first.Settings.Owners[role] == owner || !CanAddWorkOn(owner)) return;
+    auto settings = first.Settings;
+    settings.Owners[role] = owner;
+    const auto present = role == Post ? owner : first.PresentOwner;
+    const auto source = "compare both winning GPUs on the same measured preset / trial " + std::to_string(first.Id) +
+        " using single-transfer trial " + std::to_string(second.Id);
+    PrioritizeWinningTransfer(std::move(settings), first, first.Id, present, source, journal, true);
 }
 
 const Trial* Search::PendingWinningTransferProbe(bool extraOnly) const
@@ -3723,11 +3816,46 @@ void Search::ComparePlacement(const Trial& trial, const Result& result, BistroBe
             std::to_string(sample.CommonWindowFrameMs.size()) + " windows");
         if (!sample.Reused && !result.Reused)
         {
-            if (_profile == Quality && roles.size() == 1 && faster == CommonPlacementWindowCount &&
-                sample.CommonWindowFrameMs.size() == CommonPlacementWindowCount)
-                PromoteWinningTransfer(roles.front(), result, journal);
+            const bool wonAll = roles.size() == 1 && faster == CommonPlacementWindowCount &&
+                sample.CommonWindowFrameMs.size() == CommonPlacementWindowCount;
+            size_t promoted = 0;
+            const bool advancesPair = _pairedTransfer &&
+                (trial.Id == _pairedTransfer->FirstProbe || trial.Id == _pairedTransfer->SecondProbe);
+            if (_profile == Quality && !advancesPair && !trial.PairedTransfer && wonAll)
+            {
+                if (_pairedTransfer)
+                {
+                    // A distinct live win reached the scheduler while the previous pair was waiting for budget.
+                    if (_winningTransferProbe && (_winningTransferProbe->Id == _pairedTransfer->FirstProbe ||
+                        _winningTransferProbe->Id == _pairedTransfer->SecondProbe)) _winningTransferProbe.reset();
+                    _pairedTransfer.reset();
+                }
+                const auto role = roles.front();
+                const auto matchedPeer = std::find_if(_transfers.rbegin(), _transfers.rend(), [&](const TransferObservation& prior) {
+                    if (!prior.WonAllCommonWindows || prior.ControlTrial != sample.Id || prior.Roles.front() != role || prior.Peer == peer)
+                        return false;
+                    auto sameTransfer = prior.Moved;
+                    sameTransfer.Owners[role] = peer;
+                    return sameTransfer == config;
+                });
+                if (matchedPeer != _transfers.rend())
+                {
+                    if (const auto* first = PairedTransferBase(matchedPeer->ElevatedTrial, matchedPeer->Trial))
+                        CompareWinningPeers(role, *first, result, journal);
+                }
+                else
+                {
+                    promoted = PromoteWinningTransfer(role, result, journal);
+                    if (!trial.WinningTransferSource && std::any_of(_adapters.begin(), _adapters.end(),
+                        [&](int other) { return other != peer && CanAddWorkOn(other); }))
+                    {
+                        const auto firstProbe = promoted ? promoted : result.Id;
+                        _pairedTransfer = PairedTransfer{role, sample.Id, result.Id, firstProbe};
+                    }
+                }
+            }
             _transfers.push_back({std::move(roles), sample.Settings, config, peer,
-                result.Id, sample.Id, controlMs, movedMs});
+                result.Id, sample.Id, controlMs, movedMs, wonAll, promoted});
         }
         return true;
     };

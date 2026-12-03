@@ -261,6 +261,7 @@ struct Trial
     bool SharedBandwidthSaturated = false;
     bool NativeHybrid = false;
     size_t WinningTransferSource = 0;
+    bool PairedTransfer = false;
 
     TrialPurpose Purpose() const;
 };
@@ -428,7 +429,12 @@ private:
     bool EligiblePlacement(const Result& result) const;
     void SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial);
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
-    void PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    size_t PromoteWinningTransfer(size_t role, const Result& result, BistroBenchmarkData::RunJournal& journal);
+    size_t PrioritizeWinningTransfer(Config config, const Result& base, size_t proof, int present, std::string source,
+        BistroBenchmarkData::RunJournal& journal, bool paired = false, bool queuedOnly = false);
+    void ContinuePairedTransfer(size_t trialId, BistroBenchmarkData::RunJournal& journal);
+    const Result* PairedTransferBase(size_t elevated, size_t original) const;
+    void CompareWinningPeers(size_t role, const Result& first, const Result& second, BistroBenchmarkData::RunJournal& journal);
     struct TransferObservation
     {
         std::vector<size_t> Roles;
@@ -436,6 +442,8 @@ private:
         int Peer;
         size_t Trial, ControlTrial;
         double ControlFrameMs, MovedFrameMs;
+        bool WonAllCommonWindows = false;
+        size_t ElevatedTrial = 0;
     };
     const TransferObservation* LosingSingleTransfer(const Config& candidate) const;
     bool ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::RunJournal& journal) const;
@@ -670,6 +678,12 @@ private:
     std::set<Config> _scheduled;
     std::multimap<Config, Result> _short;
     std::optional<Trial> _winningTransferProbe;
+    struct PairedTransfer
+    {
+        size_t Role, Control, First, FirstProbe;
+        size_t SecondProbe = 0;
+    };
+    std::optional<PairedTransfer> _pairedTransfer;
     std::vector<TransferObservation> _transfers;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;

@@ -1527,9 +1527,11 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
                     "insufficient placement time for the promoted probe and full route");
             remaining = Seconds(now, _phaseDeadline);
         }
-        if ((!_trial.Full || _trial.NativeHybrid) && remaining >= fullCost)
+        const bool canSearchAfterHotFull = remaining >= fullCost + probeAndFull;
+        // The last full route belongs to the stage's best measured candidate after a paired comparison.
+        if ((!_trial.Full || _trial.NativeHybrid) && remaining >= fullCost && (!_trial.PairedTransfer || canSearchAfterHotFull))
             if (auto confirmation = _placementSearch.ConfirmHotPlacement(_trial.Id,
-                remaining >= fullCost + probeAndFull, _trial.WinningTransferSource))
+                canSearchAfterHotFull, _trial.WinningTransferSource))
             {
                 start(std::move(*confirmation));
                 return;
