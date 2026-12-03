@@ -259,6 +259,7 @@ struct Trial
     bool PostComparison = false;
     bool PlacementRecheck = false;
     bool SharedBandwidthSaturated = false;
+    bool NativeHybrid = false;
 
     TrialPurpose Purpose() const;
 };
@@ -335,9 +336,13 @@ public:
     bool StageControlPending() const { return _stageAnchor && !CanProbePlacements() && (!_controlAttempts || _retryControl); }
     std::optional<Trial> NextFinalStageProbe(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
         bool canCompare);
+    const Config* PendingNativeHybrid(bool extraOnly = false) const;
+    std::optional<Trial> NextNativeHybridProbe(BistroBenchmarkData::RunJournal& journal);
+    const Result* NativeHybridFinalist(bool extraOnly = false) const;
+    std::optional<Trial> ConfirmNativeHybrid(bool continueSearch);
     const Result* FinalStageChallenger(bool extraOnly) const;
     std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch);
-    bool ReservesAnotherFinal(const Trial& trial) const { return _hotFullTrial && trial.Id == _hotFullTrial && !_stageFinalIssued; }
+    bool ReservesAnotherFinal(const Trial& trial) const;
     std::optional<Trial> NextPlacementRecheck(double available, double cost, double nextProbeCost,
         BistroBenchmarkData::RunJournal& journal);
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
@@ -414,6 +419,8 @@ private:
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool PreservesPlacementQuality(const Config& config) const;
+    bool PreservesNativeHybridActivity(const Result& result) const;
+    void InheritNativeHybrid(const Config& config, size_t sourceTrial);
     bool EligiblePlacement(const Result& result) const;
     void SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial);
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
@@ -565,6 +572,19 @@ private:
     size_t _nextPlacementImagePeer = 0;
     std::optional<Config> _inheritedLayout;
     std::optional<Result> _inheritedImageReference;
+    struct NativeHybridSearch
+    {
+        Config Settings;
+        decltype(Result::Activity) Activity;
+        int PresentOwner;
+        size_t SourceTrial;
+        std::int64_t SourcePass;
+        bool SharedProbe;
+        size_t CleanProbe = 0, Probe = 0, Full = 0;
+        bool Confirmed = false;
+    };
+    std::optional<NativeHybridSearch> _nativeHybrid;
+    std::set<Config> _nativeHybridFamily;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;

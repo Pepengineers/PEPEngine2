@@ -1475,15 +1475,38 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
             advance();
             return;
         }
+        if (_placementSearch.PendingNativeHybrid())
+        {
+            if (Seconds(now, _phaseDeadline) >= probeAndFull ||
+                (_placementSearch.PendingNativeHybrid(true) && TryUsePlacementExtra(now, probeAndFull)))
+            {
+                if (auto trial = _placementSearch.NextNativeHybridProbe(_journal))
+                {
+                    start(std::move(*trial));
+                    return;
+                }
+            }
+            else
+                _journal.Config("PlacementDecision", "Native MGPU preset with Upscaled reconstruction skipped: insufficient time for a probe and full route");
+        }
+        if (!_trial.Full && Seconds(now, _phaseDeadline) < fullCost && _placementSearch.NativeHybridFinalist(true))
+            TryUsePlacementExtra(now, fullCost);
         const auto remaining = Seconds(now, _phaseDeadline);
         if (!_trial.Full && remaining >= fullCost)
+            if (auto confirmation = _placementSearch.ConfirmNativeHybrid(remaining >= fullCost + fullReserve))
+            {
+                start(std::move(*confirmation));
+                return;
+            }
+        if ((!_trial.Full || _trial.NativeHybrid) && remaining >= fullCost)
             if (auto confirmation = _placementSearch.ConfirmHotPlacement(_trial.Id, remaining >= fullCost + probeAndFull))
             {
                 start(std::move(*confirmation));
                 return;
             }
         const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
-        const bool canUsePostReserve = _placementSearch.RemoteUpscaled() && inBase && Seconds(now, baseEnd) >= fullReserve;
+        const bool canUsePostReserve = _placementSearch.RemoteUpscaled() && !_placementSearch.ExtraPlacementActive() &&
+            Seconds(now, baseEnd) >= fullReserve;
         const bool canInspect = canUsePostReserve && Seconds(now, _placementDeadline) >= inspectAndMeasure;
         const bool canCompare = canUsePostReserve && Seconds(now, _placementDeadline) >= probeAndFull;
         const auto recheckCost = PlacementSupplementalCost();
