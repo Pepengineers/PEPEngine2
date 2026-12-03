@@ -21,7 +21,7 @@ using Preset = GDX12UpscalerQuality;
 constexpr Provider NativeProviders[]{Provider::TAA, Provider::DLSS, Provider::FSR, Provider::XeSS};
 constexpr Preset ImageOrder[]{Preset::UltraPerformance, Preset::Performance, Preset::Balanced,
     Preset::Quality, Preset::UltraQuality, Preset::UltraQualityPlus};
-constexpr std::array ComparisonProviders{Provider::DLSS, Provider::FSR, Provider::XeSS, Provider::NIS, Provider::TAA};
+constexpr std::array UpscaleComparisonProviders{Provider::DLSS, Provider::FSR, Provider::XeSS, Provider::NIS};
 bool CanRequestMode(int provider, int preset);
 size_t ImageRank(int preset);
 
@@ -157,6 +157,7 @@ void Search::LinkBaseline(const std::vector<ReferenceSeed>& references)
         const auto mode = ReconstructionMode(reference.Provider, reference.Preset);
         if (!reference.PassId || reference.Output != _output || mode == ImageMode::NoAA ||
             (!_allowUpscalers && mode == ImageMode::Upscaled) ||
+            !AllowsAutomaticReconstruction(reference.Provider, reference.Preset) ||
             reference.Provider < 0 || reference.Provider >= int(Provider::Count) ||
             reference.Preset < 0 || reference.Preset >= int(Preset::Count) ||
             reference.ProbeFrequency < Frequency::Off || reference.ProbeFrequency > Frequency::Epic ||
@@ -795,14 +796,17 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool post
 
 void Search::SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial)
 {
-    for (const auto provider : ComparisonProviders)
+    const auto schedule = [&](Provider provider)
     {
-        if (int(provider) == config.Provider || (!Upscaled() && provider == Provider::NIS)) continue;
+        if (int(provider) == config.Provider) return;
         auto alternate = config;
         alternate.Provider = int(provider);
         Schedule(std::move(alternate), "measure an alternate SDK at the same quality and internal size after the original SDK was unavailable",
             true, sourcePass, sourceTrial, false, Upscaled());
-    }
+    };
+    for (const auto provider : UpscaleComparisonProviders)
+        if (Upscaled() || provider != Provider::NIS) schedule(provider);
+    if (!Upscaled()) schedule(Provider::TAA);
 }
 
 void Search::PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal)
@@ -939,7 +943,7 @@ std::optional<Trial> Search::ProbeInheritedChallenger(bool canCompare, const Res
         return std::tuple{passed, passed ? ImageRank(result.Settings.Preset) : 0, result.Fps, -result.P95};
     };
     const Result* challenger = nullptr;
-    for (const auto provider : ComparisonProviders)
+    for (const auto provider : UpscaleComparisonProviders)
     {
         auto config = reference.Settings;
         config.Provider = int(provider);
@@ -1460,6 +1464,7 @@ std::optional<Trial> Search::ConfirmHotPlacement(size_t sourceTrial, bool contin
 void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
     bool placementExtra)
 {
+    if (!AllowsAutomaticReconstruction(result.Settings.Provider, result.Settings.Preset)) return;
     FinishTransferScene(trial, result);
     if (trial.PlacementRecheck)
     {
@@ -1830,8 +1835,8 @@ bool Search::BeginImageSearch(int owner)
     _imageLayout.Owners[Post] = owner;
     _discoveryProviders.clear();
     const auto preferred = _preferredProviders.at(owner);
-    if (preferred) _discoveryProviders.push_back(preferred);
-    for (auto provider : {Provider::FSR, Provider::XeSS, Provider::NIS, Provider::TAA})
+    if (preferred && AllowsAutomaticReconstruction(preferred, int(Preset::Quality))) _discoveryProviders.push_back(preferred);
+    for (auto provider : {Provider::FSR, Provider::XeSS, Provider::NIS})
         if (int(provider) != preferred) _discoveryProviders.push_back(int(provider));
     _discoveryProvider = _discoveryStep = 0;
     _discoveryInterruptedByBudget = false;
@@ -1868,9 +1873,10 @@ namespace
 {
 bool CanRequestMode(int provider, int preset)
 {
-    return !(provider == int(Provider::DLSS) && preset == int(Preset::UltraQualityPlus)) &&
+    return AllowsAutomaticReconstruction(provider, preset) &&
+        !(provider == int(Provider::DLSS) && preset == int(Preset::UltraQualityPlus)) &&
         !(provider == int(Provider::FSR) && preset >= int(Preset::UltraQuality)) &&
-        !((provider == int(Provider::NIS) || provider == int(Provider::TAA)) && preset >= int(Preset::UltraPerformance));
+        !(provider == int(Provider::NIS) && preset >= int(Preset::UltraPerformance));
 }
 
 size_t ImageRank(int preset)
@@ -1909,6 +1915,7 @@ std::optional<Trial> Search::InspectNextImage(bool canInspect)
 
 void Search::RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal)
 {
+    if (!AllowsAutomaticReconstruction(trial.Settings.Provider, trial.Settings.Preset)) return;
     if (!available)
     {
         if (trial.Settings.Upscaled()) _discoveryInterruptedByBudget = true;
@@ -1951,6 +1958,7 @@ bool Search::SupportsImage(const Config& config) const
 {
     const auto owner = config.Owners[Post];
     if (config.Mode() == ImageMode::NoAA || config.Upscaled() != Upscaled() ||
+        !AllowsAutomaticReconstruction(config.Provider, config.Preset) ||
         _unavailableModes.count({owner, config.Provider, config.Preset})) return false;
     if (_profile == Quality && _stageAnchor)
     {
@@ -2237,10 +2245,10 @@ std::optional<Trial> Search::NextComparisonTrial(BistroBenchmarkData::RunJournal
         journal.Config(prefix + "Participant", std::to_string(trial.Id) + " " + std::to_string(config.Provider));
         return trial;
     };
-    while (state.NextProvider < ComparisonProviders.size())
+    while (state.NextProvider < UpscaleComparisonProviders.size())
     {
         auto config = reference.Settings;
-        config.Provider = int(ComparisonProviders[state.NextProvider++]);
+        config.Provider = int(UpscaleComparisonProviders[state.NextProvider++]);
         if (config.Provider == reference.Settings.Provider) continue;
         const bool supported = CanRequestMode(config.Provider, config.Preset) &&
             !_unavailableModes.count({config.Owners[Post], config.Provider, config.Preset});
@@ -3243,6 +3251,7 @@ const Result* Search::BestReference(bool upscaled) const
 
 Trial Search::Make(const Config& config, std::string source, bool full)
 {
+    assert(AllowsAutomaticReconstruction(config.Provider, config.Preset));
     Trial trial{++_nextId, config, std::move(source), full, full};
     if (_profile == Quality && _stageAnchor && config.Preset == _stageAnchor->Settings.Preset)
         trial.ExpectedRender = _stageAnchor->Render;

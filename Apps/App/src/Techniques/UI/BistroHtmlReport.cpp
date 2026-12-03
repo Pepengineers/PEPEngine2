@@ -232,7 +232,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
                                      const char* left, const char* right) {
         const bool compare = (!a.Techniques.empty() && !b.Techniques.empty()) || (!a.GpuSettings.empty() && !b.GpuSettings.empty());
         SettingsFilter(html, title, compare, [&](bool all) {
-            const auto rows = TechniqueRows(a.GpuSettings, b.GpuSettings, a.Techniques, b.Techniques, all);
+            const auto rows = a.CompareTechniques(b, all);
             if (rows.empty())
                 Text(html, all ? "No placement details recorded." : "No recorded placement or technique changes.");
             else

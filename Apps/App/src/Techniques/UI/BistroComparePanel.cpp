@@ -294,12 +294,14 @@ ComparedField SettingRow(const std::string& key, const Settings& before, const S
     }
     return row;
 }
+}
 
-std::vector<ComparedField> TechniqueRows(const Settings& beforeOwners, const Settings& afterOwners,
-    const Settings& beforeLevels, const Settings& afterLevels, bool all)
+using namespace BistroReport;
+
+std::vector<ComparedField> BistroComparePanel::PlacementResult::CompareTechniques(const PlacementResult& other, bool all) const
 {
     std::vector<ComparedField> rows;
-    const auto group = [&](const Settings& before, const Settings& after, FieldKind kind) {
+    const auto group = [&](const Values& before, const Values& after, FieldKind kind) {
         const bool both = !before.empty() && !after.empty();
         const auto add = [&](const std::string& key, const std::string& a, const std::string& b) {
             auto field = CompareField(key, a, b, kind, both);
@@ -309,13 +311,18 @@ std::vector<ComparedField> TechniqueRows(const Settings& beforeOwners, const Set
         for (const auto& [key, value] : before) add(key, value, Value(after, key));
         for (const auto& [key, value] : after) if (!before.count(key)) add(key, {}, value);
     };
-    group(beforeOwners, afterOwners, FieldKind::Placement);
-    group(beforeLevels, afterLevels, FieldKind::Technique);
+    group(GpuSettings, other.GpuSettings, FieldKind::Placement);
+    group(Techniques, other.Techniques, FieldKind::Technique);
+    const auto& before = Value(Fields, "ParticlePopulation");
+    const auto& after = Value(other.Fields, "ParticlePopulation");
+    auto count = CompareField("Render.Particles.Count", before, after, FieldKind::Setting, false);
+    if (count.Delta != Change::None || (all && (!before.empty() || !after.empty())))
+    {
+        count.Label = "Particle population";
+        rows.push_back(std::move(count));
+    }
     return rows;
 }
-}
-
-using namespace BistroReport;
 
 namespace
 {
@@ -986,6 +993,7 @@ void BistroComparePanel::LoadPassDetails(Selection& selection)
                 const auto split = value.find('=');
                 if (split != value.npos) selection.Observed.Techniques[value.substr(0, split)] = value.substr(split + 1);
             }
+            else if (name == "ParticlePopulation") selection.Observed.Fields[name] = value;
             else if ((name.size() >= 7 && name.compare(name.size() - 7, 7, "Adapter") == 0) ||
                 name == "Skinning" || name.rfind("Probe ", 0) == 0 || name.rfind("Local shadow page ", 0) == 0 ||
                 name.rfind("CSM ", 0) == 0)
@@ -2048,8 +2056,6 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
         {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
     };
-    if (!Value(Single.Fields, "ParticlePopulation").empty() || !Value(Multi.Fields, "ParticlePopulation").empty())
-        rows.push_back({"Particle population", Value(Single.Fields, "ParticlePopulation"), Value(Multi.Fields, "ParticlePopulation")});
     if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
     {
         char label[64];
@@ -2191,7 +2197,7 @@ void BistroComparePanel::DrawTechniques(const PlacementResult& single, const Pla
     const bool all = ShowAllSettings(title, bothHaveTechniques || bothHaveOwners);
     if (BeginComparisonTable("Placement details", left, "Technique or setting", right))
     {
-        const auto rows = TechniqueRows(single.GpuSettings, multi.GpuSettings, single.Techniques, multi.Techniques, all);
+        const auto rows = single.CompareTechniques(multi, all);
         for (const auto& row : rows)
             ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
         ImGui::EndTable();

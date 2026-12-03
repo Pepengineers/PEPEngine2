@@ -121,6 +121,10 @@ inline constexpr ImageMode ReconstructionMode(int provider, int preset)
         (provider == int(GDX12UpscalerProvider::TAA) && preset == int(GDX12UpscalerQuality::Default))
         ? ImageMode::NativeAA : ImageMode::Upscaled;
 }
+inline constexpr bool AllowsAutomaticReconstruction(int provider, int preset)
+{
+    return provider != int(GDX12UpscalerProvider::TAA) || ReconstructionMode(provider, preset) == ImageMode::NativeAA;
+}
 const char* ImageModeName(ImageMode mode);
 inline constexpr bool IsRemote(SearchPhase phase)
 {

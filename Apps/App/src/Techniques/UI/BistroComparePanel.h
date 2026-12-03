@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../BistroBenchmarkStorage.h"
+#include "BistroReportValues.h"
 
 #include <array>
 #include <cstdint>
@@ -56,6 +57,7 @@ class BistroComparePanel
     {
         Values Fields, Settings, Techniques, GpuSettings;
         bool Confirmed() const;
+        std::vector<BistroReport::ComparedField> CompareTechniques(const PlacementResult& other, bool all) const;
         int RunIndex = -1, PassIndex = -1;
     };
     struct Winner : PlacementResult

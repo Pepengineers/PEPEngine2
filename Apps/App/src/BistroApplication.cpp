@@ -745,10 +745,9 @@ class BistroApplication final : public App
 		return size == _residentOutput && reconstruction == _residentReconstruction ? _residentInternal : BistroPlacement::Size{};
 	}
 
-	RenderPipelineCommonData::ReconstructionGridAdmission PredictSdkGrid(BistroMemory::Size output, const ConsoleVariablePatch& patch)
+	RenderPipelineCommonData::ReconstructionGridAdmission PredictSdkGrid(BistroMemory::Size output,
+	    const BistroMemory::Detail::Settings& settings)
 	{
-		const auto console = Locator.GetModule<ConsoleModule>();
-		const BistroMemory::Detail::Settings settings{*console, patch};
 		const auto provider = GDX12UpscalerProvider(settings.Int(L"Render.Upscaler.Provider"));
 		if (provider != GDX12UpscalerProvider::XeSS && provider != GDX12UpscalerProvider::FSR &&
 		    provider != GDX12UpscalerProvider::DLSS) return {};
@@ -776,7 +775,12 @@ class BistroApplication final : public App
 
 	std::string CheckBenchmarkMemory(const ConsoleVariablePatch& patch)
 	{
-		const auto admission = PredictSdkGrid(_memoryOutput, patch);
+		const auto console = Locator.GetModule<ConsoleModule>();
+		const BistroMemory::Detail::Settings settings{*console, patch};
+		if (!BistroPlacement::AllowsAutomaticReconstruction(settings.Int(L"Render.Upscaler.Provider"),
+		    settings.Int(L"Render.Upscaler.Quality")))
+			return "TAA upscaling is unavailable in automatic Bistro search";
+		const auto admission = PredictSdkGrid(_memoryOutput, settings);
 		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid);
 		if (reason.empty())
 			Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = admission;
@@ -1005,8 +1009,11 @@ class BistroApplication final : public App
 			};
 			const bool performance = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
 			if (performance)
-			{
 				set(L"Render.FrameGeneration.Provider", "0");
+			const BistroMemory::Detail::Settings settings{*console, patch};
+			if (performance || !BistroPlacement::AllowsAutomaticReconstruction(settings.Int(L"Render.Upscaler.Provider"),
+			    settings.Int(L"Render.Upscaler.Quality")))
+			{
 				set(L"Render.Upscaler.Provider", std::to_string(int(GDX12UpscalerProvider::TAA)));
 				set(L"Render.Upscaler.Quality", std::to_string(int(GDX12UpscalerQuality::NativeAA)));
 			}
@@ -1065,7 +1072,10 @@ class BistroApplication final : public App
 			{
 				for (const auto& [index, choices] : levels) patch[index].second = std::to_string(choices.front());
 				if (performance && launch->AllowUpscalers && !CheckMemory(_memoryOutput, patch).empty())
+				{
+					set(L"Render.Upscaler.Provider", std::to_string(int(GDX12UpscalerProvider::NIS)));
 					set(L"Render.Upscaler.Quality", std::to_string(int(GDX12UpscalerQuality::Performance)));
+				}
 				if (!CheckMemory(_memoryOutput, patch).empty())
 				{
 					const auto limit = RenderModule::MaterialMaxDimension.GetValue();
