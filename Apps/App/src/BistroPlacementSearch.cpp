@@ -696,13 +696,13 @@ bool Search::CanContinueWithExtra(const Config& config) const
     const auto owner = config.Owners[Post];
     if (!_transferAnchor || owner == _transferAnchor->Settings.Owners[Post])
         return SupportsImage(config);
-    if (_profile == Quality && std::any_of(_short.begin(), _short.end(), [&](const auto& entry) {
+    const bool modeAvailable = !_unavailableModes.count({owner, config.Provider, config.Preset});
+    if ((_profile == Quality || (RemoteUpscaled() && modeAvailable)) && std::any_of(_short.begin(), _short.end(), [&](const auto& entry) {
         const auto& [settings, sample] = entry;
         return settings.Owners[Post] == owner && settings.Provider == config.Provider && settings.Preset == config.Preset &&
             sample.CommonPlacementsConsumed && !sample.Reused && !sample.MixedOwners && sample.PresentOwner == owner;
     })) return true;
-    return ExtraPostMode(owner) == std::pair{config.Provider, config.Preset} &&
-        !_unavailableModes.count({owner, config.Provider, config.Preset});
+    return modeAvailable && ExtraPostMode(owner) == std::pair{config.Provider, config.Preset};
 }
 
 int Search::ExtraPresentOwner(const Config& config) const
