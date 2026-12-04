@@ -66,15 +66,20 @@ void GDX12NISUpscalePass::Setup(GDX12DeviceResources* resources, RenderPipelineC
     catch (const DxException& error) { throw std::runtime_error("NIS: " + WStringToString(error.ToString())); }
 }
 
-void GDX12NISUpscalePass::QueryRenderTargetResolution()
+std::pair<UINT, UINT> GDX12NISUpscalePass::RenderSize(UINT width, UINT height) const
 {
     const auto scale = [this](UINT size)
     {
         // The SDK accepts a maximum 2x scale, including when the output has odd dimensions.
         return (std::max)((size + 1) / 2, static_cast<UINT>(size / _ratio));
     };
-    _commonData->DownscaledWidth = scale(_commonData->WindowWidth);
-    _commonData->DownscaledHeight = scale(_commonData->WindowHeight);
+    return {scale(width), scale(height)};
+}
+
+void GDX12NISUpscalePass::QueryRenderTargetResolution()
+{
+    std::tie(_commonData->DownscaledWidth, _commonData->DownscaledHeight) =
+        RenderSize(_commonData->WindowWidth, _commonData->WindowHeight);
 }
 
 D3D12_RESOURCE_DESC GDX12NISUpscalePass::CoefficientTextureDesc()

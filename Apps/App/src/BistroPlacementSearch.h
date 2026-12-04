@@ -162,13 +162,14 @@ struct Config
     Frequency ProbeFrequency = Frequency::Low;
     int ProbeCapture = 1, ProbeDelivery = 0;
     bool RemoteAOFilter = false;
+    bool LocalProjectedWind = false;
     void WriteCacheKey(std::ostream& key) const;
 
     bool operator<(const Config& rhs) const
     {
-        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter) <
+        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter, LocalProjectedWind) <
             std::tie(rhs.Provider, rhs.Preset, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
-                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter);
+                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.LocalProjectedWind);
     }
     bool operator==(const Config& rhs) const
     {
@@ -225,6 +226,7 @@ struct ReferenceSeed
     std::array<bool, std::size(Techniques)> Activity{};
     std::optional<double> ShadowTexels;
     std::array<double, 7> SectionShadowTexels{{-1, -1, -1, -1, -1, -1, -1}};
+    bool ProjectedWind = false;
 };
 
 struct PresetChoice
@@ -255,6 +257,7 @@ struct Trial
     bool HasTransferEstimate = false;
     bool TransferDeferred = false;
     bool StageControl = false;
+    bool PrimaryPostControl = false;
     bool InheritedPlacement = false;
     bool PostComparison = false;
     bool PlacementRecheck = false;
@@ -343,6 +346,11 @@ public:
     const Result* NativeHybridFinalist(bool extraOnly = false) const;
     std::optional<Trial> ConfirmNativeHybrid(bool continueSearch);
     const Result* FinalStageChallenger(bool extraOnly) const;
+    bool NeedsPrimaryPostControl(const Result& finalist) const;
+    std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
+        BistroBenchmarkData::RunJournal& journal, bool canProbe = true);
+    const Result& ChoosePostFinalist(const Result& remote) const;
+    bool PrimaryPostFinalCovered(const Result& selected) const;
     const Trial* PendingWinningTransferProbe(bool extraOnly = false) const;
     std::optional<Trial> NextWinningTransferProbe();
     std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch, size_t winningTransferSource = 0);
@@ -418,6 +426,7 @@ private:
     const Result* MeasuredPlacement(size_t id) const;
     const Result* TransferControl(const Result& result) const;
     const Result& WithExtraWindows(const Result& result) const;
+    bool ComparablePrimaryPost(const Result& remote, const Result& local) const;
     std::vector<const Result*> StageFinalists(bool extraOnly) const;
     const Result* RankPlacementFinalists(std::vector<const Result*> candidates) const;
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
@@ -446,6 +455,7 @@ private:
         size_t ElevatedTrial = 0;
     };
     const TransferObservation* LosingSingleTransfer(const Config& candidate) const;
+    bool SkipSlowerTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal) const;
     bool ReportPlacementDeferral(const Trial& trial, BistroBenchmarkData::RunJournal& journal) const;
     struct StageSelection
     {
@@ -576,6 +586,10 @@ private:
     bool _retryControl = false;
     bool _controlSkippedBeforeMeasurement = false;
     bool _stageFinalIssued = false;
+    size_t _primaryPostChallenger = 0;
+    std::optional<Config> _primaryPostSettings;
+    std::optional<Result> _primaryPostSample;
+    std::multimap<Config, Result> _localUpscaledProbes;
     size_t _hotFullTrial = 0;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
     std::array<const Result*, 3> _pendingRecheck{};
@@ -685,6 +699,8 @@ private:
     };
     std::optional<PairedTransfer> _pairedTransfer;
     std::vector<TransferObservation> _transfers;
+    // Across placement stages, keep the measured loss trial, or zero for a measured gain.
+    std::map<std::pair<size_t, Config>, size_t> _rankedSingleTransfers;
     std::set<Config> _failedProbes;
     std::set<Config> _fullSettings, _retryFull;
     using FullAttempt = std::tuple<Config, Size, int>;

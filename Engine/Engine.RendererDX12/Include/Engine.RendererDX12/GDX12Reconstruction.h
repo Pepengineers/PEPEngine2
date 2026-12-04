@@ -35,7 +35,7 @@ struct GDX12ReconstructionStatus
 
 GDX12ReconstructionSettings GetReconstructionSettings();
 class GDX12Device;
-// Query temporal SDK dimensions without creating frame resources. An empty size means unavailable.
+// Query upscaler dimensions without creating frame resources. An empty size means unavailable.
 std::pair<uint32_t, uint32_t> QuerySdkRenderSize(GDX12Device&, GDX12UpscalerProvider,
     GDX12UpscalerQuality, uint32_t outputWidth, uint32_t outputHeight);
 float GetTAAHistoryWeight();

@@ -316,6 +316,8 @@ private:
     bool GroupPlacementByImage() const;
     bool IsLivePlacementLeader(bool upscaled) const;
     std::string PlacementPhasePrefix(size_t stage) const;
+    void ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
+        const BistroPlacement::Result& finalist);
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
 
@@ -458,6 +460,7 @@ private:
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;
+    bool _reservePrimaryPostProbe = false;
     struct PlacementCheckpoint
     {
         Window Range;

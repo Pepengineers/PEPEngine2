@@ -449,7 +449,8 @@ std::vector<BistroPlacement::ReferenceSeed> RunStore::LoadReferences(std::string
     Statement query(db, R"sql(
         SELECT id,selected,pass_id,trial_id,provider,preset,output_width,output_height,render_width,render_height,
             fps,p95_ms,probe_frequency,probe_capture,probe_delivery,shadow_texels,shadow_section_0,shadow_section_1,
-            shadow_section_2,shadow_section_3,shadow_section_4,shadow_section_5,shadow_section_6
+            shadow_section_2,shadow_section_3,shadow_section_4,shadow_section_5,shadow_section_6,
+            (SELECT value FROM pass_field WHERE pass_id=reference.pass_id AND name='Render.Wind.Algorithm' ORDER BY rowid DESC LIMIT 1)
         FROM reference WHERE conditions=? AND profile=? AND run_id<>? ORDER BY run_id,id
     )sql");
     query.Bind(conditions, profile, _runId);
@@ -472,6 +473,7 @@ std::vector<BistroPlacement::ReferenceSeed> RunStore::LoadReferences(std::string
         ref.ProbeFrequency = BistroPlacement::Frequency(frequency);
         ref.ProbeCapture = int(query.Int(13));
         ref.ProbeDelivery = int(query.Int(14));
+        ref.ProjectedWind = query.Int(23) == 1;
         if (!query.IsNull(15)) ref.ShadowTexels = query.Real(15);
         for (size_t i = 0; i < ref.SectionShadowTexels.size(); ++i)
             ref.SectionShadowTexels[i] = query.Real(int(16 + i));

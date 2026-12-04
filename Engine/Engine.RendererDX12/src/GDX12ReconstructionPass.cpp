@@ -85,6 +85,8 @@ std::pair<uint32_t, uint32_t> QuerySdkRenderSize(GDX12Device& device, GDX12Upsca
         }
         else if (provider == GDX12UpscalerProvider::DLSS)
             return static_cast<GDX12DLSSUpscalePass&>(*pass).OptimalGrid(device, outputWidth, outputHeight);
+        else if (provider == GDX12UpscalerProvider::NIS)
+            return static_cast<GDX12NISUpscalePass&>(*pass).RenderSize(outputWidth, outputHeight);
     }
     catch (const std::exception&) {} // Unsupported adapter/preset or SDK initialization failure.
     return {};

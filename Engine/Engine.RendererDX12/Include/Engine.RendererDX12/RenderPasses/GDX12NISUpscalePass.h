@@ -9,6 +9,7 @@ public:
     static constexpr UINT CoefficientCount = 2;
     static D3D12_RESOURCE_DESC CoefficientTextureDesc();
     explicit GDX12NISUpscalePass(float ratio = 1.5f);
+    std::pair<UINT, UINT> RenderSize(UINT width, UINT height) const;
     void Setup(GDX12DeviceResources* resources, RenderPipelineCommonData* common) override;
     void QueryRenderTargetResolution() override;
     void Initialize() override;
