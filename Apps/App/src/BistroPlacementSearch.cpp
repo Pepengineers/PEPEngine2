@@ -402,7 +402,6 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _primaryPostSettings.reset();
     _primaryPostSample.reset();
     _hotFullTrial = 0;
-    _losingPostLayouts.clear();
     _saturatedProbes = _otherStageProbes = 0;
     _pendingRecheck = {};
     _completedRecheckControl.reset();
@@ -575,56 +574,6 @@ void Search::QueuePerformanceRestorations()
             std::fill(restored.Owners.begin() + _firstLocalShadow, restored.Owners.end(), _stagePeer);
         Schedule(std::move(restored), "restore " + std::string(_techniques[i].Pass), true, leader.PassId, leader.Id);
     }
-}
-
-std::optional<Trial> Search::NextQualityPolicyProbe(BistroBenchmarkData::RunJournal& journal)
-{
-    if (_profile != Quality || !_stageAnchor || _stageAnchor->Remote || _stageFinalIssued) return {};
-    const auto* control = MatchingControl(*_stageAnchor);
-    if (!control || control->Remote) return {};
-
-    struct Policy { size_t Role; TechniqueId Technique; int Sync; const char* Label; };
-    constexpr Policy policies[]{
-        {AO, TechniqueId::AmbientOcclusion, 0, "AO previous"},
-        {CloudPicture, TechniqueId::CloudPicture, 2, "CloudPicture latest"}
-    };
-    for (const auto& policy : policies)
-    {
-        if (!control->Activity[size_t(policy.Technique)]) continue;
-        for (const auto peer : _adapters)
-        {
-            if (!CanAddWorkOn(peer)) continue;
-            auto config = control->Settings;
-            config.Owners[policy.Role] = peer;
-            config.Sync[policy.Role] = policy.Sync;
-            if (policy.Role == AO) config.RemoteAOFilter = true;
-            config = Canonical(std::move(config));
-            if (config.Owners[policy.Role] != peer || config.Sync[policy.Role] != policy.Sync ||
-                !PreservesStageAssignments(config) || !SupportsImage(config) || !_dispatched.insert(config).second) continue;
-            _scheduled.insert(config);
-            auto trial = Make(config, std::string("isolated ") + policy.Label + " on GPU " + std::to_string(peer), false);
-            trial.Candidate = CandidateClass::Priority;
-            trial.RequireLive = true;
-            trial.ExpectedRender = control->Render;
-            trial.ExpectedPresentOwner = control->PresentOwner;
-            trial.SourcePass = control->PassId;
-            trial.SourceTrial = control->Id;
-            EstimateTransfers(trial);
-            ++_otherStageProbes;
-            journal.TrialField(trial.Id, "CommonWindowControlTrial", std::to_string(control->Id));
-            return trial;
-        }
-    }
-    return {};
-}
-
-bool Search::LostPostLayout(const Config& settings) const
-{
-    // Quality increases inherit the same device placement. A different transfer or image mode is a new candidate.
-    return std::any_of(_losingPostLayouts.begin(), _losingPostLayouts.end(), [&](const Config& lost) {
-        return lost.Owners == settings.Owners && lost.Sync == settings.Sync && lost.Provider == settings.Provider &&
-            lost.Preset == settings.Preset && lost.RemoteAOFilter == settings.RemoteAOFilter;
-    });
 }
 
 const Result* Search::MatchingControl(const Result& full) const
@@ -1120,9 +1069,6 @@ std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal
     bool canProbe, bool canCompare)
 {
     if (_stageFinalIssued || _pendingRecheck.front()) return {};
-    // Extra placement time can become available after the scheduler's initial budget check.
-    if (canProbe)
-        if (auto policy = NextQualityPolicyProbe(journal)) return policy;
     if (!Upscaled()) return canProbe ? NextProbe(journal) : std::nullopt;
     if (_inheritedLayout)
     {
@@ -1542,11 +1488,6 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
             queue.pop_front();
             _proposals.erase(trial.Settings);
         }
-        if (LostPostLayout(trial.Settings))
-        {
-            journal.TrialField(trial.Id, "Status", "skipped: Post placement lost its full route");
-            continue;
-        }
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
         const auto previous = _short.find(trial.Settings);
         const bool needsLiveTiming = trial.RequireLive && previous != _short.end() && previous->second.Reused;
@@ -1571,11 +1512,6 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
     {
         auto trial = std::move(_deferredTransfers.front());
         _deferredTransfers.pop_front();
-        if (LostPostLayout(trial.Settings))
-        {
-            journal.TrialField(trial.Id, "Status", "skipped: Post placement lost its full route");
-            continue;
-        }
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
         const auto previous = _short.find(trial.Settings);
         if (previous != _short.end() && (!trial.RequireLive || !previous->second.Reused)) continue;
@@ -1685,7 +1621,6 @@ const Result* Search::Finalist() const
 
 bool Search::FullRouteCovered(const Result& sample) const
 {
-    if (LostPostLayout(sample.ConfirmationSettings)) return true;
     if (_failedFullRoutes.count({sample.ConfirmationSettings, sample.Render, sample.PresentOwner})) return true;
     bool hasConfig = false;
     for (const auto& result : _confirmed)
@@ -1972,18 +1907,6 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 journal.TrialField(trial.Id, "PlacementComparison", "full route credited to measured owners");
             _confirmed.push_back(result);
             _referencesChanged = true;
-            if (_profile == Quality && _stageAnchor && !_stageAnchor->Remote && result.Remote &&
-                result.Settings.Owners[Post] >= 0 && result.Output == _stageAnchor->Output &&
-                result.Render == _stageAnchor->Render && Better(*_stageAnchor, result))
-            {
-                _losingPostLayouts.push_back(result.Settings);
-                if (const auto* parent = PlacementSample(_qualityUpgradeParent); parent && LostPostLayout(parent->Settings))
-                    _qualityUpgradeParent = 0;
-                _stageFinalIssued = false;
-                if (_hotFullTrial == trial.Id) _hotFullTrial = 0;
-                journal.TrialField(trial.Id, "PostFullRouteControlTrial", std::to_string(_stageAnchor->Id));
-                journal.TrialField(trial.Id, "PostFullRouteOutcome", "lost to Single GPU; continue with untested placements");
-            }
             if (hybridFull && _nativeHybrid->Confirmed && !_stageFinalIssued)
             {
                 _qualityUpgradeParent = 0;
@@ -4004,7 +3927,7 @@ const Trial* Search::PendingWinningTransferProbe(bool extraOnly) const
 {
     if (!_winningTransferProbe || _stageFinalIssued) return nullptr;
     const auto& trial = *_winningTransferProbe;
-    if (LostPostLayout(trial.Settings) || _failedProbes.count(trial.Settings) || !PreservesStageAssignments(trial.Settings) || !SupportsImage(trial.Settings)) return nullptr;
+    if (_failedProbes.count(trial.Settings) || !PreservesStageAssignments(trial.Settings) || !SupportsImage(trial.Settings)) return nullptr;
     const auto* base = MeasuredPlacement(trial.SourceTrial);
     if (!base) return nullptr;
     const auto [first, last] = _short.equal_range(trial.Settings);

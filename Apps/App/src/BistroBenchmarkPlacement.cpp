@@ -1523,12 +1523,6 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
             advance();
             return;
         }
-        if (Seconds(now, _phaseDeadline) >= probeAndFull)
-            if (auto trial = _placementSearch.NextQualityPolicyProbe(_journal))
-            {
-                start(std::move(*trial));
-                return;
-            }
         if (_placementProfile == BistroPlacement::Performance && _placementSearch.RemoteUpscaled())
             if (const auto* finalist = _placementSearch.FinalStageChallenger(false))
             {
