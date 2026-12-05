@@ -24,7 +24,6 @@ class SceneLighting
 		uint64_t Sun = 0, Local = 0, ProbePose = 0, ShadowBaseline = 0, SunPose = 0, LocalPose = 0;
 	};
 	ShadowMemory AllocatedShadowMemory(Id owner, UINT sunResolution) const;
-	uint64_t AllocatedSsrTargets(UINT width, UINT height) const;
 	void Freeze(SceneGeometry&, UINT slot, const std::shared_ptr<QueueSubmission>&, Id aoDevice,
 	            bool allowEarlyNormals, bool asyncQueues);
 	void RetireShadowSkinInputs(UINT slot);

@@ -463,8 +463,7 @@ std::string SceneReplicaMemoryLimit(GDX12Device& owner, uint64_t localBytes, uin
 
     const uint64_t dedicated = owner.GetDeviceFeatures().DedicatedVideoMemory;
     const uint64_t limit = !architecture.UMA && dedicated ? (std::min)(local.Budget, dedicated) : local.Budget;
-    const uint64_t headroom = (std::max)(64 * MiB, limit / 20);
-    const uint64_t available = limit - (std::min)(limit, local.CurrentUsage + headroom);
+    const uint64_t available = limit - (std::min)(limit, local.CurrentUsage);
     const uint64_t needed = localBytes + (architecture.UMA ? uploadBytes : 0);
     if (needed > available)
         return "replica and technique need about " + std::to_string((needed + MiB - 1) / MiB) +

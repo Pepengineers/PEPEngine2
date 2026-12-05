@@ -621,11 +621,15 @@ class BistroApplication final : public App
 		Locator.GetModule<SceneManagerModule>()->Uninitialize();
 		_map.reset();
 		if (_memoryResident)
+		{
+			_memoryResident->Probes.clear();
+			_memoryResident->Canvases = {};
 			for (size_t i = 0; i < _memoryResident->Allocations.size(); ++i)
 				if (i != size_t(BistroMemory::Resource::Geometry) && i != size_t(BistroMemory::Resource::Textures) &&
-				    i != size_t(BistroMemory::Resource::GBuffer) && i != size_t(BistroMemory::Resource::Sun) &&
-				    i != size_t(BistroMemory::Resource::LocalShadows))
+				    i != size_t(BistroMemory::Resource::GBuffer) && i != size_t(BistroMemory::Resource::PrepassNormals) &&
+				    i != size_t(BistroMemory::Resource::Sun) && i != size_t(BistroMemory::Resource::LocalShadows))
 					_memoryResident->Allocations[i] = {};
+		}
 		_residentPeerMemory.clear();
 		_peerReplicaStatus.clear();
 		_memoryRevision = UINT64_MAX;
@@ -781,7 +785,7 @@ class BistroApplication final : public App
 		    settings.Int(L"Render.Upscaler.Quality")))
 			return "TAA upscaling is unavailable in automatic Bistro search";
 		const auto admission = PredictSdkGrid(_memoryOutput, settings);
-		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid);
+		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid, true);
 		if (reason.empty())
 			Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = admission;
 		return reason;
@@ -862,9 +866,8 @@ class BistroApplication final : public App
 	static void ObserveWaterRing(BistroMemory::Footprint& resident, uint64_t shared)
 	{
 		if (!resident.UnifiedMemory) return;
-		auto& water = resident.Allocations[size_t(BistroMemory::Resource::Water)];
-		const uint64_t predicted = (std::min)(water.Size, resident.WaterSharedBytes);
-		water.Size = water.Size - predicted + (std::min)(predicted, shared);
+		auto& ring = resident.Allocations[size_t(BistroMemory::Resource::WaterShared)];
+		ring.Size = (std::min)(ring.Size, shared);
 	}
 
 	uint64_t WaterSharedResident(const ConsoleModule& console, const ConsoleVariablePatch& patch) const
@@ -874,7 +877,8 @@ class BistroApplication final : public App
 		return owner >= 0 ? _bistroPipeline->WaterSharedBytes(BistroRender::Id(owner + 1)) : 0;
 	}
 
-	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {})
+	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {},
+	                        bool reportAdmission = false)
 	{
 		if (!size.first || !size.second) return {};
 		if (const auto error = ReplicaPlacementError(patch); !error.empty()) return error;
@@ -911,17 +915,10 @@ class BistroApplication final : public App
 		const auto shared = WaterSharedResident(*console, patch);
 		if (const auto reason = BistroMemory::CheckWorkingMemory(*device, required, resident, shared, true); !reason.empty())
 			return reason;
-		const auto& before = resident.LocalNis;
-		const auto& next = required.LocalNis;
-		// Different effect settings can still use the same local NIS and engine-owned render targets.
-		// SDK contexts and motion-blur tiles have independent replacement lifetimes.
-		const auto post = size_t(BistroMemory::Resource::Post);
-		const bool changedPost = _map && resident.Allocations[post].Size &&
-			resident.Allocations[post].Shape != required.Allocations[post].Shape;
-		const auto retainedPost = changedPost && before.SameStack(next) ? _bistroPipeline->ReusableNisTargets(
-			next.Grid.first, next.Grid.second, next.Display.first, next.Display.second,
-			before.Ssr && next.Ssr, before.Dof && next.Dof, before.MotionBlur && next.MotionBlur) : 0;
-		const auto admission = BistroMemory::Check(*device, required, resident, retainedPost);
+		const auto admission = BistroMemory::Check(*device, required, resident);
+		if (reportAdmission && admission.Known && admission.Required != BistroMemory::Unknown)
+			Log::Info("Memory", device->GetDeviceFeatures().Name, " quality probe: additional ", admission.Required,
+				" bytes, available ", admission.Available, " bytes");
 		if (!admission.Fits()) return device->GetDeviceFeatures().Name + " " + admission.Reason();
 		return CheckPeerMemory(size, patch, internal);
 	}
@@ -1166,6 +1163,15 @@ class BistroApplication final : public App
 			const auto id = submit.SelectAdapter(index);
 			if (id)
 				_residentPeerMemory[index] = BistroMemory::Demand(*console, submit.Device(id), _memoryOutput, LiveMemoryScene(), {}, internal, index);
+		}
+		if (reconstruction.Effective != reconstruction.Requested.Provider || !reconstruction.FallbackReason.empty())
+		{
+			const auto clearContext = [](BistroMemory::Footprint& footprint) {
+				footprint.Allocations[size_t(BistroMemory::Resource::Reconstruction)] = {};
+				footprint.Allocations[size_t(BistroMemory::Resource::NisTables)] = {};
+			};
+			clearContext(*_memoryResident);
+			for (auto& entry : _residentPeerMemory) clearContext(entry.second);
 		}
 		_residentOutput = _memoryOutput;
 		_memoryRevision = IConsoleVariable::ValueRevision();

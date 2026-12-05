@@ -20,8 +20,6 @@ class ScenePostUI
 	explicit ScenePostUI(RenderPipelineContext&);
 	~ScenePostUI();
 	GDX12ReconstructionPass& Reconstruction();
-	uint64_t ReusableNisTargets(UINT width, UINT height, UINT outputWidth, UINT outputHeight,
-	                            bool dof, bool motionBlur);
 	std::vector<GDX12RenderPass*> Passes();
 	bool UpdatePostOwner(RenderPipelineContext&, const std::shared_ptr<QueueSubmission>&, Id);
 	using Devices = std::array<std::pair<std::string_view, Id>, 5>;

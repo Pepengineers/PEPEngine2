@@ -56,12 +56,6 @@ class BistroRenderPipeline final : public IRenderPipeline
 	{
 		return _lighting ? _lighting->AllocatedShadowMemory(owner, sunResolution) : BistroRender::SceneLighting::ShadowMemory{};
 	}
-	uint64_t ReusableNisTargets(UINT width, UINT height, UINT outputWidth, UINT outputHeight,
-	                            bool ssr, bool dof, bool motionBlur) const
-	{
-		const auto lighting = ssr && _lighting ? _lighting->AllocatedSsrTargets(width, height) : 0;
-		return lighting + (_post ? _post->ReusableNisTargets(width, height, outputWidth, outputHeight, dof, motionBlur) : 0);
-	}
 	uint64_t WaterSharedBytes(BistroRender::Id owner) const
 	{
 		return _lighting ? _lighting->Water().SharedBytes(owner) : 0;

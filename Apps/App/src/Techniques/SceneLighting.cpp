@@ -256,15 +256,6 @@ bool SceneLighting::HasRemoteShadowInputs(QueueSubmission& submissions, Id owner
 	});
 }
 
-uint64_t SceneLighting::AllocatedSsrTargets(UINT width, UINT height) const
-{
-	if (!_ssr) return 0;
-	uint64_t bytes = 0;
-	for (auto* image : {&_ssr->_color, &_ssr->_fallback, &_ssr->_radiance, &_ssr->_roughness, &_ssr->_motion})
-		bytes += GDX12RenderHelpers::AllocatedTextureBytes(image, width, height);
-	return bytes;
-}
-
 void SceneLighting::UpdateLocalShadowProfile(Executor& primary)
 {
 	_maskedShadowTextureSlots.reset();

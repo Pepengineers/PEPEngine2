@@ -322,22 +322,6 @@ const std::string& ScenePostUI::ReconstructionFailure() const
 	return _remotePost ? _remotePost->Stack->_reconstructionFailure : _reconstructionFailure;
 }
 
-uint64_t ScenePostUI::ReusableNisTargets(UINT width, UINT height, UINT outputWidth, UINT outputHeight,
-                                       bool dof, bool motionBlur)
-{
-	const auto& status = _reconstruction.GetStatus();
-	if (_remotePost || _resize || _reconstruction._needsInitialize || status.Effective != GDX12UpscalerProvider::NIS ||
-	    !(status.Requested == GetReconstructionSettings()) || !_reconstructionFailure.empty()) return 0;
-	auto* output = _reconstruction._output.Target;
-	uint64_t bytes = output ? GDX12RenderHelpers::AllocatedTextureBytes(output->GetTexture(), outputWidth, outputHeight) : 0;
-	if (dof)
-		bytes += GDX12RenderHelpers::AllocatedTextureBytes(&_dof._output, width, height);
-	if (motionBlur)
-		for (auto* image : {_blur._color.get(), _blur._motion.get(), _blur._velocity.get()})
-			bytes += GDX12RenderHelpers::AllocatedTextureBytes(image, width, height);
-	return bytes;
-}
-
 Id ScenePostUI::PostDevice() const
 {
 	return _remotePost ? _remotePost->Owner : 0;
