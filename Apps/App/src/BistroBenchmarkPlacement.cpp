@@ -30,7 +30,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
     _reportedMeasuredPeers.clear();
     _placementSearch = BistroPlacement::Search(_placementProfile, _launch.Level->Techniques);
     _placementSetupReserve = 2;
-    _reservePrimaryPostProbe = false;
+    _primaryPostReserveSeconds = 0;
     _comparisonBudgets.clear();
     _imageOwnerActive = false;
     _comparisonDeadline = {};
@@ -1090,7 +1090,6 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
     }
 
     const bool postOwnerBudget = UsesPostOwnerBudget();
-    const double controlReserve = _reservePrimaryPostProbe ? PlacementProbeCost() : 0.;
     const bool comparing = _trial.Comparison && !_trial.Reference;
     auto deadline = comparing ? _comparisonDeadline : _phaseDeadline;
     if (postOwnerBudget)
@@ -1100,14 +1099,14 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
             std::chrono::duration<double>(_comparisonBudgetPerGpu - budget.Spent));
         const auto reserved = _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve : PlacementFullReserve();
         deadline = std::min(ownerEnd, _placementDeadline - std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(reserved + controlReserve)));
+            std::chrono::duration<double>(reserved + _primaryPostReserveSeconds)));
     }
     const bool stalled = !_trial.InspectImage && _placementSearch.RemotePhase() &&
         !_placementInitialProbesReady && Seconds(_placementLegStarted, now) >= PlacementProbeCost();
     // Budget the handoff from discovery to the FPS probe, or from the FPS probe to the full route.
     const double reserve = postOwnerBudget ? 0 : _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve :
         _trial.Full && !_placementSearch.ReservesAnotherFinal(_trial) ? 0 : PlacementFullReserve();
-    const auto placementReserve = reserve + (postOwnerBudget ? 0. : controlReserve);
+    const auto placementReserve = reserve + (postOwnerBudget ? 0. : _primaryPostReserveSeconds);
     if (!stalled && Seconds(now, deadline) > placementReserve) return false;
 
     if (!stalled && !postOwnerBudget && !_calibrating && !_trial.InspectImage && !_trial.Comparison && !_imageOwnerActive &&
@@ -1380,7 +1379,7 @@ bool BistroBenchmark::TryUsePlacementExtra(Clock::time_point now, double require
     const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
     if (inFlight && !_placementSearch.CanContinueWithExtra(*inFlight)) return false;
 
-    const auto nextProbeReserve = PlacementProbeAndFullReserve() + (_reservePrimaryPostProbe ? PlacementProbeCost() : 0.);
+    const auto nextProbeReserve = PlacementProbeAndFullReserve() + _primaryPostReserveSeconds;
     if (_placementPhase == SearchPhase::RemoteUpscaled && Seconds(now, baseEnd) < nextProbeReserve)
     {
         // The Upscaled base can no longer pay for a probe. Release unused SDK time for placement.
@@ -1443,7 +1442,7 @@ void BistroBenchmark::AccountPostOwnerTrial(Clock::time_point now)
 void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
     const BistroPlacement::Result& finalist)
 {
-    _reservePrimaryPostProbe = false;
+    _primaryPostReserveSeconds = 0;
     if (_placementSearch.NeedsPrimaryPostControl(finalist))
     {
         const auto now = Clock::now();
@@ -1462,20 +1461,14 @@ void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& cons
         if (!canProbe && _placementSearch.NeedsPrimaryPostControl(finalist))
             _journal.TrialField(finalist.Id, "PrimaryPostControl", "insufficient time for the control and full route");
     }
-    const auto& choice = _placementSearch.ChoosePostFinalist(finalist);
-    if (_placementSearch.PrimaryPostFinalCovered(choice))
-        _journal.TrialField(finalist.Id, "PlacementFinal", "reused confirmed full route on the primary GPU");
-    else
+    const auto now = Clock::now();
+    const auto fullCost = PlacementFullCost();
+    if (Seconds(now, _phaseDeadline) >= fullCost || TryUsePlacementExtra(now, fullCost, &finalist.ConfirmationSettings))
     {
-        const auto now = Clock::now();
-        const auto fullCost = PlacementFullCost();
-        if (Seconds(now, _phaseDeadline) >= fullCost || TryUsePlacementExtra(now, fullCost, &choice.ConfirmationSettings))
-        {
-            BeginPlacementTrial(world, console, pipeline, _placementSearch.Confirm(choice));
-            return;
-        }
-        _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus", "final confirmation skipped by budget");
+        BeginPlacementTrial(world, console, pipeline, _placementSearch.Confirm(finalist));
+        return;
     }
+    _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus", "final confirmation skipped by budget");
     AdvancePlacementPhase();
     BeginNextPlacementPhase(world, console, pipeline);
 }
@@ -1483,7 +1476,7 @@ void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& cons
 void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
     Clock::time_point now)
 {
-    _reservePrimaryPostProbe = false;
+    _primaryPostReserveSeconds = 0;
     const bool inBase = !_placementSearch.ExtraPlacementActive();
     if (inBase && _phaseExtraStart != Clock::time_point{})
     {
@@ -1518,16 +1511,27 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
     {
         if (_placementSearch.StageFinalIssued())
         {
+            if (const auto* local = _placementSearch.PendingPrimaryPostFull(_trial))
+            {
+                if (Seconds(now, _phaseDeadline) >= fullCost || TryUsePlacementExtra(now, fullCost, &local->ConfirmationSettings))
+                {
+                    start(_placementSearch.Confirm(*local));
+                    return;
+                }
+                _journal.TrialField(local->Id, "PrimaryPostControl", "kept the existing Single GPU full route: insufficient time for a matched full route");
+            }
             advance();
             return;
         }
         if (_placementProfile == BistroPlacement::Performance && _placementSearch.RemoteUpscaled())
             if (const auto* finalist = _placementSearch.FinalStageChallenger(false))
             {
-                _reservePrimaryPostProbe = _placementSearch.NeedsPrimaryPostControl(*finalist);
-                const double nextProbeAndControl = probeAndFull + PlacementProbeCost();
-                if (_trial.PrimaryPostControl || (_reservePrimaryPostProbe && Seconds(now, _phaseDeadline) < nextProbeAndControl &&
-                    !(_placementSearch.CanContinueWithExtra(finalist->ConfirmationSettings) && TryUsePlacementExtra(now, nextProbeAndControl))))
+                // Keep one full route for MGPU and time to measure the local control at the same resolution.
+                if (_placementSearch.NeedsPrimaryPostControl(*finalist))
+                    _primaryPostReserveSeconds = PlacementProbeCost() + fullCost;
+                const double nextProbeAndFinals = probeAndFull + _primaryPostReserveSeconds;
+                if (_trial.PrimaryPostControl || (_primaryPostReserveSeconds > 0 && Seconds(now, _phaseDeadline) < nextProbeAndFinals &&
+                    !(_placementSearch.CanContinueWithExtra(finalist->ConfirmationSettings) && TryUsePlacementExtra(now, nextProbeAndFinals))))
                 {
                     ConfirmPlacementFinalist(world, console, pipeline, *finalist);
                     return;
@@ -1599,7 +1603,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
         const bool canCompare = canUsePostReserve && Seconds(now, _placementDeadline) >= probeAndFull;
         const auto recheckCost = PlacementSupplementalCost();
         const auto recheck = [&](double nextProbeCost) {
-            const auto available = Seconds(Clock::now(), baseEnd) - fullReserve - (_reservePrimaryPostProbe ? PlacementProbeCost() : 0.);
+            const auto available = Seconds(Clock::now(), baseEnd) - fullReserve - _primaryPostReserveSeconds;
             return _placementSearch.NextPlacementRecheck(available, recheckCost, nextProbeCost, _journal);
         };
         if (!_placementSearch.SingleTransfersPending())

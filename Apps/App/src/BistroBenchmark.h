@@ -460,7 +460,7 @@ private:
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
     double _placementSetupReserve = 2;
-    bool _reservePrimaryPostProbe = false;
+    double _primaryPostReserveSeconds = 0;
     struct PlacementCheckpoint
     {
         Window Range;

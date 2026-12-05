@@ -531,13 +531,14 @@ Search::StageSelection Search::SelectStage() const
 {
     if (!_stageAnchor) return {};
     const auto* anchor = &*_stageAnchor;
-    if (_primaryPostSample && PrimaryPostFinalCovered(*_primaryPostSample))
+    if (_profile == Performance && RemoteUpscaled())
         if (const auto* local = BestReference(true); local && Better(*local, *anchor)) anchor = local;
     std::vector<const Result*> candidates{anchor};
     for (const auto& result : _confirmed)
         if (result.Settings.Upscaled() == Upscaled() && EligiblePlacement(result))
             candidates.push_back(&result);
     StageSelection selection{SelectBest(candidates)};
+    selection.ComparedAnchor = anchor->Id;
     if (selection.Leader != anchor)
         selection.Transfer = selection.Leader;
     else
@@ -612,7 +613,7 @@ std::optional<Trial> Search::NextStageControl(BistroBenchmarkData::RunJournal& j
 
 void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix)
 {
-    const auto [best, transfer, criterion] = SelectStage();
+    const auto [best, transfer, criterion, comparedAnchor] = SelectStage();
     const auto* leader = best;
     if (_remote && !RemotePhase()) leader = BestReference(Upscaled());
     if (leader)
@@ -667,7 +668,7 @@ void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::strin
         ImageModeName(_stageAnchor->Settings.Mode()) + ": next-stage anchor trial " + std::to_string(best->Id) +
         (won || newPrimary ? " (new full-route leader)" : " (previous layout retained)"));
     _stageLeaders[Upscaled()] = *best;
-    _stageComparisons[Upscaled()] = {_stageAnchor->Id, transfer ? transfer->Id : 0, criterion};
+    _stageComparisons[Upscaled()] = {comparedAnchor, transfer ? transfer->Id : 0, criterion};
     _stageAnchor.reset();
     _transferAnchor.reset();
 }
@@ -1349,19 +1350,15 @@ std::optional<Trial> Search::NextPrimaryPostControl(const Result& finalist, cons
     return {};
 }
 
-const Result& Search::ChoosePostFinalist(const Result& remote) const
+const Result* Search::PendingPrimaryPostFull(const Trial& remoteFull) const
 {
-    if (_primaryPostChallenger != remote.Id || !_primaryPostSample) return remote;
-    const auto& measured = WithExtraWindows(remote);
-    const bool localWins = HasSupplementalPlacementWindows(measured) ?
-        Better(PlacementSampleWithEightWindows(*_primaryPostSample), PlacementSampleWithEightWindows(measured), false, true) :
-        Better(*_primaryPostSample, remote, false, true);
-    return localWins ? *_primaryPostSample : remote;
-}
-
-bool Search::PrimaryPostFinalCovered(const Result& selected) const
-{
-    return _primaryPostSample && selected.Id == _primaryPostSample->Id && QualityFull(selected.Settings, &selected);
+    if (!_primaryPostSample || !_stageFinalIssued || !remoteFull.Full || remoteFull.PrimaryPostControl ||
+        remoteFull.SourceTrial != _primaryPostChallenger || QualityFull(_primaryPostSample->Settings, &*_primaryPostSample))
+        return nullptr;
+    const auto confirmed = std::find_if(_confirmed.begin(), _confirmed.end(), [&](const Result& result) {
+        return result.Id == remoteFull.Id && result.Remote && result.PassId && !result.Reused;
+    });
+    return confirmed == _confirmed.end() ? nullptr : &*_primaryPostSample;
 }
 
 std::optional<Trial> Search::NextPlacementRecheck(double available, double cost, double nextProbeCost,
@@ -1724,8 +1721,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             {
                 _primaryPostSample = result;
                 _primaryPostSample->ConfirmationSettings = result.Settings;
-                journal.TrialField(trial.Id, "PrimaryPostControl", ChoosePostFinalist(*remote).Id == result.Id ?
-                    "primary GPU selected for full route" : "remote Post selected for full route");
+                journal.TrialField(trial.Id, "PrimaryPostControl", "primary GPU measured at the remote Post finalist render size");
             }
             else journal.TrialField(trial.Id, "PrimaryPostControl", "no comparable local measurement; retain remote Post");
             return;
@@ -1742,12 +1738,6 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         }
         else
         {
-            if (!result.Valid && !result.PassId)
-            {
-                _primaryPostSample.reset();
-                _primaryPostSettings.reset();
-                _stageFinalIssued = false;
-            }
             journal.TrialField(trial.Id, "PrimaryPostControl", "primary finalist did not reproduce the measured route");
         }
         return;
@@ -2103,12 +2093,7 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
             }
             ReportResult(journal, prefix + "SingleGPU.", reference);
             ReportResult(journal, prefix + "MultiGPU.", remote);
-            if (upscaled && reference && !remote && _primaryPostSample && PrimaryPostFinalCovered(*_primaryPostSample))
-            {
-                journal.Config(prefix + "Winner", "Single GPU");
-                journal.Config(prefix + "Comparison", "primary GPU confirmed after the matched-resolution Post comparison");
-            }
-            else if (reference && !remote && _fullMemorySkips[upscaled])
+            if (reference && !remote && _fullMemorySkips[upscaled])
                 journal.Config(prefix + "Comparison", "no confirmed MGPU full route; memory admission skipped " +
                     std::to_string(_fullMemorySkips[upscaled]) + " full-route attempts before measurement");
             else if (!reference || !remote)

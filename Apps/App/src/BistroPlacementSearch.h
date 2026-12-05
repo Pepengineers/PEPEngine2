@@ -349,8 +349,7 @@ public:
     bool NeedsPrimaryPostControl(const Result& finalist) const;
     std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
         BistroBenchmarkData::RunJournal& journal, bool canProbe = true);
-    const Result& ChoosePostFinalist(const Result& remote) const;
-    bool PrimaryPostFinalCovered(const Result& selected) const;
+    const Result* PendingPrimaryPostFull(const Trial& remoteFull) const;
     const Trial* PendingWinningTransferProbe(bool extraOnly = false) const;
     std::optional<Trial> NextWinningTransferProbe();
     std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch, size_t winningTransferSource = 0);
@@ -462,6 +461,7 @@ private:
         const Result* Leader = nullptr;
         const Result* Transfer = nullptr;
         const char* Criterion = nullptr;
+        size_t ComparedAnchor = 0;
     };
     StageSelection SelectStage() const;
     const Result* MatchingControl(const Result& full) const;
