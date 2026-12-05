@@ -96,7 +96,7 @@ inline const Placement Placements[]{
     {L"Render.Shadows.Sun.Adapter", "SunShadowAdapter", L"Render.Shadows.Sun.CrossSync", {1, 3}},
     {L"Render.Sky.Clouds.Adapter", "VolumetricCloudsAdapter"},
 };
-inline constexpr size_t AO = 0, Water = 3, Wind = 4, Post = 11, HUD = 12, SunShadow = 13, Clouds = 14;
+inline constexpr size_t AO = 0, Water = 3, Wind = 4, CloudPicture = 5, Post = 11, HUD = 12, SunShadow = 13, Clouds = 14;
 inline constexpr size_t FirstProbe = std::size(Placements);
 inline constexpr auto WaterQuality = size_t(TechniqueId::Water);
 inline constexpr auto ProbeQuality = size_t(TechniqueId::ReflectionProbes);
@@ -345,6 +345,7 @@ public:
     std::optional<Trial> NextNativeHybridProbe(BistroBenchmarkData::RunJournal& journal);
     const Result* NativeHybridFinalist(bool extraOnly = false) const;
     std::optional<Trial> ConfirmNativeHybrid(bool continueSearch);
+    std::optional<Trial> NextQualityPolicyProbe(BistroBenchmarkData::RunJournal& journal);
     const Result* FinalStageChallenger(bool extraOnly) const;
     bool NeedsPrimaryPostControl(const Result& finalist) const;
     std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
@@ -434,6 +435,7 @@ private:
     bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
     bool PreservesNativeHybridActivity(const Result& result) const;
     void InheritNativeHybrid(const Config& config, size_t sourceTrial);
+    bool LostPostLayout(const Config& settings) const;
     bool EligiblePlacement(const Result& result) const;
     void SchedulePlacementSdkAlternatives(const Config& config, std::int64_t sourcePass, size_t sourceTrial);
     void ComparePlacement(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
@@ -591,6 +593,7 @@ private:
     std::optional<Result> _primaryPostSample;
     std::multimap<Config, Result> _localUpscaledProbes;
     size_t _hotFullTrial = 0;
+    std::vector<Config> _losingPostLayouts;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
     std::array<const Result*, 3> _pendingRecheck{};
     std::optional<size_t> _completedRecheckControl;
