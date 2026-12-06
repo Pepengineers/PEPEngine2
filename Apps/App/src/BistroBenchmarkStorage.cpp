@@ -256,7 +256,7 @@ std::vector<Field> ReadFields(Statement& query)
 constexpr auto CatalogFields = R"sql(
     SELECT name,value FROM run_field WHERE run_id=? AND (
         name IN ('Mode','Profile','MapId','RouteId','RouteVersion','RouteSeconds','PaintingHoldSeconds',
-            'MeasurementVersion','WarmupSeconds','RequestedOutput','Render.Display.OutputResolution','FinalStatus','StopReason',
+            'MeasurementVersion','WarmupSeconds','RequestedOutput','Render.Display.OutputResolution','FinalStatus','StopReason','FailureReason',
             'SelectedImage','RunId','RunDate','PrimaryAdapter','MeasuredPeer','FinalMask','MinimumFps') OR
         name LIKE 'MaskBit%' OR ((name LIKE 'Native.%' OR name LIKE 'Upscaled.%') AND
             (name LIKE '%.FPS' OR name LIKE '%.Trial' OR name LIKE '%.PassId' OR name LIKE '%.Status' OR name LIKE '%.Output'))

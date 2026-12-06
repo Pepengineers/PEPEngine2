@@ -13,7 +13,9 @@
 #include "Engine.RendererDX12/GDX12Reconstruction.h"
 #include "Engine.RendererDX12/GDX12RenderHelpers.h"
 #include "Engine.RendererDX12/GDX12Sky.h"
+#include "Engine.RendererDX12/RenderPasses/GDX12DepthOfFieldPass.h"
 #include "Engine.RendererDX12/RenderPasses/GDX12NISUpscalePass.h"
+#include "Engine.RendererDX12/RenderPasses/GDX12SSSRPass.h"
 
 #include <algorithm>
 #include <array>
@@ -341,13 +343,19 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
         const UINT cascades = value(L"Render.Shadows.Sun.CascadeCount");
         const UINT nearCount = value(L"Render.Shadows.Sun.NearCascades");
         const UINT16 remoteCount = local(sunOwner) ? 0 : UINT16(cascades - (std::min)(cascades, nearCount));
+        // Latest retains a separate Exact lane to render cascades when no publication can be reused.
+        const UINT ownerLanes = remoteCount ? 1u + UINT(value(L"Render.Shadows.Sun.CrossSync") == UINT(ShadowCrossSync::Latest)) : 0u;
         const auto tileShape = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_TYPELESS, sun, sun, remoteCount, 1, 1, 0,
             primary ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         const Bytes tiles = remoteCount ? size(tileShape) : 0;
         const Bytes shared = uma && remoteCount ? transfer(tileShape) : 0;
         if (primary || remoteCount)
-            add(Resource::Sun, Multiply(Add(atlas, Add(tiles, shared)), frames), {sun, frames, remoteCount, ownerKey(sunOwner)});
-        sunPoseLanes = !primary && remoteCount ? 1u : 0u;
+        {
+            const Bytes atlases = Multiply(atlas, primary ? 1u : ownerLanes);
+            const Bytes transfers = Multiply(Add(tiles, shared), ownerLanes);
+            add(Resource::Sun, Multiply(Add(atlases, transfers), frames), {sun, frames, remoteCount, ownerKey(sunOwner), ownerLanes});
+        }
+        sunPoseLanes = primary ? 0u : ownerLanes;
     }
     const auto profile = GetLocalShadowProfile(value(L"Render.Shadows.Local.Resolution"));
     const UINT pages = value(L"Render.Shadows.Local.AtlasCount");
@@ -568,14 +576,16 @@ inline Footprint Demand(const ConsoleModule& console, GDX12Device& device, Size 
     if (primary)
     {
         add(Resource::PostColor, pixels * 8, {width, height});
-        if (ssr) add(Resource::SSR, pixels * 64, {width, height});
+        if (ssr && !GDX12SSSRPass::UnsupportedReason(device))
+            add(Resource::SSR, pixels * 64, {width, height});
     }
     if (primary || owns(post))
     {
         // The primary stack can retain resources while remote Post runs and handles fallback.
         const Bytes stack = ownerKey(post);
         if (blur) add(Resource::MotionBlur, pixels * 16, {width, height, stack});
-        if (dof) add(Resource::Dof, pixels * 24, {width, height, stack});
+        if (dof && !GDX12DepthOfFieldPass::UnsupportedReason(device))
+            add(Resource::Dof, pixels * 24, {width, height, stack});
         add(Resource::PostOutput, displayPixels * 8, {outputWidth, outputHeight, stack});
         if (frameGeneration)
             add(Resource::FrameGeneration, displayPixels * 48, {outputWidth, outputHeight, frameGeneration, stack});

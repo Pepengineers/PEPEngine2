@@ -115,6 +115,7 @@ GDX12Texture* SceneTransparency::AppendPhase(Graph& graph, std::vector<ID3D12Res
 	                                                        atmosphere[1],
 	                                                        atmosphere[2]};
 	const auto target = output->GetRTV()->CPUHandle;
+	auto* outputResource = output->GetResource()->D3DResource.Get();
 	const char* resolveName = "mesh WBOIT resolve";
 	std::vector<Access> composition;
 	if (!_opaqueContinuation) environment.AddAerialReads(graph, bindings, composition);
@@ -129,6 +130,7 @@ GDX12Texture* SceneTransparency::AppendPhase(Graph& graph, std::vector<ID3D12Res
 	_work.Add(graph, resolveName, std::move(composition),
 	          [=](auto* cmd)
 	          {
+		          cmd->DiscardResource(outputResource, nullptr);
 		          cmd->SetDescriptorHeaps(1, &heap);
 		          cmd->SetGraphicsRootSignature(composeRoot->GetRootSignature().Get());
 		          cmd->SetPipelineState(composePipeline);

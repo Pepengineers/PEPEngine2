@@ -78,7 +78,7 @@ public:
 	{
 		const Id source = NativeWork::ResourceFor(graph, bindings, from, "local shadow tile source");
 		const Id target = NativeWork::ResourceFor(graph, bindings, to, "local shadow atlas");
-		return work.Add(graph, name, {{source, Mode::Read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
+		return work.Add(graph, name, {{source, Mode::Read, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE},
 		    {target, Mode::Write, D3D12_RESOURCE_STATE_DEPTH_WRITE}}, [this, heap, srv, regions = std::move(regions)](auto* cmd)
 		{
 			cmd->SetDescriptorHeaps(1, &heap);

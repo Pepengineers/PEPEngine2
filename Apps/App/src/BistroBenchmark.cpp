@@ -144,11 +144,34 @@ void BistroBenchmark::Launch(BistroRun::Launch launch, ConsoleModule& console)
         _launch.Kind == BistroRun::Mode::Profile ? Action::MultiGPU : Action::Automatic, _launch.Profile);
 }
 
-void BistroBenchmark::AbortLaunch(std::string message, Outcome outcome)
+void BistroBenchmark::AbortLaunch(std::string message, Outcome outcome, const char* status)
 {
     _action = Action::None;
     _outcome = outcome;
     _message = std::move(message);
+    if (outcome == Outcome::Failed) SaveFailure(status, _message);
+}
+
+void BistroBenchmark::SaveFailure(const char* status, const std::string& reason)
+{
+    Log::Error("BistroBenchmark", status, ": ", reason);
+    try
+    {
+        if (!_store.IsOpen())
+        {
+            if (!_launch.Level) return;
+            _started = Clock::now();
+            OpenResult({}, _launch.Kind == BistroRun::Mode::Manual ? "manual_placement" :
+                _launch.Kind == BistroRun::Mode::Profile ? "multi_gpu_profiles" : "automatic_search");
+        }
+        _store.SetMeasuring(false);
+        _journal.Config("FailureReason", reason);
+        _journal.Config("FinalStatus", status);
+        _journal.Config("StopReason", status);
+        _store.Finish(_journal, _started);
+    }
+    catch (const std::exception& storage) { Log::Error("BistroBenchmark", "Cannot save failure to SQLite: ", storage.what()); }
+    _store.Close();
 }
 
 double BistroBenchmark::HudRemainingSeconds() const
@@ -215,11 +238,34 @@ int BistroBenchmark::QueueGroup(std::string_view name)
     return -1;
 }
 
-void BistroBenchmark::Stop(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status)
+void BistroBenchmark::Stop(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status,
+    const std::string& reason)
 {
     if (!_active) return;
-    try { Finish(world, console, pipeline, status, {}, 0, std::string_view(status) == "cancelled" ? Outcome::Cancelled : Outcome::Failed); }
-    catch (const std::exception& error) { Fail(world, console, pipeline, error.what()); }
+    if (!reason.empty())
+    {
+        _journal.Config("FailureReason", reason);
+        if (_trialPending) TrialField("FailureReason", reason);
+        _journal.Config("StopReason", status);
+        _journal.Config("FinalStatus", status);
+        _store.SetMeasuring(false);
+        try { _store.Publish(_journal); }
+        catch (const std::exception& storage) { Log::Error("BistroBenchmark", "Cannot publish failure before cleanup: ", storage.what()); }
+    }
+    try { Finish(world, console, pipeline, status, {}, 0, std::string_view(status) == "cancelled" ? Outcome::Cancelled : Outcome::Failed, reason); }
+    catch (const std::exception& cleanup)
+    {
+        _active = false;
+        if (!reason.empty()) _journal.Config("CleanupFailure", cleanup.what());
+        SaveFailure(reason.empty() ? "error" : status, reason.empty() ? cleanup.what() : reason);
+        throw;
+    }
+    catch (...)
+    {
+        _active = false;
+        SaveFailure(reason.empty() ? "error" : status, reason.empty() ? "Exception while finalizing the run" : reason);
+        throw;
+    }
 }
 
 void BistroBenchmark::Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline)
@@ -371,6 +417,11 @@ void BistroBenchmark::Update(World& world, ConsoleModule& console, RenderModule&
         _frameStart = Clock::now();
     }
     catch (const std::exception& error) { Fail(world, console, pipeline, error.what()); }
+    catch (...)
+    {
+        if (!_active && action != Action::Cancel) _action = action;
+        throw;
+    }
 }
 
 std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
@@ -830,7 +881,10 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         }
         if (_memoryCheck)
             if (const auto reason = _memoryCheck(changed); !reason.empty())
-                throw std::runtime_error(reason);
+            {
+                AbortLaunch(reason, Outcome::Failed, "memory budget");
+                return;
+            }
         Apply(console, changed);
     }
     _search = action == Action::Automatic || action == Action::Search || action == Action::Exhaustive;
@@ -877,29 +931,12 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
     SetFlightDuration(FlightSeconds.GetValue());
     SetWindows();
 
-    const auto root = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
-    auto directory = root;
-    if (_stage == Stage::Exhaustive) directory /= "Exhaustive";
-    if (_stage == Stage::Placement)
-        directory /= action == Action::PlacementRun ? "Manual" : _multiGPU ? "MultiGPU" : "SingleGPU";
-    std::filesystem::create_directories(directory);
-    const auto started = std::chrono::system_clock::now();
-    const auto stamp = started.time_since_epoch().count();
-    const auto id = std::to_string(stamp) + "-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++_runId);
-    _path = directory / ("bistro-" + id + ".ini");
-    _journal = {};
+    OpenResult(_stage == Stage::Exhaustive ? "Exhaustive" : _stage != Stage::Placement ? "" :
+        action == Action::PlacementRun ? "Manual" : _multiGPU ? "MultiGPU" : "SingleGPU",
+        action == Action::Exhaustive ? "exhaustive_search" : action == Action::Automatic ? "automatic_search" :
+        _search ? "manual_search" : action == Action::PlacementRun ? "manual_placement" :
+        _multiGPU ? "multi_gpu_profiles" : "single_gpu_profiles");
     _asyncTrialId = 0;
-    _store.Open(root, id, _path);
-    _journal.Config("RunId", id);
-    _journal.Config("MeasurementVersion", BistroBenchmarkData::MeasurementVersion);
-    const auto time = std::chrono::system_clock::to_time_t(started);
-    std::tm local{};
-    char date[11];
-    if (localtime_s(&local, &time) == 0 && std::strftime(date, sizeof(date), "%d-%m-%Y", &local))
-        _journal.Config("RunDate", date);
-    _journal.Config("MapId", _launch.Level->Id);
-    _journal.Config("RouteId", _launch.Level->Route);
-    _journal.Config("RequestedOutput", std::to_string(_launch.Output.first) + "x" + std::to_string(_launch.Output.second));
     _journal.Config("PrimaryAdapter", submissions.AdapterLabel(0));
     RecordIntegratedAdapters(_journal, submissions);
     if (action == Action::MultiGPU)
@@ -915,14 +952,6 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         _journal.Config("Before." + std::filesystem::path(name).u8string(), value);
     for (const auto& [name, value] : EffectiveConfig(render))
         _journal.Config("Before." + name, value);
-#if defined(_DEBUG) || defined(DEBUG)
-    _journal.Config("Build", "Debug");
-#else
-    _journal.Config("Build", "Release");
-#endif
-    _journal.Config("Mode", action == Action::Exhaustive ? "exhaustive_search" :
-        action == Action::Automatic ? "automatic_search" : _search ? "manual_search" :
-        action == Action::PlacementRun ? "manual_placement" : _multiGPU ? "multi_gpu_profiles" : "single_gpu_profiles");
     if (TimedSearch()) Report("BudgetSeconds", _asyncSearchBudget);
     _journal.Config("RouteVersion", "1");
     _journal.Config("RouteSeconds", RunJournal::Number(Duration()));
@@ -972,6 +1001,34 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         if (_stage == Stage::Baseline) _checkpoints.push_back({-_warmup, _initialScene});
     }
     BeginLeg(world, pipeline, {0, Duration(), 0});
+}
+
+void BistroBenchmark::OpenResult(const std::filesystem::path& directory, const char* mode)
+{
+    const auto root = Engine::Core::GetExecutableDirectory() / "BenchmarkResults";
+    std::filesystem::create_directories(root / directory);
+    const auto started = std::chrono::system_clock::now();
+    const auto stamp = started.time_since_epoch().count();
+    const auto id = std::to_string(stamp) + "-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++_runId);
+    _path = root / directory / ("bistro-" + id + ".ini");
+    _journal = {};
+    _store.Open(root, id, _path);
+    _journal.Config("RunId", id);
+    _journal.Config("MeasurementVersion", BistroBenchmarkData::MeasurementVersion);
+    const auto time = std::chrono::system_clock::to_time_t(started);
+    std::tm local{};
+    char date[11];
+    if (localtime_s(&local, &time) == 0 && std::strftime(date, sizeof(date), "%d-%m-%Y", &local))
+        _journal.Config("RunDate", date);
+    _journal.Config("MapId", _launch.Level->Id);
+    _journal.Config("RouteId", _launch.Level->Route);
+    _journal.Config("RequestedOutput", std::to_string(_launch.Output.first) + "x" + std::to_string(_launch.Output.second));
+#if defined(_DEBUG) || defined(DEBUG)
+    _journal.Config("Build", "Debug");
+#else
+    _journal.Config("Build", "Release");
+#endif
+    _journal.Config("Mode", mode);
 }
 
 void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Window window, bool nextTrial)
@@ -1818,8 +1875,9 @@ void BistroBenchmark::RestoreSettings(ConsoleModule& console, std::optional<unsi
 }
 
 void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status,
-    std::optional<unsigned> selected, double gain, Outcome outcome)
+    std::optional<unsigned> selected, double gain, Outcome outcome, const std::string& reason)
 {
+    const auto* initialStatus = status;
     std::string error;
     double presetSaveSeconds = 0;
     const auto savePreset = [&](const auto& path, const auto& patch)
@@ -1895,7 +1953,8 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             }
             const auto* winner = _manualPlacement || failed ? nullptr : _placementSearch.Winner();
             const char* finalStatus = "no confirmed result";
-            if (failed) finalStatus = _manualPlacement && std::string_view(status) != "error" ? "invalid measurement" : "error";
+            if (failed) finalStatus = std::string_view(status) == "device lost" || std::string_view(status) == "out of memory" ? status :
+                _manualPlacement && std::string_view(status) != "error" ? "invalid measurement" : "error";
             else if (outcome == Outcome::Cancelled) finalStatus = "cancelled";
             else if (winner)
             {
@@ -2018,13 +2077,14 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     }
     try
     {
-        if (!error.empty()) _journal.Config("FailureReason", error);
+        if (!error.empty()) _journal.Config(reason.empty() ? "FailureReason" : "CleanupFailure", error);
         if (presetSaveSeconds > 0) Report("PresetSaveSeconds", presetSaveSeconds);
         if (appliedWinner) _journal.Config("FinalMask", std::to_string(*selected));
         else if (timed && error.empty() && outcome == Outcome::Completed)
             _journal.Config("FinalMask", std::to_string(CurrentMask(console)));
-        _journal.Config("StopReason", status);
-        if (applicationFailed) _journal.Config("FinalStatus", "apply failed");
+        _journal.Config("StopReason", reason.empty() ? status : initialStatus);
+        if (!reason.empty()) _journal.Config("FinalStatus", initialStatus);
+        else if (applicationFailed) _journal.Config("FinalStatus", "apply failed");
         else if (!error.empty()) _journal.Config("FinalStatus", "error");
         else if (_stage != Stage::Placement)
             _journal.Config("FinalStatus", outcome == Outcome::Failed ? "error" :
@@ -2054,8 +2114,13 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
         _message = std::string("Original queues kept (") + status + ")";
     if (!error.empty())
     {
-        _message = error;
+        _message = reason.empty() ? error : reason + " | Cleanup: " + error;
         Log::Error("BistroBenchmark", _message);
+    }
+    else if (!reason.empty())
+    {
+        _message = reason;
+        Log::Error("BistroBenchmark", initialStatus, ": ", reason);
     }
     else Log::Info("BistroBenchmark", _message, "; SQLite save ms=", _store.SaveSeconds() * 1000);
 }
@@ -2064,12 +2129,9 @@ void BistroBenchmark::Fail(World& world, ConsoleModule& console, BistroRenderPip
 {
     try
     {
-        if (_active)
-        {
-            _journal.Config("FailureReason", error);
-            Finish(world, console, pipeline, "error", {}, 0, Outcome::Failed);
-        }
-        else _store.Close();
+        if (_active) Stop(world, console, pipeline, "error", error);
+        else AbortLaunch(std::move(error), Outcome::Failed);
+        return;
     }
     catch (const std::exception& cleanup)
     {

@@ -86,7 +86,7 @@ class SceneLighting
 	void Submitted(uint64_t fence);
 	void Reset();
 	void RetireLocalShadows();
-	void UpdateLocalShadowProfile(Executor& primary);
+	void UpdateLocalShadowProfile(Executor& primary, const SceneGeometry&);
 	std::string LocalShadowDistribution() const;
 	SceneTransparency& Transparency() { return *_transparency; }
 	SceneParticles& Particles() { return _transparency->Particles(); }
@@ -109,9 +109,9 @@ class SceneLighting
 	}
 
   private:
-	const std::set<UINT>& MaskedShadowTextureSlots(UINT slot) const;
+	const std::set<UINT>& MaskedShadowTextureSlots(UINT slot, const SceneGeometry&) const;
 	mutable std::optional<std::set<UINT>> _maskedShadowTextureSlots;
-	bool HasRemoteShadowInputs(QueueSubmission&, Id) const;
+	bool HasRemoteShadowInputs(QueueSubmission&, Id, const SceneGeometry&) const;
 	void AppendCascadeOwners(std::vector<std::pair<std::string, Id>>&) const;
 	struct RemoteShadows;
 	struct RemoteShadowPlan;

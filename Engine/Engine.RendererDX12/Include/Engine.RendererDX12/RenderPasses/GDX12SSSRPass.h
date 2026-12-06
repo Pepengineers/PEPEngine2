@@ -11,6 +11,7 @@ public:
 
     GDX12SSSRPass();
     ~GDX12SSSRPass() override;
+    static const char* UnsupportedReason(GDX12Device& device);
     void SetStaticIBLOnly(bool enabled) { _staticIBLOnly = enabled; }
     void Initialize() override;
     void Resize() override;

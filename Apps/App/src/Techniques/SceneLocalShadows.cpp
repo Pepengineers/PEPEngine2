@@ -1262,6 +1262,20 @@ void SceneLocalShadows::PrepareAtlases(UINT side, UINT pages)
 		for (auto& frame : _slots) PrepareAtlas(frame, side, pages);
 }
 
+void SceneLocalShadows::InitializeAtlas(Graph& graph, std::vector<ID3D12Resource*>& bindings, NativeWork& work, Atlas* atlas)
+{
+	if (!atlas || atlas->Initialized) return;
+	const Id resource = NativeWork::ResourceFor(graph, bindings, atlas->Texture.GetResource()->D3DResource.Get(),
+	                                            "local shadow atlas");
+	work.Add(graph, "initialize local shadow atlas", {{resource, Mode::Write, D3D12_RESOURCE_STATE_DEPTH_WRITE}},
+	         [atlas](auto* cmd)
+	         {
+		         for (const auto& page : atlas->Dsvs)
+			         cmd->ClearDepthStencilView(page->CPUHandle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+	         });
+	atlas->Initialized = true;
+}
+
 void SceneLocalShadows::MarkDepthWritten(UINT slot, UINT light, UINT face)
 {
 	auto& cache = _slots.at(slot).Cache;

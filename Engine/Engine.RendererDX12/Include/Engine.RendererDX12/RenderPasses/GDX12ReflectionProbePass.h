@@ -43,7 +43,7 @@ private:
         UINT CapturedFaces = 0, RawFaces = 0, NextFace = 0;
         bool RebakePending = false;
         std::unique_ptr<GDX12Texture> Raw;
-        std::vector<std::unique_ptr<GDX12Descriptor>> RawRTVs, RawMipSRVs;
+        std::vector<std::unique_ptr<GDX12Descriptor>> RawRTVs, RawMipSRVs, RawPyramidSRVs;
         std::unique_ptr<GDX12Texture> BakedColor, BakedDepth;
         std::vector<std::unique_ptr<GDX12Descriptor>> BakedRTVs, BakedDSVs;
     };

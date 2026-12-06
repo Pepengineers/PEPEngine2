@@ -103,7 +103,9 @@ class SceneLocalShadows
 		GDX12Texture Texture;
 		std::vector<std::unique_ptr<GDX12Descriptor>> Dsvs;
 		UINT Side = 0, Pages = 0;
+		bool Initialized = false;
 	};
+	static void InitializeAtlas(Graph&, std::vector<ID3D12Resource*>&, NativeWork&, Atlas*);
 	struct Slot
 	{
 		std::vector<GDX12LocalLightConstants> Lights;

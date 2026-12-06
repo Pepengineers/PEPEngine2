@@ -5,6 +5,7 @@
 #include "Components/FluidRenderComponent.h"
 #include "Engine.Core/Logging/Logger.h"
 #include "Engine.RendererDX12/GDX12AmbientOcclusion.h"
+#include "Techniques/CloudPictureTexture.h"
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -87,8 +88,50 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
                 _journal.Config(prefix + "PreferredProvider", std::to_string(provider));
             }
         }
+        BistroPlacement::PlacementSupport support;
+        support.CanSampleCloudPicture = !BistroRender::CloudPictureTexture::UnsupportedReason(submissions.Device(0), false);
+        std::map<int, BistroRender::Id> devices;
+        for (const int adapter : _placementStages)
+        {
+            const auto id = submissions.SelectAdapter(adapter);
+            if (adapter >= 0 && !id) continue;
+            devices.emplace(adapter, id);
+            auto& device = submissions.Device(id);
+            const auto reasons = BistroPlacement::QueryUnsupportedTechniques(device);
+            support.Unsupported.emplace(adapter, reasons);
+            for (size_t i = 0; i < reasons.size(); ++i)
+                if (reasons[i])
+                    _journal.Config("Unsupported." + submissions.AdapterLabel(id) + "." + BistroPlacement::Techniques[i].Pass, reasons[i]);
+            if (adapter >= 0 && !render.HasSceneReplica(device))
+            {
+                support.MissingSceneReplica.insert(adapter);
+                _journal.Config("PlacementPrerequisite." + submissions.AdapterLabel(id), "scene replica unavailable for probes, shadows and transparency");
+            }
+        }
+        for (const auto& [first, firstId] : devices)
+            for (const auto& [second, secondId] : devices)
+            {
+                if (first == second) continue;
+                const auto key = "SharedBuffer." + submissions.AdapterLabel(secondId) + " allocated, " +
+                    submissions.AdapterLabel(firstId) + " opened";
+                try
+                {
+                    submissions.CreateTransferBuffer(firstId, secondId, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+                    _journal.Config(key, "available");
+                }
+                catch (const DxException& error)
+                {
+                    submissions.CheckHealth();
+                    const auto code = error.ErrorCode;
+                    const bool unsupported = code == DXGI_ERROR_UNSUPPORTED || code == E_NOTIMPL || code == E_INVALIDARG;
+                    if (unsupported) support.UnsupportedSharedBuffers.emplace(first, second);
+                    const char* status = unsupported ? "unsupported: " : code == E_OUTOFMEMORY ? "memory: " : "probe failed: ";
+                    _journal.Config(key, status + std::filesystem::path(error.ToString()).u8string());
+                }
+            }
         _placementSearch.Start(console, _launch.Output, adapters, _multiGPU, fixedWaterSubsteps,
-            render.UsesSkinningPoseRatePreset(), shadowNames, _journal, _launch.AllowUpscalers, std::move(preferredProviders));
+            render.UsesSkinningPoseRatePreset(), shadowNames, _journal, _launch.AllowUpscalers, std::move(preferredProviders),
+            std::move(support));
         const auto local = LocalAdapters(console);
         patch.insert(patch.end(), local.begin(), local.end());
         const auto controlled = _placementSearch.ControlledSettings();
@@ -172,14 +215,14 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         {
             const auto* reason = "stage budget cannot fit Native calibration and full-route confirmation";
             _journal.Config("PlacementStage.0.NativeStatus", reason);
-            Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
+            Stop(world, console, pipeline, "insufficient time", reason);
             return;
         }
         if (_calibrating && _memoryCheck)
             if (const auto reason = _memoryCheck(patch); !reason.empty())
             {
                 _journal.Config("PlacementStage.0.NativeStatus", reason);
-                Finish(world, console, pipeline, reason.c_str(), {}, 0, Outcome::Failed);
+                Stop(world, console, pipeline, "memory budget", reason);
                 return;
             }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
@@ -194,7 +237,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         {
             const auto* reason = "stage budget cannot fit Native route after transfer calibration";
             _journal.Config("PlacementStage.0.NativeStatus", reason);
-            Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
+            Stop(world, console, pipeline, "insufficient time", reason);
             return;
         }
     }

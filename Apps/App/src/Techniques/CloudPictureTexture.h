@@ -10,6 +10,7 @@ public:
     CloudPictureTexture(GDX12DeviceResources& primary, UINT width, UINT height,
                         std::shared_ptr<QueueSubmission>, Id device, CloudPictureMode mode);
     ~CloudPictureTexture();
+    static const char* UnsupportedReason(GDX12Device&, bool producer);
     void Prepare(UINT frameSlot, double totalTime);
     GDX12Texture* Texture(UINT frameSlot) const;
     void Append(Graph&, std::vector<ID3D12Resource*>&);

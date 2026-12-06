@@ -73,6 +73,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE GDX12DescriptorHeap::GetCPUHandle(const UINT index) 
 
 D3D12_GPU_DESCRIPTOR_HANDLE GDX12DescriptorHeap::GetGPUHandle(const UINT index) const
 {
+    if (!(_flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {};
     return CD3DX12_GPU_DESCRIPTOR_HANDLE(_heap->GetGPUDescriptorHandleForHeapStart(), index, _descriptorSize);
 }
 

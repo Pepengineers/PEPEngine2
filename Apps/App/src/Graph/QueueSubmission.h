@@ -74,6 +74,7 @@ public:
         std::chrono::steady_clock::time_point deadline);
     bool TransferCalibrationRetired();
     void CheckHealth() const;
+    std::pair<Id, HRESULT> RemovedDevice() const;
     bool Complete(CompletionToken) const;
     void NotifyOnCompletion(CompletionToken, HANDLE event) const;
     void Wait(CompletionToken) const; // drain/retirement only; never version selection

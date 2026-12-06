@@ -1123,10 +1123,9 @@ void SceneReflections::AppendCapture(Graph& graph, std::vector<ID3D12Resource*>&
         const UINT samples = state.Source.PrefilterSamples;
         auto* scratch = capture.Filtered.GetResource()->D3DResource.Get();
         auto* raw = state.Raw->GetResource()->D3DResource.Get();
-        const auto dispatchFilter = [&](UINT mip, UINT sourceMip, float roughness, ID3D12PipelineState* pipeline,
+        const auto dispatchFilter = [&](UINT mip, D3D12_GPU_DESCRIPTOR_HANDLE input, float roughness, ID3D12PipelineState* pipeline,
                                         const char* name) {
             const UINT size = p._resolution >> mip;
-            const auto input = state.RawMipSRVs[base + sourceMip]->GPUHandle;
             const auto output = p._filterUAVs[base + mip]->GPUHandle;
             work.Add(graph, name + std::to_string(mip),
                      {texture(state.Raw.get(), Mode::Read, read), texture(&capture.Filtered, Mode::Write, UnorderedAccess)},
@@ -1151,7 +1150,7 @@ void SceneReflections::AppendCapture(Graph& graph, std::vector<ID3D12Resource*>&
         // all six base faces are complete and all six pyramids are built before GGX samples them.
         for (UINT mip = 1; mip < mips; ++mip)
         {
-            dispatchFilter(mip, mip - 1, 0, p._downsamplePSO.Get(), "probe radiance downsample mip ");
+            dispatchFilter(mip, state.RawMipSRVs[base + mip - 1]->GPUHandle, 0, p._downsamplePSO.Get(), "probe radiance downsample mip ");
             work.Add(graph, "store probe radiance mip " + std::to_string(mip),
                      {texture(&capture.Filtered, Mode::Read, D3D12_RESOURCE_STATE_COPY_SOURCE),
                       texture(state.Raw.get(), Mode::Write, D3D12_RESOURCE_STATE_COPY_DEST)},
@@ -1166,7 +1165,8 @@ void SceneReflections::AppendCapture(Graph& graph, std::vector<ID3D12Resource*>&
                      });
         }
         for (UINT mip = 0; mip < mips; ++mip)
-            dispatchFilter(mip, 0, float(mip) / (mips - 1), p._filterPSO.Get(), "probe GGX prefilter mip ");
+            dispatchFilter(mip, state.RawPyramidSRVs[base]->GPUHandle, float(mip) / (mips - 1), p._filterPSO.Get(),
+                "probe GGX prefilter mip ");
         auto* source = scratch;
         auto* destination = p._published.GetResource()->D3DResource.Get();
         const UINT publishedMips = p._publishedMips;

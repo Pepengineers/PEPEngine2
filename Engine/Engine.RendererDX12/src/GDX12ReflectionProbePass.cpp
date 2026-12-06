@@ -234,6 +234,7 @@ void GDX12ReflectionProbePass::CreateCaptureTextures(UINT resolution)
             AllocationBytes(_resources->Device, probe.BakedColor.get()) + AllocationBytes(_resources->Device, probe.BakedDepth.get());
         probe.RawRTVs.clear();
         probe.RawMipSRVs.clear();
+        probe.RawPyramidSRVs.clear();
         probe.BakedRTVs.clear();
         probe.BakedDSVs.clear();
         probe.Raw.reset();
@@ -279,29 +280,42 @@ void GDX12ReflectionProbePass::CreateCaptureTextures(UINT resolution)
             _filterUAVs.push_back(std::move(descriptor));
         }
     }
+    const auto cubeView = [&](ID3D12Resource* raw, UINT mip, UINT levels)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+        view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        view.TextureCube.MostDetailedMip = mip;
+        view.TextureCube.MipLevels = levels;
+        auto descriptor = std::make_unique<GDX12Descriptor>();
+        auto* heap = _resources->SRV_UAV_Heap.get();
+        descriptor->InitAsSRV(raw, &view, heap, heap->GetAvailableIndex(TextureResources_StartIndex, TextureResources_RangeLength));
+        return descriptor;
+    };
     for (auto& probe : _probes)
     {
-        if (!probe.OwnsCapture || (probe.Raw && probe.Raw->IsInitialized() && probe.Raw->GetWidth() == resolution)) continue;
-        _resources->Device->GetCommandQueue()->Flush();
-        if (!probe.Raw) probe.Raw = std::make_unique<GDX12Texture>();
-        CreateTexture(*probe.Raw, resolution, 6, captureMips, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, false);
-        CreateFaceViews(*probe.Raw, probe.RawRTVs, false);
-        probe.CapturedFaces = probe.RawFaces = probe.NextFace = 0;
-        _scheduler.Reset();
-        probe.RawMipSRVs.clear();
-        for (UINT mip = 0; mip < captureMips; ++mip)
+        if (!probe.OwnsCapture) continue;
+        if (!probe.Raw || !probe.Raw->IsInitialized() || probe.Raw->GetWidth() != resolution)
         {
-            auto descriptor = std::make_unique<GDX12Descriptor>();
-            D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
-            view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-            view.TextureCube.MostDetailedMip = mip;
-            view.TextureCube.MipLevels = captureMips - mip;
-            descriptor->InitAsSRV(probe.Raw->GetResource()->D3DResource.Get(), &view,
-                _resources->SRV_UAV_Heap.get(), _resources->SRV_UAV_Heap->GetAvailableIndex(TextureResources_StartIndex, TextureResources_RangeLength));
-            probe.RawMipSRVs.push_back(std::move(descriptor));
+            _resources->Device->GetCommandQueue()->Flush();
+            if (!probe.Raw) probe.Raw = std::make_unique<GDX12Texture>();
+            CreateTexture(*probe.Raw, resolution, 6, captureMips, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, false);
+            auto* raw = probe.Raw->GetResource()->D3DResource.Get();
+            raw->SetName(L"Reflection probe raw radiance");
+            CreateFaceViews(*probe.Raw, probe.RawRTVs, false);
+            probe.CapturedFaces = probe.RawFaces = probe.NextFace = 0;
+            _scheduler.Reset();
+            probe.RawMipSRVs.clear();
+            probe.RawPyramidSRVs.clear();
+            probe.RawPyramidSRVs.resize(captureMips);
+            for (UINT mip = 0; mip + 1 < captureMips; ++mip)
+                probe.RawMipSRVs.push_back(cubeView(raw, mip, 1));
         }
+        const UINT levels = GDX12RenderHelpers::MipCount(probe.Source.Resolution);
+        const UINT base = captureMips - levels;
+        if (!probe.RawPyramidSRVs[base])
+            probe.RawPyramidSRVs[base] = cubeView(probe.Raw->GetResource()->D3DResource.Get(), base, levels);
     }
 }
 

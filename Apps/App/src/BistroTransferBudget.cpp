@@ -144,6 +144,15 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
             return {};
         }
         const auto prefix = "TransferCalibration." + label + " / ";
+        const auto blocked = [&](const Stream& stream) {
+            const auto [low, high] = std::minmax(stream.From, stream.To);
+            return _support.UnsupportedSharedBuffers.count({int(low) - 1, int(high) - 1});
+        };
+        if (blocked(first) || (second && blocked(*second)))
+        {
+            journal.Config(prefix + "Status", "unsupported shared buffer path");
+            return {};
+        }
         const auto unavailable = [&](const std::string& reason) {
             journal.Config(prefix + "Status", "unavailable: " + reason);
             submissions.CheckHealth();
@@ -174,7 +183,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
             else journal.Config(prefix + "DeliveryMs", RunJournal::Number(sample.DeliveryMs));
             return sample;
         }
-        catch (const DxException& e) { unavailable(WStringToString(e.ToString())); }
+        catch (const DxException& e) { unavailable(std::filesystem::path(e.ToString()).u8string()); }
         catch (const std::exception& e) { unavailable(e.what()); }
         return {};
     };

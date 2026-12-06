@@ -33,6 +33,16 @@ enum class TechniqueId : size_t
     Sky = 11, Skinning = 12, Hud = 13, Canvas = 14, Trees = 15, CloudPicture = 16,
     SunShadows = 17, LocalShadows = 18, Count = 19
 };
+using UnsupportedTechniques = std::array<const char*, size_t(TechniqueId::Count)>;
+UnsupportedTechniques QueryUnsupportedTechniques(GDX12Device&);
+
+struct PlacementSupport
+{
+    std::map<int, UnsupportedTechniques> Unsupported;
+    std::set<int> MissingSceneReplica;
+    std::set<std::pair<int, int>> UnsupportedSharedBuffers;
+    bool CanSampleCloudPicture = true;
+};
 
 struct Technique
 {
@@ -96,7 +106,8 @@ inline const Placement Placements[]{
     {L"Render.Shadows.Sun.Adapter", "SunShadowAdapter", L"Render.Shadows.Sun.CrossSync", {1, 3}},
     {L"Render.Sky.Clouds.Adapter", "VolumetricCloudsAdapter"},
 };
-inline constexpr size_t AO = 0, Water = 3, Wind = 4, Post = 11, HUD = 12, SunShadow = 13, Clouds = 14;
+inline constexpr size_t AO = 0, Water = 3, Wind = 4, CloudPicture = 5, Transparency = 8,
+                        Post = 11, HUD = 12, SunShadow = 13, Clouds = 14;
 inline constexpr size_t FirstProbe = std::size(Placements);
 inline constexpr auto WaterQuality = size_t(TechniqueId::Water);
 inline constexpr auto ProbeQuality = size_t(TechniqueId::ReflectionProbes);
@@ -205,7 +216,7 @@ struct Result
         std::vector<Role> Roles;
     };
     std::vector<WindowEvidence> CommonEvidence, ExtraEvidence;
-    bool Reused = false;
+    bool Reused = false, RestoredEffect = false;
     std::array<bool, std::size(Techniques)> Activity{};
     std::int64_t PassId = 0;
     int PresentOwner = -1;
@@ -294,7 +305,7 @@ public:
     std::optional<std::vector<ReferenceSeed>> TakeReferenceUpdate();
     void Start(ConsoleModule& console, Size output, std::vector<int> adapters, bool remote,
         bool fixedWaterSubsteps, bool usesSkinningPreset, const std::set<std::wstring>& shadowFixtures, BistroBenchmarkData::RunJournal& journal,
-        bool allowUpscalers, std::map<int, int> preferredProviders);
+        bool allowUpscalers, std::map<int, int> preferredProviders, PlacementSupport support = {});
 
     Size Output() const { return _output; }
     const Result* Winner() const;
@@ -377,7 +388,7 @@ public:
     bool StageFinalIssued() const { return _stageFinalIssued; }
 
 private:
-    enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, RaiseDetail, Done };
+    enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, Restore, RaiseDetail, Done };
 
     struct QualityProgress
     {
@@ -491,6 +502,7 @@ private:
     void EstimateTransfers(Trial& trial);
     void EstimateTransfers(Trial& trial, bool asyncQueues);
     std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
+    std::optional<Trial> AdjustQualityEffects(BistroBenchmarkData::RunJournal& journal, bool canProbe);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
     Config PerformanceHigh(Config settings) const;
@@ -541,6 +553,7 @@ private:
     SearchPhase _phase = SearchPhase::LocalNative;
     Profile _profile;
     const Technique* _techniques;
+    PlacementSupport _support;
     bool _remote = false, _aoDepthNormals = false;
     unsigned _probeIndex = 0;
     size_t _qualityUpgradeParent = 0;

@@ -51,15 +51,15 @@ class Executor
   private:
 	struct List
 	{
-		ComPtr<ID3D12CommandAllocator> Allocator;
 		ComPtr<ID3D12GraphicsCommandList> Commands;
-		void RecordPacket(const Packet& packet, uint32_t listIndex, Id firstInExecution,
+		void RecordPacket(ID3D12CommandAllocator* allocator, const Packet& packet, uint32_t listIndex, Id firstInExecution,
 		                  const std::vector<ID3D12Resource*>& resources, const Record& record,
 		                  const QueueSubmission::BenchmarkSlot::Timing* timing, UINT query);
 	};
 	struct Slot
 	{
 		std::array<std::vector<List>, 3> Lists;
+		std::array<std::vector<ComPtr<ID3D12CommandAllocator>>, 3> Allocators;
 		std::array<uint64_t, 3> Fences{};
 		std::shared_ptr<QueueSubmission::BenchmarkSlot> Benchmark;
 		bool Poisoned = false;

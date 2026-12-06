@@ -29,6 +29,13 @@ GDX12SSSRPass::~GDX12SSSRPass()
     DestroyContext();
 }
 
+const char* GDX12SSSRPass::UnsupportedReason(GDX12Device& device)
+{
+    const auto& features = device.GetDeviceFeatures().Features;
+    return features.HighestShaderModel() >= D3D_SHADER_MODEL_6_0 && features.WaveOps() ?
+        nullptr : "FidelityFX SSSR requires Shader Model 6 wave operations";
+}
+
 void GDX12SSSRPass::Initialize()
 {
     for (auto [texture, format] : { std::pair{ &_color, DXGI_FORMAT_R16G16B16A16_FLOAT },

@@ -435,7 +435,7 @@ struct SceneLighting::RemoteShadowPlan
 
 	std::vector<GDX12Texture*> CollectMaskedTextures(std::unordered_set<ID3D12Resource*>& live) const
 	{
-		const auto& maskedTextures = lighting.MaskedShadowTextureSlots(lighting._slot);
+		const auto& maskedTextures = lighting.MaskedShadowTextureSlots(lighting._slot, geometry);
 		std::vector<GDX12Texture*> textures;
 		for (const auto& [name, texture] : lighting._resources.Textures)
 		{
@@ -639,6 +639,17 @@ struct SceneLighting::RemoteShadowPlan
 			const auto shape = CD3DX12_RESOURCE_DESC::Buffer(mesh.Vertices.SizeInBytes);
 			baseline->Data = ownerDevice.CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COMMON);
 		}
+		// Sun lanes can read the same completed pose when no vertices have changed since it was captured.
+		if (!lane.Local && !remote.Mirror.Contains(sourceVertices) && baseline->Ready &&
+		    baseline->Version == geometry._vertexDeformationRevision && lighting._submissions->Complete(baseline->Ready))
+		{
+			remote.VertexBase = baseline;
+			remote.Vertices = {};
+			mesh.VertexResource = baseline->Data.Get();
+			mesh.Vertices.BufferLocation = mesh.VertexResource->GetGPUVirtualAddress();
+			inputs[3] = bind(mesh.VertexResource);
+			return result;
+		}
 		const bool seed = !baseline->Ready && !baselinePlanned;
 		if (seed) baseline->Version = geometry._vertexDeformationRevision;
 		const bool clone = !seed && (remote.VertexSource != sourceVertices || !remote.Mirror.Contains(sourceVertices));
@@ -748,6 +759,8 @@ struct SceneLighting::RemoteShadowPlan
 			auto& target = pass._slots.front();
 			auto& staticPass = *remote.Static;
 			auto& staticTarget = staticPass._slots.front();
+			SceneLocalShadows::InitializeAtlas(graph, bindings, work, staticTarget.Depth.get());
+			SceneLocalShadows::InitializeAtlas(graph, bindings, work, target.Depth.get());
 			const std::array<Id, 5> localInputs{inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]};
 			staticPass.Append(graph, bindings, 0, descriptors, mesh, *target.LightUpload,
 			    vegetation, &localInputs, materialReads);

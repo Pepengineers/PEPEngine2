@@ -59,6 +59,7 @@ public:
     RunStore();
     ~RunStore();
     void Open(const std::filesystem::path& root, std::string_view runId, const std::filesystem::path& presetAnchor);
+    bool IsOpen() const { return bool(_connection); }
     void Close() noexcept;
     void SetMeasuring(bool measuring) { _measuring = measuring; }
     double SaveSeconds() const { return _saveSeconds; }

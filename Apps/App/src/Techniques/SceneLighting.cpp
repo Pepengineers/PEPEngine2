@@ -225,7 +225,7 @@ SceneLighting::~SceneLighting()
 		_deferred.ClearDenendencies();
 	}
 }
-const std::set<UINT>& SceneLighting::MaskedShadowTextureSlots(UINT slot) const
+const std::set<UINT>& SceneLighting::MaskedShadowTextureSlots(UINT slot, const SceneGeometry& geometry) const
 {
 	if (_maskedShadowTextureSlots) return *_maskedShadowTextureSlots;
 	auto& slots = _maskedShadowTextureSlots.emplace();
@@ -242,21 +242,31 @@ const std::set<UINT>& SceneLighting::MaskedShadowTextureSlots(UINT slot) const
 		if (material.RenderLayer == UINT(MaterialType::Masked) && !material.ReflectionProbePreview)
 			slots.insert(material.DiffuseIndex);
 	}
+	// The tree issues its own draws outside the indirect scene list.
+	if (const auto& tree = geometry._linden)
+	{
+		for (const auto& batch : tree->Batches)
+		{
+			if (batch.MaterialIndex >= frame.MaterialCache->GetElementCount()) continue;
+			const auto& material = frame.MaterialCache->GetCPUData()[batch.MaterialIndex];
+			if (material.RenderLayer == UINT(MaterialType::Masked)) slots.insert(material.DiffuseIndex);
+		}
+	}
 	return slots;
 }
 
-bool SceneLighting::HasRemoteShadowInputs(QueueSubmission& submissions, Id owner) const
+bool SceneLighting::HasRemoteShadowInputs(QueueSubmission& submissions, Id owner, const SceneGeometry& geometry) const
 {
 	if (!owner) return true;
 	const auto* replica = _resources.FindSceneReplica(submissions.Device(owner));
 	if (!replica || !replica->Geometry.VertexResource || !replica->Geometry.IndexResource) return false;
-	const auto& slots = MaskedShadowTextureSlots(_resources.CurrFrameConstantsIndex);
+	const auto& slots = MaskedShadowTextureSlots(_resources.CurrFrameConstantsIndex, geometry);
 	return std::all_of(slots.begin(), slots.end(), [&](UINT index) {
 		return index < Texture2D_RangeLength && replica->TextureAt(Texture2D_StartIndex + index);
 	});
 }
 
-void SceneLighting::UpdateLocalShadowProfile(Executor& primary)
+void SceneLighting::UpdateLocalShadowProfile(Executor& primary, const SceneGeometry& geometry)
 {
 	_maskedShadowTextureSlots.reset();
 	auto& submit = *primary.Submissions();
@@ -269,7 +279,7 @@ void SceneLighting::UpdateLocalShadowProfile(Executor& primary)
 	{
 		const auto& adapters = _resources.LocalShadowPageAdapters;
 		if (page < adapters.size()) owners[page] = submit.SelectAdapter(adapters[page]);
-		if (!HasRemoteShadowInputs(submit, owners[page])) owners[page] = 0;
+		if (!HasRemoteShadowInputs(submit, owners[page], geometry)) owners[page] = 0;
 		if (owners[page])
 		{
 			const auto& configured = _resources.LocalShadowPageSync;
@@ -416,7 +426,7 @@ void SceneLighting::Freeze(SceneGeometry& geometry, UINT slot, const std::shared
 	_sunShadows->Freeze(slot, _localShadows->CastersRebuilt(), _localShadows->ChangedCasterBounds(), vegetation);
 	auto& sun = _sunShadows->_slots.at(slot);
 	Id sunOwner = submissions->SelectAdapter(SunShadowAdapter.GetValue());
-	if (!HasRemoteShadowInputs(*submissions, sunOwner)) sunOwner = 0;
+	if (!HasRemoteShadowInputs(*submissions, sunOwner, geometry)) sunOwner = 0;
 	const UINT cascadeCount = _resources.ShadowSettings.CascadeCount;
 	const UINT nearCount = sunOwner ? (std::min)(cascadeCount, SunShadowNearCount.GetValue()) : cascadeCount;
 	const UINT active = (1u << cascadeCount) - 1;
@@ -641,6 +651,8 @@ void SceneLighting::AppendShadows(Graph& graph, std::vector<ID3D12Resource*>& bi
 	const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 4> descriptors{scene.Buffers[0].Srv.GPUHandle,
 	    scene.Buffers[1].Srv.GPUHandle, scene.Buffers[2].Srv.GPUHandle, scene.Buffers[3].Srv.GPUHandle};
 	_sunShadows->Append(graph, bindings, _slot, descriptors, scene.Draws, scene.Geometry, appendGrass, ~_sunRemoteMask);
+	SceneLocalShadows::InitializeAtlas(graph, bindings, _work, _staticShadows->_slots[_slot].Depth.get());
+	SceneLocalShadows::InitializeAtlas(graph, bindings, _work, _localShadows->_slots[_slot].Depth.get());
 	for (const auto& view : _staticShadows->_slots[_slot].Views)
 		if (_localPageOwners[view.Tile.Page]) _staticShadows->MarkDepthWritten(_slot, view.Light, view.Face);
 	AppendRemoteShadows(graph, bindings, geometry, shadowUpdates);
@@ -897,7 +909,7 @@ void SceneLighting::AppendDeferred(Graph& graph, std::vector<ID3D12Resource*>& b
 GDX12Texture* SceneLighting::AppendSSR(Graph& graph, std::vector<ID3D12Resource*>& bindings, SceneGeometry& geometry,
                                        SceneEnvironment& environment)
 {
-	if (!_ssrSettings.Enabled)
+	if (!_ssrSettings.Enabled || GDX12SSSRPass::UnsupportedReason(*_resources.Device))
 	{
 		if (_ssr)
 		{
@@ -1070,6 +1082,10 @@ GDX12Texture* SceneLighting::AppendSSR(Graph& graph, std::vector<ID3D12Resource*
 	resolveAccess.push_back(texture(&p._fallback, Mode::Read, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 	resolveAccess.push_back(texture(&p._color, Mode::Write, UnorderedAccess));
 	const auto color = p._color.GetUAV()->GPUHandle;
+	auto* colorTarget = p._color.GetResource()->D3DResource.Get();
+	work.Add(graph, "initialize SSR color target",
+	         {texture(&p._color, Mode::Write, D3D12_RESOURCE_STATE_RENDER_TARGET)},
+	         [colorTarget](auto* cmd) { cmd->DiscardResource(colorTarget, nullptr); });
 	work.Add(graph, "SSR specular composition", UniqueLightingAccesses(resolveAccess),
 	         [=](auto* cmd)
 	         {

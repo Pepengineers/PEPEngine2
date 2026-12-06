@@ -348,16 +348,13 @@ void SceneSunShadows::Append(
 	const Id atlas = resource(s.Atlas.GetResource()->D3DResource.Get(), "sun shadow atlas");
 	const auto dsv = s.Atlas.GetDSV()->CPUHandle;
 	const UINT update = s.Update & mask;
-	if (!update || !resolution)
+	if (!s.Rendered)
 	{
-		if (!s.Rendered)
-		{
-			work.Add(graph, "initialize sun shadow atlas", {{atlas, Mode::Write, D3D12_RESOURCE_STATE_DEPTH_WRITE}},
-			         [=](auto* cmd) { cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr); });
-			s.Rendered = true;
-		}
-		return;
+		work.Add(graph, "initialize sun shadow atlas", {{atlas, Mode::Write, D3D12_RESOURCE_STATE_DEPTH_WRITE}},
+		         [=](auto* cmd) { cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr); });
+		s.Rendered = true;
 	}
+	if (!update || !resolution) return;
 	PrepareIndirectBuffers(s, draws);
 	const Id counters = resource(s.Counters->GetResource().D3DResource.Get(), "sun visible counts");
 	const auto cbv = _resources.FrameConstants.at(slot)->ShadowCB->GetElementAddress(0);

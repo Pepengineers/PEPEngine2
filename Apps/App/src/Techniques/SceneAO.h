@@ -20,6 +20,7 @@ class SceneAO
             GDX12Texture* depth, GDX12Texture* normals);
     ~SceneAO();
     static bool SupportsRemote(const GDX12AOSettings&, bool depthNormals);
+    static const char* UnsupportedReason(GDX12Device&, const GDX12AOSettings&);
     static Queue RemoteInputExportQueue(const GDX12AOSettings& settings)
     {
         return settings.Implementation == 1 ? Queue::Direct : Queue::Copy;

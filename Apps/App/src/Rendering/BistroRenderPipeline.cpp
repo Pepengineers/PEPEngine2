@@ -1,5 +1,7 @@
 #include "BistroRenderPipeline.h"
 #include "Engine.RendererDX12/GDX12FrameGeneration.h"
+#include "Engine.RendererDX12/GDX12DepthOfField.h"
+#include "Engine.RendererDX12/RenderPasses/GDX12DepthOfFieldPass.h"
 #include "Engine.RendererDX12/GDX12RenderHelpers.h"
 #include "Engine.RendererDX12/GDX12SwapChain.h"
 #include "Engine.Core/BenchmarkEngine.h"
@@ -64,7 +66,10 @@ void BistroRenderPipeline::UpdateFrameSettings(RenderPipelineContext& c)
 {
 	_lighting->UpdateLightGridOwner(*_executor);
 	const auto& submit = _executor->Submissions();
-	const auto owner = submit->SelectAdapter(PostAdapter.GetValue());
+	auto owner = submit->SelectAdapter(PostAdapter.GetValue());
+	if (owner && GetDepthOfFieldSettings().Enabled && !GDX12DepthOfFieldPass::UnsupportedReason(submit->Device(0)) &&
+	    GDX12DepthOfFieldPass::UnsupportedReason(submit->Device(owner)))
+		owner = 0;
 	if (!_post->UpdatePostOwner(c, submit, owner))
 	{
 		if (_post->NeedsResize()) DrainExecution();
@@ -126,7 +131,7 @@ uint64_t BistroRenderPipeline::ExecuteFrame(RenderPipelineContext& c, GDX12Comma
 	const double delta = c.Common.GameTimer ? c.Common.GameTimer->DeltaTime() : 0;
 	_environment->Freeze(world && !world->IsPaused() ? delta * world->GetTimeScale() : 0,
 	    _benchmarkTime, *_executor, _frameNumber);
-	_lighting->UpdateLocalShadowProfile(*_executor);
+	_lighting->UpdateLocalShadowProfile(*_executor, *_geometry);
 	const bool allowEarlyNormals = _geometry->DepthNormalsEnabled();
 	const bool singleDirect = !AsyncQueues.GetValue();
 	const auto ao = GetAmbientOcclusionSettings();

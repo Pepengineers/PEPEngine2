@@ -108,13 +108,9 @@ Executor::~Executor()
 		for (auto& s : _slots)
 		{
 			for (auto& lists : s.Lists)
-			{
-				for (auto& l : lists)
-				{
-					l.Commands.Detach();
-					l.Allocator.Detach();
-				}
-			}
+				for (auto& l : lists) l.Commands.Detach();
+			for (auto& allocators : s.Allocators)
+				for (auto& allocator : allocators) allocator.Detach();
 		}
 	}
 }
@@ -350,26 +346,34 @@ void Executor::Reserve(const Schedule& schedule)
 	}
 	for (auto queue : {Queue::Direct, Queue::Compute, Queue::Copy})
 	{
-		auto& lists = _slots.at(_slot).Lists[QueueIndex(queue)];
-		while (lists.size() < counts[QueueIndex(queue)])
+		const auto q = QueueIndex(queue);
+		if (!counts[q]) continue;
+		auto& slot = _slots.at(_slot);
+		auto& allocators = slot.Allocators[q];
+		while (allocators.size() < _jobs.GetThreadCount())
+		{
+			ComPtr<ID3D12CommandAllocator> allocator;
+			ThrowIfFailed(_device.GetDevice()->CreateCommandAllocator(ListType(queue), IID_PPV_ARGS(&allocator)));
+			allocators.push_back(std::move(allocator));
+		}
+		auto& lists = slot.Lists[q];
+		while (lists.size() < counts[q])
 		{
 			List list;
-			ThrowIfFailed(_device.GetDevice()->CreateCommandAllocator(ListType(queue), IID_PPV_ARGS(&list.Allocator)));
-			ThrowIfFailed(_device.GetDevice()->CreateCommandList(0, ListType(queue), list.Allocator.Get(), nullptr,
-			                                                     IID_PPV_ARGS(&list.Commands)));
-			ThrowIfFailed(list.Commands->Close());
+			ThrowIfFailed(_device.GetDevice()->CreateCommandList1(0, ListType(queue), D3D12_COMMAND_LIST_FLAG_NONE,
+			                                                      IID_PPV_ARGS(&list.Commands)));
 			lists.push_back(std::move(list));
 		}
 	}
 }
 
-void Executor::List::RecordPacket(const Packet& packet, uint32_t listIndex, Id firstInExecution,
+void Executor::List::RecordPacket(ID3D12CommandAllocator* allocator, const Packet& packet, uint32_t listIndex,
+                                  Id firstInExecution,
                                   const std::vector<ID3D12Resource*>& resources, const Record& record,
                                   const QueueSubmission::BenchmarkSlot::Timing* timing, UINT query)
 {
 	auto* commands = Commands.Get();
-	ThrowIfFailed(Allocator->Reset());
-	ThrowIfFailed(commands->Reset(Allocator.Get(), nullptr));
+	ThrowIfFailed(commands->Reset(allocator, nullptr));
 	try
 	{
 		if (listIndex == 0)
@@ -398,7 +402,8 @@ void Executor::List::RecordPacket(const Packet& packet, uint32_t listIndex, Id f
 		commands->Close();
 		throw;
 	}
-	ThrowIfFailed(commands->Close());
+	if (const auto result = commands->Close(); FAILED(result))
+		throw DxException(result, L"Close command list for " + StringToWString(packet.Name), StringToWString(__FILE__), __LINE__);
 }
 
 uint64_t Executor::Execute(const Schedule& schedule, const std::vector<ID3D12Resource*>& resources,
@@ -554,6 +559,9 @@ uint64_t Executor::Execute(const Schedule& schedule, const std::vector<ID3D12Res
 		{
 			throw std::length_error("fixed command list capacity exceeded");
 		}
+		if (!counts[q]) continue;
+		// Begin retired this slot. Each recording thread appends to its own allocator until the next use.
+		for (auto& allocator : slot.Allocators[q]) ThrowIfFailed(allocator->Reset());
 	}
 	// Keep fence publication boundaries independent from native ExecuteCommandLists calls.
 	std::vector<std::vector<ID3D12CommandList*>> executions;
@@ -562,7 +570,7 @@ uint64_t Executor::Execute(const Schedule& schedule, const std::vector<ID3D12Res
 	executions.reserve(schedule.Packets.size());
 	executionForPacket.reserve(schedule.Packets.size());
 	groups.reserve(schedule.Packets.size());
-	std::vector<std::vector<std::function<void()>>> ownerRecords(schedule.Packets.size());
+	std::vector<std::vector<std::function<void(uint32_t)>>> ownerRecords(schedule.Packets.size());
 	std::array<size_t, 3> used{};
 	QueueSubmission::BenchmarkSlot* capture = nullptr;
 	std::unique_lock<std::mutex> captureLock;
@@ -610,9 +618,10 @@ uint64_t Executor::Execute(const Schedule& schedule, const std::vector<ID3D12Res
 			if (list->Commands->GetType() != ListType(p.Target))
 				throw std::logic_error("packet/list queue mismatch");
 			executions.back().push_back(list->Commands.Get());
-			RecordingGroup leaf{{}, [&, i, j, list, timing, query, firstInExecution]
+			RecordingGroup leaf{{}, [&, i, j, q, list, timing, query, firstInExecution](uint32_t worker)
 			{
-				list->RecordPacket(schedule.Packets[i], j, firstInExecution, resources, record, timing, query);
+				list->RecordPacket(slot.Allocators[q].at(worker).Get(), schedule.Packets[i], j, firstInExecution,
+				                   resources, record, timing, query);
 			}};
 			if (p.OwnerRecording)
 			{
@@ -643,7 +652,7 @@ uint64_t Executor::Execute(const Schedule& schedule, const std::vector<ID3D12Res
 				{
 					throw std::runtime_error("owner recording cancelled");
 				}
-				ownerRecord();
+				ownerRecord(0); // The recording scheduler assigns its owner index zero.
 			}
 			if (i == 0 && prefix)
 			{

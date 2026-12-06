@@ -133,6 +133,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 	std::vector<std::pair<std::string, std::string>> BenchmarkAdapters() const;
 	const auto& BenchmarkSubmissions() const { return *_executor->Submissions(); }
 	auto& BenchmarkSubmissions() { return *_executor->Submissions(); }
+	const BistroRender::QueueSubmission* TryBenchmarkSubmissions() const { return _executor ? _executor->Submissions().get() : nullptr; }
 	auto BenchmarkTransferBytes() const { return _post->BenchmarkTransferBytes(); }
 	auto BenchmarkTransferScene() const
 	{

@@ -52,8 +52,8 @@ struct Recorder::Impl {
         for(auto& child:p->Group.Children) p->Children.push_back(Build(std::move(child),p));
         p->Group.Children.clear(); return p;
     }
-    void Run(Node& n) {
-        try { if(!Cancelled() && n.Group.Continue) n.Group.Continue(); }
+    void Run(Node& n, uint32_t worker) {
+        try { if(!Cancelled() && n.Group.Continue) n.Group.Continue(worker); }
         catch(...) {
             std::lock_guard<std::mutex> lock(Mutex);
             if(!Error) Error=std::current_exception();
@@ -67,9 +67,9 @@ struct Recorder::Impl {
         if(Cancelled()) throw std::runtime_error("recording cancelled");
     }
 };
-void Recorder::Impl::Task::ExecuteRange(enki::TaskSetPartition,uint32_t) {
+void Recorder::Impl::Task::ExecuteRange(enki::TaskSetPartition,uint32_t worker) {
     auto& n=Owner;
-    if(Join || n.Children.empty()) { n.Owner.Run(n); return; }
+    if(Join || n.Children.empty()) { n.Owner.Run(n, worker); return; }
     n.Remaining=n.Children.size()+1; // launch sentinel protects fast children
     for(auto* child:n.Children) {
         child->Started.store(true,std::memory_order_release);

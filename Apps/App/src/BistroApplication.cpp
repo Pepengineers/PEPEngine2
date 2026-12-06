@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -39,6 +40,12 @@
 
 namespace
 {
+struct MapStartupError : std::runtime_error
+{
+	MapStartupError(const char* status, const std::string& reason) : std::runtime_error(reason), Status(status) {}
+	const char* Status;
+};
+
 bool LaunchedFromWindowsShell()
 {
 	STARTUPINFOW startup{};
@@ -309,8 +316,8 @@ class BistroApplication final : public App
 		IndirectCommandBuildSystem commands;
 		commands.Schedule(GetJobs(), world, 0).Complete();
 		PreparePeerReplicas(*render);
-		if (const auto error = ReplicaPlacementError({}); !error.empty()) throw std::runtime_error(error);
-		if (const auto error = CheckPeerMemory(_memoryOutput, {}); !error.empty()) throw std::runtime_error(error);
+		if (const auto error = ReplicaPlacementError({}); !error.empty()) throw MapStartupError("scene replica unavailable", error);
+		if (const auto error = CheckPeerMemory(_memoryOutput, {}); !error.empty()) throw MapStartupError("memory budget", error);
 		ReportLoading(L"Rendering the first frame");
 		Log::Info("Bistro", "Loaded ", map.Name, " / ", _mapMode == MapMode::Benchmark ? map.Route : "free camera");
 	}
@@ -342,7 +349,7 @@ class BistroApplication final : public App
 					const auto reason = CheckMemory({width, height}, {});
 					if (!reason.empty())
 					{
-						StopBenchmark("output size exceeds the estimated GPU memory budget");
+						StopBenchmark("memory budget", reason);
 						ReturnToSettings(reason);
 						return;
 					}
@@ -472,9 +479,19 @@ class BistroApplication final : public App
 			StopOpenMapTimings();
 			return result;
 		}
+		catch (const DxException& error)
+		{
+			StopFailedBenchmark(error.ErrorCode, std::filesystem::path(error.ToString()).u8string());
+			throw;
+		}
+		catch (const std::exception& error)
+		{
+			StopFailedBenchmark(S_OK, error.what());
+			throw;
+		}
 		catch (...)
 		{
-			StopBenchmark("error");
+			StopFailedBenchmark();
 			throw;
 		}
 	}
@@ -549,6 +566,7 @@ class BistroApplication final : public App
 	void StartMap(const BistroRun::Map& map, MapMode mode, std::optional<BistroPlacement::Size> output = {})
 	{
 		_mapMode = mode;
+		_loadingPhase = BistroLoadingScreen::Renderer;
 		Engine::UI::HideSettings();
 		Engine::UI::SetSettingsReset({});
 		Engine::UI::SetSettingsEditingEnabled(mode != MapMode::Benchmark);
@@ -562,7 +580,6 @@ class BistroApplication final : public App
 			GetWindow()->GetWindowSize(width, height);
 			_memoryOutput = output.value_or(BistroPlacement::Size{width, height});
 			Require(_memoryOutput.first && _memoryOutput.second, "Bistro needs a nonempty output size");
-			_loadingPhase = BistroLoadingScreen::Renderer;
 			_loadingScreen.emplace(GetWindow()->GetWindowHandle(), std::filesystem::u8path(map.Name).wstring(),
 				output ? _mapMonitor : nullptr);
 			if (LoadWithProgress(L"Opening the map", [&] { LoadBistro(map); }))
@@ -578,7 +595,7 @@ class BistroApplication final : public App
 					if (width && height && (width != frame->WindowWidth || height != frame->WindowHeight))
 					{
 						if (const auto reason = CheckMemory({width, height}, {}); !reason.empty())
-							throw std::runtime_error(reason);
+							throw MapStartupError("memory budget", reason);
 						_memoryOutput = {width, height};
 						App::OnResize();
 					}
@@ -592,11 +609,24 @@ class BistroApplication final : public App
 			cancelled = true;
 			error = "Map loading cancelled";
 		}
-		catch (const std::exception& failure) { error = failure.what(); }
-		catch (const DxException& failure) { error = WStringToString(failure.ToString()); }
+		catch (const MapStartupError& failure)
+		{
+			error = failure.what();
+			if (mode == MapMode::Benchmark && StopFailedBenchmark(S_OK, error, failure.Status)) throw;
+		}
+		catch (const std::exception& failure)
+		{
+			error = failure.what();
+			if (mode == MapMode::Benchmark && StopFailedBenchmark(S_OK, error)) throw;
+		}
+		catch (const DxException& failure)
+		{
+			error = std::filesystem::path(failure.ToString()).u8string();
+			if (mode == MapMode::Benchmark && StopFailedBenchmark(failure.ErrorCode, error)) throw;
+		}
 		if (cancelled) Log::Info("Bistro", error);
 		else Log::Warning("Bistro", error);
-		if (mode == MapMode::Benchmark)
+		if (mode == MapMode::Benchmark && _benchmark.PendingLaunch())
 			_benchmark.AbortLaunch(error, cancelled ? BistroBenchmark::Outcome::Cancelled : BistroBenchmark::Outcome::Failed);
 		ReturnToSettings(error);
 	}
@@ -702,12 +732,40 @@ class BistroApplication final : public App
 	WINDOWPLACEMENT _savedPlacement{};
 	LONG_PTR _savedStyle = 0;
 
-	void StopBenchmark(const char* status = "cancelled")
+	void StopBenchmark(const char* status = "cancelled", const std::string& reason = {})
 	{
 		if (_benchmark.Active() && _map)
 			_benchmark.Stop(*Locator.GetModule<SceneManagerModule>()->GetWorld(), *Locator.GetModule<ConsoleModule>(),
-			    *_bistroPipeline, status);
+			    *_bistroPipeline, status, reason);
 	}
+	bool StopFailedBenchmark(HRESULT failure = S_OK, const std::string& detail = "Unknown exception", const char* status = "error")
+	{
+		if (_benchmark.CanStart()) return false;
+		const auto* submit = _bistroPipeline ? _bistroPipeline->TryBenchmarkSubmissions() : nullptr;
+		const auto [device, reason] = submit ? submit->RemovedDevice() : std::pair{BistroRender::Invalid, HRESULT(S_OK)};
+		const bool lost = device != BistroRender::Invalid || failure == DXGI_ERROR_DEVICE_REMOVED ||
+		    failure == DXGI_ERROR_DEVICE_HUNG || failure == DXGI_ERROR_DEVICE_RESET || failure == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+		if (lost) status = "device lost";
+		else if (failure == E_OUTOFMEMORY) status = "out of memory";
+		std::string message = detail;
+		const auto code = [](HRESULT result) {
+			char value[11]{};
+			std::snprintf(value, sizeof(value), "0x%08lx", static_cast<unsigned long>(result));
+			return std::string(value);
+		};
+		if (FAILED(failure)) message = code(failure) + " " + message;
+		if (device != BistroRender::Invalid)
+			message = submit->AdapterLabel(device) + " GetDeviceRemovedReason " + code(reason) + " | " + message;
+		if (_benchmark.Active()) StopBenchmark(status, message);
+		else
+		{
+			const auto* stage = !_benchmark.PendingLaunch() ? "Finalizing benchmark" :
+			    _loadingPhase == BistroLoadingScreen::FirstFrame ? "First frame" : "Map startup";
+			_benchmark.AbortLaunch(std::string(stage) + ": " + message, BistroBenchmark::Outcome::Failed, status);
+		}
+		return lost;
+	}
+
 	void StopOpenMapTimings()
 	{
 		_openMapLastPresent.reset();
@@ -1005,6 +1063,8 @@ class BistroApplication final : public App
 				return size_t(std::distance(patch.begin(), found));
 			};
 			const bool performance = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
+			const auto unsupported = BistroPlacement::QueryUnsupportedTechniques(
+			    *Locator.GetModule<RenderModule>()->GetPrimaryDevice());
 			if (performance)
 				set(L"Render.FrameGeneration.Provider", "0");
 			const BistroMemory::Detail::Settings settings{*console, patch};
@@ -1025,6 +1085,12 @@ class BistroApplication final : public App
 			std::vector<std::pair<size_t, std::vector<int>>> levels;
 			for (const auto& technique : map.Techniques)
 			{
+				if (const auto* reason = unsupported[size_t(technique.Id)])
+				{
+					if (technique.Enable) set(technique.Enable, "false");
+					Log::Info("Bistro", "Startup ", technique.Pass, " disabled: ", reason);
+					continue;
+				}
 				if (!technique.Quality || (technique.Enable && !console->FindConsoleVariable(technique.Enable).GetBool()))
 					continue;
 				const auto& variable = console->FindConsoleVariable(technique.Quality);
@@ -1092,12 +1158,12 @@ class BistroApplication final : public App
 						}
 			}
 			if (const auto reason = CheckMemory(_memoryOutput, patch); !reason.empty())
-				throw std::runtime_error(reason);
+				throw MapStartupError("memory budget", reason);
 			if (const auto applied = console->ApplyPatch(patch, &_startupQualityRestore); !applied.Error.empty())
 				throw ConsoleConfigError(applied.Error);
 		}
 		else if (const auto reason = CheckMemory(_memoryOutput, patch); !reason.empty())
-			throw std::runtime_error(reason);
+			throw MapStartupError("memory budget", reason);
 	}
 
 	void PreparePeerReplicas(RenderModule& render)
@@ -1456,6 +1522,7 @@ int RunBistroApplication()
 			}
 		}
 	}
+	catch (...) { Log::Error("App", "Unknown exception"); }
 	Log::Flush();
 	if (preparing) ShowStartupError(startupError.empty() ? L"Could not load the startup configuration or enumerate adapters." : startupError);
 	return 1;

@@ -292,7 +292,7 @@ QueueSubmission::TransferBuffer QueueSubmission::CreateTransferBuffer(Id first, 
     const auto a = primary->GetResourceAllocationInfo(0, 1, &desc);
     const auto b = secondary->GetResourceAllocationInfo(0, 1, &desc);
     if (a.SizeInBytes == UINT64_MAX || b.SizeInBytes == UINT64_MAX)
-        throw std::runtime_error("cross-adapter buffer allocation is unsupported");
+        ThrowIfFailed(DXGI_ERROR_UNSUPPORTED);
     D3D12_HEAP_DESC heap{};
     heap.SizeInBytes = (std::max)(a.SizeInBytes, b.SizeInBytes);
     heap.Alignment = (std::max)(a.Alignment, b.Alignment);
@@ -411,8 +411,10 @@ QueueSubmission::TransferSample QueueSubmission::MeasureTransfer(const TransferS
                 requireTime();
                 slot = CreateTransferBuffer(low, high, bytes);
             }
-            texture.Local[0] = Device(from).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            texture.Local[1] = Device(to).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, D3D12_RESOURCE_STATE_COPY_DEST);
+            const auto sourceState = exportQueue == Queue::Copy ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_SOURCE;
+            const auto destinationState = importQueue == Queue::Copy ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST;
+            texture.Local[0] = Device(from).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, sourceState);
+            texture.Local[1] = Device(to).CreateResource(D3D12_HEAP_TYPE_DEFAULT, shape, destinationState);
         }
         if (!result.Bytes[i]) throw std::invalid_argument("empty calibration packet");
         ThrowIfFailed(Device(from).GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stream.Gate)));
@@ -593,6 +595,16 @@ void QueueSubmission::Check() const {
     } catch(...) { _quarantined.store(true); throw; }
 }
 void QueueSubmission::CheckHealth() const { std::lock_guard<std::mutex> lock(_mutex); Check(); }
+std::pair<Id, HRESULT> QueueSubmission::RemovedDevice() const
+{
+    const std::lock_guard lock(_mutex);
+    for (Id id = 0; id < _devices.size(); ++id)
+        if (_devices[id])
+            if (const auto result = _devices[id]->Identity->GetDeviceRemovedReason(); FAILED(result))
+                return {id, result};
+    return {Invalid, S_OK};
+}
+
 const QueueSubmission::Timeline& QueueSubmission::Resolve(CompletionToken token) const {
     Device(token.Device);
     const auto& t=_devices[token.Device]->Queues[Index(token.Target)];

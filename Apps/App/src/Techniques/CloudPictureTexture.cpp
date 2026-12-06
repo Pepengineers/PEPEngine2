@@ -43,15 +43,28 @@ Event MakeEvent(BOOL manualReset)
 	return event;
 }
 
+} // namespace
+
+const char* CloudPictureTexture::UnsupportedReason(GDX12Device& device, bool producer)
+{
+	D3D12_FORMAT_SUPPORT1 support1{};
+	D3D12_FORMAT_SUPPORT2 support2{};
+	if (FAILED(device.GetDeviceFeatures().Features.FormatSupport(Format, support1, support2)) ||
+	    !(support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) ||
+	    !(support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
+		return "Cloud picture requires RGBA8 UNORM texture sampling";
+	if (producer && !(support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+		return "Cloud picture generation requires RGBA8 UNORM typed UAV stores";
+	return nullptr;
+}
+
+namespace
+{
 void CheckFormat(GDX12Device& device, bool producer)
 {
-	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{Format};
-	ThrowIfFailed(device.GetDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
-	if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) ||
-	    !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
-	    (producer && !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)))
+	if (const auto* reason = CloudPictureTexture::UnsupportedReason(device, producer))
 	{
-		throw std::runtime_error("Cloud picture requires RGBA8 UNORM texture sampling and typed UAV stores");
+		throw std::runtime_error(reason);
 	}
 }
 } // namespace

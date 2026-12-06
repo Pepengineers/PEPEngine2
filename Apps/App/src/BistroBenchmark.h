@@ -180,7 +180,7 @@ public:
     double FlightTime() const { return _active ? Duration() : FlightSeconds.GetValue(); }
     double BaseWarmup() const { return _active ? _warmup : WarmupSeconds.GetValue(); }
     float PaintingHold() const { return _active ? _paintingHold : PaintingHoldSeconds.GetValue(); }
-    bool CanStart() const { return !_active && _action == Action::None; }
+    bool CanStart() const { return !_active && _action == Action::None && !_store.IsOpen(); }
     void Launch(BistroRun::Launch launch, ConsoleModule& console);
     void SetMemoryCheck(std::function<std::string(const ConsoleVariablePatch&)> check)
     {
@@ -197,14 +197,15 @@ public:
     bool HudShowsMeasurements() const { return _legOpen && !(_stage == Stage::Placement && _trial.InspectImage); }
     bool ManualGpuTimings() const { return _stage == Stage::Placement && _manualPlacement && _manualGpuTimings; }
     enum class Outcome { Completed, Failed, Cancelled };
-    void AbortLaunch(std::string message, Outcome outcome);
+    void AbortLaunch(std::string message, Outcome outcome, const char* status = "error");
     std::optional<Outcome> TakeOutcome() { return std::exchange(_outcome, std::nullopt); }
     int RunPercent() const;
     bool Active() const { return _active; }
 
     static std::filesystem::path DefaultsPath();
     static int QueueGroup(std::string_view name);
-    void Stop(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status = "cancelled");
+    void Stop(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status = "cancelled",
+        const std::string& reason = {});
 
     void Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline);
     void ReleaseScene();
@@ -363,8 +364,11 @@ private:
 
     void RestoreSettings(ConsoleModule& console, std::optional<unsigned> selected);
     void Finish(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status,
-        std::optional<unsigned> selected = {}, double gain = 0, Outcome outcome = Outcome::Completed);
+        std::optional<unsigned> selected = {}, double gain = 0, Outcome outcome = Outcome::Completed,
+        const std::string& reason = {});
     void Fail(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, std::string error);
+    void OpenResult(const std::filesystem::path& directory, const char* mode);
+    void SaveFailure(const char* status, const std::string& reason);
 
     struct Route
     {

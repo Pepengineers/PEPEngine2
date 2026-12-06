@@ -164,6 +164,8 @@ struct ScenePostUI::HudRaster
 				    const auto rtv = barTarget->GetRTV()->CPUHandle;
 				    const auto viewport = barTarget->GetViewport();
 				    const auto scissor = barTarget->GetScissorRect();
+				    const float clear[4]{};
+				    cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
 				    cmd->SetGraphicsRootSignature(Root->GetRootSignature().Get());
 				    cmd->SetPipelineState(Pipeline.Get());
 				    cmd->SetGraphicsRoot32BitConstants(Root->GetBRootParamIndex(0), 5, &bar, 0);
@@ -436,7 +438,7 @@ bool ScenePostUI::UpdatePostOwner(RenderPipelineContext& c, const std::shared_pt
 			catch (const DxException& failure)
 			{
 				if (!c.BackBuffer) throw;
-				reason = WStringToString(failure.ToString());
+				reason = std::filesystem::path(failure.ToString()).u8string();
 			}
 			catch (const std::exception& failure)
 			{

@@ -1,6 +1,7 @@
 #pragma once
 #include "Engine.Core/Jobs/JobSystem.h"
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -9,7 +10,7 @@ namespace BistroRender {
 // separate task queued by the last child. No worker waits for descendants.
 struct RecordingGroup {
     std::vector<RecordingGroup> Children;
-    std::function<void()> Continue;
+    std::function<void(uint32_t)> Continue;
 };
 class Recorder {
 public:

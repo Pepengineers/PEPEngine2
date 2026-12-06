@@ -66,10 +66,26 @@ bool GDX12DepthOfFieldPass::IsActive() const
     return IsActive(*_inputs[0]->GetTexture());
 }
 
+const char* GDX12DepthOfFieldPass::UnsupportedReason(GDX12Device& device)
+{
+    const auto& features = device.GetDeviceFeatures().Features;
+    if (features.HighestShaderModel() < D3D_SHADER_MODEL_6_0 || !features.WaveOps())
+        return "FidelityFX DoF requires Shader Model 6 wave operations";
+    // The FP32 dilation shader reads the RG32F radius UAV.
+    D3D12_FORMAT_SUPPORT1 support1{};
+    D3D12_FORMAT_SUPPORT2 support2{};
+    if (!features.TypedUAVLoadAdditionalFormats() ||
+        FAILED(features.FormatSupport(DXGI_FORMAT_R32G32_FLOAT, support1, support2)) ||
+        !(support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD))
+        return "FidelityFX DoF requires RG32F typed UAV loads";
+    return nullptr;
+}
+
 bool GDX12DepthOfFieldPass::IsActive(GDX12Texture& color) const
 {
     // The SDK's four bilateral mip levels require at least 8 half-resolution texels.
-    return GetDepthOfFieldSettings().Enabled && color.GetWidth() >= 16 && color.GetHeight() >= 16;
+    return GetDepthOfFieldSettings().Enabled && color.GetWidth() >= 16 && color.GetHeight() >= 16 &&
+        !UnsupportedReason(*_resources->Device);
 }
 
 void GDX12DepthOfFieldPass::PrepareRecording()

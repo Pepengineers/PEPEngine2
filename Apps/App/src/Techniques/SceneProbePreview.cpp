@@ -185,10 +185,12 @@ void SceneProbePreview::Append(Graph& graph, std::vector<ID3D12Resource*>& bindi
     const auto skyCB = constants.SkyCB->GetElementAddress(0);
     const auto cameraCB = scene.Camera;
     const auto backgroundRTV = frame.HDR->GetRTV()->CPUHandle;
+    auto* backgroundTarget = frame.HDR->GetResource()->D3DResource.Get();
     const auto backgroundViewport = hdr->GetViewport();
     const auto backgroundRect = hdr->GetScissorRect();
     auto* backgroundHeap = _resources.SRV_UAV_Heap->GetHeap().Get();
     work.Add(graph, "probe preview opaque aerial background", std::move(backgroundReads), [=](auto* cmd) {
+        cmd->DiscardResource(backgroundTarget, nullptr);
         cmd->SetDescriptorHeaps(1, &backgroundHeap);
         cmd->SetGraphicsRootSignature(backgroundRoot->GetRootSignature().Get());
         cmd->SetPipelineState(backgroundPipeline);

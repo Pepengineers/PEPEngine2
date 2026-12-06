@@ -319,13 +319,6 @@ struct SceneAO::Remote
         const auto normals = texture(DXGI_FORMAT_R16G16B16A16_FLOAT);
         auto terms = texture(DXGI_FORMAT_R8_UINT);
         auto edges = texture(DXGI_FORMAT_R8_UNORM);
-        for (auto format : {depth.Format, terms.Format, edges.Format})
-        {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
-            ThrowIfFailed(native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
-            if (!(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
-                throw std::runtime_error("XeGTAO GPU1 requires typed UAV stores for its depth, terms and edges");
-        }
         DepthTransfer.Initialize(*Submit, DeviceId, depth);
         NormalTransfer.Initialize(*Submit, DeviceId, normals);
         VisibilityTransfer.Initialize(*Submit, DeviceId, terms);
@@ -570,6 +563,21 @@ bool SceneAO::SupportsRemote(const GDX12AOSettings& settings, bool depthNormals)
           (settings.Implementation == 2 && settings.Resolution == GDX12AOResolution::Full))));
 }
 
+const char* SceneAO::UnsupportedReason(GDX12Device& device, const GDX12AOSettings& settings)
+{
+    if (settings.Implementation != 2) return nullptr;
+    const auto& features = device.GetDeviceFeatures().Features;
+    for (const auto format : {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM})
+    {
+        D3D12_FORMAT_SUPPORT1 support1{};
+        D3D12_FORMAT_SUPPORT2 support2{};
+        if (FAILED(features.FormatSupport(format, support1, support2)) ||
+            !(support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+            return "XeGTAO requires R32F, R8_UINT and R8_UNORM typed UAV stores";
+    }
+    return nullptr;
+}
+
 UINT SceneAO::GridResources(const GDX12AOSettings& settings, UINT width, UINT height,
                             bool remote, bool delayed, bool secondaryBlur, bool earlyLocal)
 {
@@ -618,6 +626,7 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
     if (!fullWidth || !fullHeight || normals->GetWidth() != fullWidth || normals->GetHeight() != fullHeight)
         throw std::invalid_argument("AO requires equally sized, nonempty depth and normal textures");
     _settings = GetAmbientOcclusionSettings();
+    if (UnsupportedReason(*_resources.Device, _settings)) _settings.Enabled = false;
     const auto& s = _settings;
     if (!p._hasPrevious || std::memcmp(&p._previous, &s, sizeof(s)))
         _common.ResetUpscalerHistory = true;
@@ -629,7 +638,8 @@ void SceneAO::Freeze(GDX12Texture* depth, GDX12Texture* normals, GDX12Texture* m
     const bool neutral = UsesNeutralOutput();
     if (p.SetOutputSize(neutral ? 1 : fullWidth, neutral ? 1 : fullHeight))
         _outputIsNeutral = false;
-    const Id device = (remoteDevice && SupportsRemote(s, allowEarlyNormals) && !neutral)
+    const Id device = (remoteDevice && SupportsRemote(s, allowEarlyNormals) && !neutral &&
+        !UnsupportedReason(submit->Device(remoteDevice), s))
         ? remoteDevice : 0;
     const bool delayed = CrossSync.GetValue() == 0;
     const bool secondaryBlur = s.Implementation != 3 && BlurOnSecondary.GetValue();
