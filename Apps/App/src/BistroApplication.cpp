@@ -1063,6 +1063,7 @@ class BistroApplication final : public App
 				return size_t(std::distance(patch.begin(), found));
 			};
 			const bool performance = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
+			const bool quality = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Quality;
 			const auto unsupported = BistroPlacement::QueryUnsupportedTechniques(
 			    *Locator.GetModule<RenderModule>()->GetPrimaryDevice());
 			if (performance)
@@ -1112,11 +1113,11 @@ class BistroApplication final : public App
 				if (technique.Id == BistroPlacement::TechniqueId::ReflectionProbes)
 					set(L"Render.ReflectionProbes.UseQualityPreset", "true");
 				int initial = choices.back();
-				if (performance)
+				if (performance || quality)
 				{
-					if (technique.Id == BistroPlacement::TechniqueId::SunShadows) initial = 1024;
+					if (technique.Id == BistroPlacement::TechniqueId::SunShadows) initial = performance ? 1024 : 2048;
 					else if (technique.Id == BistroPlacement::TechniqueId::LocalShadows)
-						initial = GetLocalShadowProfile(GDX12LocalShadowLevel::Medium).Face;
+						initial = GetLocalShadowProfile(performance ? GDX12LocalShadowLevel::Medium : GDX12LocalShadowLevel::High).Face;
 					else
 					{
 						initial = variable.GetInt();
@@ -1124,7 +1125,7 @@ class BistroApplication final : public App
 						{
 							const auto name = variable.GetEnumValueName(level);
 							if (name == "High") initial = level;
-							if (name == "Mid" || name == "Medium") { initial = level; break; }
+							if (performance && (name == "Mid" || name == "Medium")) { initial = level; break; }
 						}
 					}
 				}
@@ -1149,7 +1150,7 @@ class BistroApplication final : public App
 						if (CheckMemory(_memoryOutput, patch).empty()) break;
 					}
 				}
-				if (!performance && CheckMemory(_memoryOutput, patch).empty())
+				if (!performance && !quality && CheckMemory(_memoryOutput, patch).empty())
 					for (const auto& [index, choices] : levels)
 						for (auto it = choices.rbegin(); it != choices.rend(); ++it)
 						{

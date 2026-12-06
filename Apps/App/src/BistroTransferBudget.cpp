@@ -313,7 +313,7 @@ void Search::ObserveTransferLayout(const Config& config, Size render, int presen
 
 bool Search::ShouldObserveTransferScene(const Trial& trial) const
 {
-    return trial.IsCalibration || (_profile == Performance && trial.Full && !RemotePhase() && !_transferSceneSource);
+    return trial.IsCalibration || (trial.Full && !RemotePhase() && !_transferSceneSource);
 }
 
 void Search::FinishTransferScene(const Trial& trial, const Result& result)
@@ -325,7 +325,6 @@ void Search::FinishTransferScene(const Trial& trial, const Result& result)
             QualityValue(SunShadowQuality, result.Settings.Levels[SunShadowQuality]), result.Render};
         return;
     }
-    if (_profile != Performance) return;
     // A replacement full route must start with its own observations, including the minimum payloads.
     _transferSceneFrames = 0;
     _minTransferLights.reset();

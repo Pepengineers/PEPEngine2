@@ -1064,10 +1064,7 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     {
         if (_stage == Stage::Placement)
         {
-            if (_trial.Full || _placementProfile == BistroPlacement::Performance)
-                _replayScene();
-            else
-                _placementWindows[window.Id].Restore();
+            _replayScene();
             pipeline.RetireLocalShadows();
         }
         else if (_stage == Stage::FinalControl || _stage == Stage::Final || _stage == Stage::Exhaustive) _initialScene();

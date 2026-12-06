@@ -25,7 +25,7 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
     _livePlacement.reset();
     _releasedComparisonSeconds = _extraPlacementSpent = 0;
     _phaseStarted = _phaseExtraStart = _trialExtraStart = {};
-    _calibrating = !manual && _placementProfile == BistroPlacement::Quality;
+    _calibrating = false;
     _placementSeenOnRoute = {};
     _transferRetirementStarted.reset();
     _reportedMeasuredPeers.clear();
@@ -180,14 +180,15 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             if (name.compare(0, 14, L"App.Benchmark.") != 0 && !controls(patch, name) &&
                 (!controls(controlled, name) || name == L"Render.Wind.Algorithm"))
                 conditions << '\n' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
-        if (_placementProfile == BistroPlacement::Performance) conditions << "\nstartup-scene probe windows";
+        conditions << "\nstartup-scene probe windows";
         _measurementConditions = conditions.str();
         _placementSearch.LinkBaseline(_store.LoadReferences(_measurementConditions, _placementProfile));
         _trial = _placementSearch.InitialTrial(_memoryCheck);
+        _calibrating = _trial.IsCalibration;
         for (const auto& [name, value] : _placementSearch.Patch(_trial.Settings))
         {
             const auto existing = std::find_if(patch.begin(), patch.end(), [&](const auto& entry) { return entry.first == name; });
-            // Save all search controls for restoration. Performance admits its first probe like every later candidate.
+            // Save all search controls for restoration. The search admits its first probe like every later candidate.
             if (existing == patch.end())
                 patch.emplace_back(name, _calibrating ? value : console.FindConsoleVariable(name).GetString());
             else if (_calibrating) existing->second = value;
@@ -560,8 +561,7 @@ void BistroBenchmark::ObservePlacement(BistroRenderPipeline& pipeline)
     for (size_t i = 0; i < activity.size(); ++i)
     {
         measurements.Activity[i] |= effectiveActivity[i] && (_manualPlacement || _trial.Settings.Levels[i] != BistroPlacement::Off);
-        if (_calibrating || (!_manualPlacement && _placementProfile == BistroPlacement::Performance &&
-            !_placementSearch.RemotePhase())) _placementSeenOnRoute[i] |= measurements.Activity[i];
+        if (!_manualPlacement && !_placementSearch.RemotePhase()) _placementSeenOnRoute[i] |= measurements.Activity[i];
     }
 }
 

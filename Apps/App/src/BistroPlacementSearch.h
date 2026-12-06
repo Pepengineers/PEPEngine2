@@ -388,16 +388,6 @@ public:
     bool StageFinalIssued() const { return _stageFinalIssued; }
 
 private:
-    enum class QualityStage { High, Epic, Reduce, Reflections, Fallback, Remove, Restore, RaiseDetail, Done };
-
-    struct QualityProgress
-    {
-        QualityStage Stage = QualityStage::High;
-        bool RecheckSaved = true;
-        Config Anchor, Candidate;
-        std::vector<Config> Alternatives;
-    };
-
     enum class PerformanceStage { Medium, Lower, Remove, RemovalResults, RecoverMedium, Raise, Refine, High, Reduce,
         ReductionResults, NeighborHigh, Improve, ImprovementResults, Done };
 
@@ -496,13 +486,10 @@ private:
     static bool SameMeasuredRoute(const Result& a, const Result& b);
     const Result* QualityFull(const Config& settings, const Result* route = nullptr) const;
     const Result* QualityShort(const Config& settings, const Result* route = nullptr, size_t trialId = 0) const;
-    const Result* QualityFinalist(const std::vector<Config>* alternatives = nullptr, const Result* reductionBase = nullptr) const;
-    void QueueQualityAlternative(Config settings, const std::string& source);
     bool HasQueuedProbes() const { return SingleTransfersPending() || !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
     void EstimateTransfers(Trial& trial);
     void EstimateTransfers(Trial& trial, bool asyncQueues);
-    std::optional<Trial> AdvanceQuality(BistroBenchmarkData::RunJournal& journal, bool canProbe);
-    std::optional<Trial> AdjustQualityEffects(BistroBenchmarkData::RunJournal& journal, bool canProbe);
+    std::optional<Trial> NextNativeQualityProbe(BistroBenchmarkData::RunJournal& journal);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
     Config PerformanceHigh(Config settings) const;
@@ -539,7 +526,6 @@ private:
     bool HighMajority(const Config& config, const std::array<bool, std::size(Techniques)>& active) const;
     bool QualityComplete(const Result& result) const;
     auto QualityImageRank(const Result& result) const;
-    bool QualityOutranks(const Result& full, const Result& sample) const;
     const Result* SelectBest(const std::vector<const Result*>& candidates, bool shortWindow = false,
         bool preferDetail = false) const;
 
@@ -588,7 +574,6 @@ private:
     std::string _windAlgorithm;
     Config _high, _medium, _minimum;
     PerformanceProgress _performance;
-    QualityProgress _quality;
     std::optional<Result> _calibration;
     std::vector<int> _adapters;
     int _stagePeer = -1;
