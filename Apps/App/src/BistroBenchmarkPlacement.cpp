@@ -172,13 +172,13 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         _measurementDefaults.insert(renderConditions.begin(), renderConditions.end());
         for (const auto& [name, value] : patch) _measurementDefaults[name] = value;
         for (const auto& [name, value] : controlled)
-            _measurementDefaults.erase(name);
+            if (name != L"Render.Shadows.Sun.NearCascades") _measurementDefaults.erase(name);
         const auto controls = [](const auto& entries, const auto& name) {
             return std::any_of(entries.begin(), entries.end(), [&](const auto& entry) { return entry.first == name; });
         };
         for (const auto& [name, value] : renderConditions)
             if (name.compare(0, 14, L"App.Benchmark.") != 0 && !controls(patch, name) &&
-                (!controls(controlled, name) || name == L"Render.Wind.Algorithm"))
+                (!controls(controlled, name) || name == L"Render.Wind.Algorithm" || name == L"Render.Shadows.Sun.NearCascades"))
                 conditions << '\n' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
         conditions << "\nstartup-scene probe windows";
         _measurementConditions = conditions.str();

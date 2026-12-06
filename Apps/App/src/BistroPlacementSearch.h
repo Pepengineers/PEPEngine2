@@ -174,13 +174,15 @@ struct Config
     int ProbeCapture = 1, ProbeDelivery = 0;
     bool RemoteAOFilter = false;
     bool LocalProjectedWind = false;
+    bool SingleRemoteSunCascade = false;
     void WriteCacheKey(std::ostream& key) const;
 
     bool operator<(const Config& rhs) const
     {
-        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter, LocalProjectedWind) <
+        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter,
+                LocalProjectedWind, SingleRemoteSunCascade) <
             std::tie(rhs.Provider, rhs.Preset, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
-                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.LocalProjectedWind);
+                rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.LocalProjectedWind, rhs.SingleRemoteSunCascade);
     }
     bool operator==(const Config& rhs) const
     {
@@ -430,6 +432,9 @@ private:
     std::vector<const Result*> StageFinalists(bool extraOnly) const;
     const Result* RankPlacementFinalists(std::vector<const Result*> candidates) const;
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
+    bool ShadowTransfersAllowed(const Config& config) const;
+    void RecordSingleSunCascade(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal,
+        TrialFailure rejection);
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
@@ -615,6 +620,8 @@ private:
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};
     std::vector<Placement> _placements;
     size_t _firstLocalShadow = 0;
+    unsigned _sunCascadeCount = 0, _sunNearCascades = 0;
+    std::map<int, bool> _singleSunCascadePassed;
     std::array<std::array<int, Epic + 1>, std::size(Techniques)> _values{};
     std::array<bool, std::size(Techniques)> _fixedQuality{};
     std::array<bool, std::size(Techniques)> _available{};

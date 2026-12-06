@@ -122,6 +122,7 @@ void Config::WriteCacheKey(std::ostream& key) const
     for (auto level : Levels) key << ' ' << int(level);
     for (size_t i = 0; i < Owners.size(); ++i) key << ' ' << Owners[i] << '/' << Sync[i];
     if (LocalProjectedWind) key << " projected wind";
+    if (SingleRemoteSunCascade) key << " single remote sun cascade";
 }
 
 const char* PurposeName(TrialPurpose purpose)
@@ -226,11 +227,17 @@ void Search::Start(ConsoleModule& console, Size output, std::vector<int> adapter
     _adapters = std::move(adapters);
     _support = std::move(support);
     _rankedSingleTransfers.clear();
+    _singleSunCascadePassed.clear();
     _transferJournal = &journal;
     _transferAsyncQueues = &console.FindConsoleVariable(L"Render.Queues.AsyncEnabled");
     _customCloudPicture = {console.FindConsoleVariable(L"Render.CloudPicture.Width").GetUInt(),
         console.FindConsoleVariable(L"Render.CloudPicture.Height").GetUInt()};
     _remote = remote;
+    if (_profile == Quality && _remote)
+    {
+        _sunCascadeCount = console.FindConsoleVariable(L"Render.Shadows.Sun.CascadeCount").GetUInt();
+        _sunNearCascades = console.FindConsoleVariable(L"Render.Shadows.Sun.NearCascades").GetUInt();
+    }
     _aoDepthNormals = console.FindConsoleVariable(L"Render.DepthNormals.PrepassEnabled").GetBool();
     _windAlgorithm = console.FindConsoleVariable(L"Render.Wind.Algorithm").GetString();
     _output = output;
@@ -331,6 +338,9 @@ ConsoleVariablePatch Search::Patch(const Config& config) const
         {L"Render.ReflectionProbes.Schedule.Enabled", "false"},
         {L"Render.ReflectionProbes.TransferMode", std::to_string(config.ProbeDelivery)},
     };
+    if (_profile == Quality && _remote)
+        patch.emplace_back(L"Render.Shadows.Sun.NearCascades",
+            std::to_string(config.SingleRemoteSunCascade ? _sunCascadeCount - 1 : _sunNearCascades));
     for (size_t i = 0; i < std::size(Techniques); ++i)
     {
         if (_techniques[i].Enable)
@@ -823,6 +833,19 @@ void Search::SeedRemotePhase(BistroBenchmarkData::RunJournal& journal, bool post
         return;
     }
     move({AO});
+    if (_profile == Quality && _sunNearCascades < _sunCascadeCount && reference.Settings.Owners[SunShadow] < 0)
+        for (const int peer : _adapters)
+            if (CanAddWorkOn(peer) && !_singleSunCascadePassed.count(peer))
+            {
+                auto config = reference.Settings;
+                config.Owners[SunShadow] = peer;
+                config.Sync[SunShadow] = int(ShadowCrossSync::Exact);
+                config.SingleRemoteSunCascade = true;
+                config = Canonical(std::move(config));
+                if (config.Owners[SunShadow] == peer)
+                    Schedule(std::move(config), "move one far sun cascade to GPU " + std::to_string(peer),
+                        false, reference.PassId, reference.Id, true);
+            }
     move({SunShadow});
     move({Post});
     for (size_t role = 0; role < _placements.size(); ++role) move({role});
@@ -1437,6 +1460,12 @@ void Search::ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const
 
 std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal, bool singlesOnly)
 {
+    const auto skipShadows = [&](const Trial& trial) {
+        if (trial.Settings.SingleRemoteSunCascade || ShadowTransfersAllowed(trial.Settings)) return false;
+        journal.TrialField(trial.Id, "Source", trial.Source);
+        journal.TrialField(trial.Id, "Status", "skipped: shadow adapter has no passing single-cascade probe");
+        return true;
+    };
     while (SingleTransfersPending() || (!singlesOnly && (!_priority.empty() || !_pending.empty() || !_proposals.empty())))
     {
         ++_probeIndex;
@@ -1487,6 +1516,7 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
             _proposals.erase(trial.Settings);
         }
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
+        if (skipShadows(trial)) continue;
         const auto previous = _short.find(trial.Settings);
         const bool needsLiveTiming = trial.RequireLive && previous != _short.end() && previous->second.Reused;
         if (!needsLiveTiming && (previous != _short.end() || (RemotePhase() && !_dispatched.insert(trial.Settings).second))) continue;
@@ -1511,6 +1541,7 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
         auto trial = std::move(_deferredTransfers.front());
         _deferredTransfers.pop_front();
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
+        if (skipShadows(trial)) continue;
         const auto previous = _short.find(trial.Settings);
         if (previous != _short.end() && (!trial.RequireLive || !previous->second.Reused)) continue;
         if (SupportsImage(trial.Settings))
@@ -1768,6 +1799,11 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             seen.Completed = trial.Id;
             if (result.Settings.Owners[i] == peer) seen.Consumed = trial.Id;
         }
+    if (trial.Settings.SingleRemoteSunCascade)
+    {
+        RecordSingleSunCascade(trial, result, journal, rejection);
+        return;
+    }
     if (trial.StageControl)
     {
         _retryControl = _controlAttempts == 1 && rejection == TrialFailure::IncompleteCoverage;
@@ -3325,6 +3361,7 @@ Config Search::Canonical(Config config) const
     if (config.Levels[size_t(TechniqueId::Wind)] == Off || config.Owners[Wind] >= 0) config.LocalProjectedWind = false;
     for (const auto [technique, owner] : TechniqueOwners)
         if (config.Levels[technique] == Off) config.Owners[owner] = -1;
+    if (config.Owners[SunShadow] < 0) config.SingleRemoteSunCascade = false;
     if (config.Owners[AO] >= 0)
     {
         auto settings = GetAmbientOcclusionSettings(QualityValue(AO, config.Levels[AO]));
@@ -3447,7 +3484,7 @@ void Search::Schedule(Config config, const std::string& source, bool priority, s
     trial.PostComparison = postComparison;
     trial.SourceTrial = sourceTrial;
     trial.SourcePass = sourcePass;
-    EstimateTransfers(trial);
+    if (!config.SingleRemoteSunCascade) EstimateTransfers(trial);
     if (singleTransfer)
     {
         trial.Candidate = CandidateClass::Priority;
@@ -3585,6 +3622,37 @@ bool Search::SkipSlowerTransfer(const Trial& trial, BistroBenchmarkData::RunJour
     return false;
 }
 
+bool Search::ShadowTransfersAllowed(const Config& config) const
+{
+    if (_profile != Quality || !RemotePhase()) return true;
+    const auto allowed = [this](int owner) {
+        const auto probe = _singleSunCascadePassed.find(owner);
+        return owner < 0 || (probe != _singleSunCascadePassed.end() && probe->second);
+    };
+    return allowed(config.Owners[SunShadow]) &&
+        std::all_of(config.Owners.begin() + _firstLocalShadow, config.Owners.end(), allowed);
+}
+
+void Search::RecordSingleSunCascade(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal,
+    TrialFailure rejection)
+{
+    const auto* control = MatchingControl(*_stageAnchor);
+    const bool comparable = control && HasMeasuredPlacementWindows(*control) && HasMeasuredPlacementWindows(result) &&
+        result.Settings == trial.Settings && result.Output == control->Output && result.Render == control->Render &&
+        result.PresentOwner == control->PresentOwner && ComparablePlacementWindows(result, *control, false);
+    const bool faster = comparable && std::get<0>(PlacementWindowRank(result, *control));
+    const bool passed = faster && GateFps(result) >= Threshold[Quality];
+    const auto peer = trial.Settings.Owners[SunShadow];
+    _singleSunCascadePassed.emplace(peer, passed);
+    const std::string reason = passed ? "passed" :
+        rejection != TrialFailure::None ? ReasonText(rejection) :
+        !comparable ? "no comparable measurement with consumed remote shadows" :
+        !faster ? "no FPS gain over the common-window control" : "below the Quality minimum FPS";
+    journal.TrialField(trial.Id, "SingleSunCascade", reason);
+    journal.Config("PlacementDecision", "GPU " + std::to_string(peer) + " single sun cascade / trial " +
+        std::to_string(trial.Id) + " / " + reason + (passed ? "" : " / skip further shadow transfers on this adapter"));
+}
+
 const Search::TransferObservation* Search::LosingSingleTransfer(const Config& candidate) const
 {
     const auto& anchor = *_transferAnchor;
@@ -3655,7 +3723,7 @@ size_t Search::PromoteWinningTransfer(size_t role, const Result& result, BistroB
 size_t Search::PrioritizeWinningTransfer(Config config, const Result& base, size_t proof, int present, std::string source,
     BistroBenchmarkData::RunJournal& journal, bool paired, bool queuedOnly)
 {
-    if (!(Canonical(config) == config)) return 0;
+    if (!ShadowTransfersAllowed(config) || !(Canonical(config) == config)) return 0;
     const auto measured = [&](const Result& sample) {
         return sample.Valid && !sample.Reused && sample.Settings == config && sample.Output == base.Output &&
             sample.Render == base.Render && sample.PresentOwner == present && sample.Activity == base.Activity;
