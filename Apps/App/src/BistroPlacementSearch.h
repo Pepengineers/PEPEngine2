@@ -314,8 +314,7 @@ public:
     void RecordImageMode(const Trial& trial, std::optional<bool> available, BistroBenchmarkData::RunJournal& journal);
     bool BeginImageSearch(int owner);
     void EndImageSearch() { _tuningImage = false; }
-    std::optional<Trial> NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe,
-        bool canConfirm);
+    std::optional<Trial> NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe);
     bool Comparing() const { return _comparison.has_value(); }
     int ImageOwner() const { return _imageOwner; }
     std::optional<Trial> NextComparisonTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe, bool canConfirm);
@@ -356,8 +355,6 @@ public:
         bool canCompare);
     const Config* PendingNativeHybrid(bool extraOnly = false) const;
     std::optional<Trial> NextNativeHybridProbe(BistroBenchmarkData::RunJournal& journal);
-    const Result* NativeHybridFinalist(bool extraOnly = false) const;
-    std::optional<Trial> ConfirmNativeHybrid(bool continueSearch);
     const Result* FinalStageChallenger(bool extraOnly) const;
     bool NeedsPrimaryPostControl(const Result& finalist) const;
     std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
@@ -365,8 +362,6 @@ public:
     const Result* PendingPrimaryPostFull(const Trial& remoteFull) const;
     const Trial* PendingWinningTransferProbe(bool extraOnly = false) const;
     std::optional<Trial> NextWinningTransferProbe();
-    std::optional<Trial> ConfirmHotPlacement(size_t sourceTrial, bool continueSearch, size_t winningTransferSource = 0);
-    bool ReservesAnotherFinal(const Trial& trial) const;
     std::optional<Trial> NextPlacementRecheck(double available, double cost, double nextProbeCost,
         BistroBenchmarkData::RunJournal& journal);
     bool SingleTransfersPending() const { return !_singleTransfers.empty(); }
@@ -374,8 +369,12 @@ public:
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
 
     std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal, bool singlesOnly = false);
-    std::optional<Trial> PerformanceConfirmation(BistroBenchmarkData::RunJournal& journal);
-    std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, bool canProbe);
+    std::optional<Trial> NextPerformanceProbe(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> NextNativeQualityProbe(BistroBenchmarkData::RunJournal& journal);
+    size_t PlacementFinalistCount() const;
+    void PreparePlacementFinalists(size_t compareCount, bool extraOnly);
+    std::optional<Trial> NextFinalistRecheck(BistroBenchmarkData::RunJournal& journal);
+    const Result* PlacementFinalist() const;
     const Result* Finalist() const;
     Trial Confirm(const Result& result);
 
@@ -388,6 +387,7 @@ public:
     bool RemoteUpscaled() const { return _phase == SearchPhase::RemoteUpscaled; }
     bool SingleStageConfirmation() const { return RemotePhase(); }
     bool StageFinalIssued() const { return _stageFinalIssued; }
+    bool StageFullConfirmed() const { return _stageFullConfirmed; }
 
 private:
     enum class PerformanceStage { Medium, Lower, Remove, RemovalResults, RecoverMedium, Raise, Refine, High, Reduce,
@@ -395,22 +395,12 @@ private:
 
     struct PerformanceProgress
     {
-        struct Confirmation
-        {
-            Config Settings;
-            std::string Source;
-            size_t SourceTrial;
-            std::int64_t SourcePass;
-        };
         PerformanceStage Stage = PerformanceStage::Medium;
         PerformanceStage AfterResolution = PerformanceStage::High;
         Config Anchor, Quality;
         size_t RefineStep = 0, NextMediumTechnique = 0;
-        double RemainingDeficit = 0;
-        bool ConfirmingHigh = false;
         bool DeepReduction = false;
         std::vector<Config> Alternatives;
-        std::deque<Confirmation> Full;
     };
 
     using ImageSteps = std::vector<int>;
@@ -430,11 +420,13 @@ private:
     const Result& WithExtraWindows(const Result& result) const;
     bool ComparablePrimaryPost(const Result& remote, const Result& local) const;
     std::vector<const Result*> StageFinalists(bool extraOnly) const;
+    std::vector<const Result*> PlacementFinalists(bool extraOnly) const;
     const Result* RankPlacementFinalists(std::vector<const Result*> candidates) const;
     bool SkipSaturatedTransfer(const Trial& trial, BistroBenchmarkData::RunJournal& journal);
     bool ShadowTransfersAllowed(const Config& config) const;
     void RecordSingleSunCascade(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal,
         TrialFailure rejection);
+    bool AllPlacementPeers() const { return RemoteUpscaled() || (_profile == Quality && _phase == SearchPhase::RemoteNative); }
     bool CanAddWorkOn(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
@@ -481,6 +473,7 @@ private:
     void SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal);
     void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
     std::optional<Trial> NextImageQualityProbe();
+    std::optional<Trial> NextUpscaledSdkProbe(const Result& reference);
     Config OnImageLayout(Config config) const;
     size_t Step(const Config& settings) const;
     std::vector<Config> AtStep(const Config& base, size_t step) const;
@@ -491,14 +484,17 @@ private:
     static bool SameMeasuredRoute(const Result& a, const Result& b);
     const Result* QualityFull(const Config& settings, const Result* route = nullptr) const;
     const Result* QualityShort(const Config& settings, const Result* route = nullptr, size_t trialId = 0) const;
-    bool HasQueuedProbes() const { return SingleTransfersPending() || !_pending.empty() || !_priority.empty() || !_deferredTransfers.empty(); }
+    bool HasQueuedProbes() const
+    {
+        return SingleTransfersPending() || !_postTransfers.empty() || !_pending.empty() ||
+            !_priority.empty() || !_deferredTransfers.empty();
+    }
     void EstimateTransfers(Trial& trial);
     void EstimateTransfers(Trial& trial, bool asyncQueues);
-    std::optional<Trial> NextNativeQualityProbe(BistroBenchmarkData::RunJournal& journal);
+    void RecordStageFull(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
 
     const Result* PerformanceMeasure(const Config& settings, bool reuseCalibration = false) const;
     Config PerformanceHigh(Config settings) const;
-    void ReducePerformanceQuality(const Result* full);
     void WriteRemovalEvidence(const Result& base, BistroBenchmarkData::RunJournal& journal) const;
     void AdvancePerformance(BistroBenchmarkData::RunJournal& journal);
     void ImprovePerformance(const Config& settings);
@@ -589,14 +585,16 @@ private:
     bool _retryControl = false;
     bool _controlSkippedBeforeMeasurement = false;
     bool _stageFinalIssued = false;
+    bool _stageFullConfirmed = false;
     size_t _primaryPostChallenger = 0;
     std::optional<Config> _primaryPostSettings;
     std::optional<Result> _primaryPostSample;
     std::multimap<Config, Result> _localUpscaledProbes;
-    size_t _hotFullTrial = 0;
     size_t _saturatedProbes = 0, _otherStageProbes = 0;
     std::array<const Result*, 3> _pendingRecheck{};
     std::optional<size_t> _completedRecheckControl;
+    std::vector<const Result*> _placementFinalists;
+    bool _finalistRecheck = false;
     std::map<size_t, Result> _rechecks;
     std::set<size_t> _recheckAttempts;
     size_t _nextPlacementImagePeer = 0;
@@ -610,8 +608,8 @@ private:
         size_t SourceTrial;
         std::int64_t SourcePass;
         bool SharedProbe;
-        size_t CleanProbe = 0, Probe = 0, Full = 0;
-        bool Confirmed = false;
+        size_t CleanProbe = 0, Probe = 0;
+        bool Measured = false;
     };
     std::optional<NativeHybridSearch> _nativeHybrid;
     std::set<Config> _nativeHybridFamily;
@@ -626,7 +624,8 @@ private:
     std::array<bool, std::size(Techniques)> _fixedQuality{};
     std::array<bool, std::size(Techniques)> _available{};
     std::array<std::array<bool, std::size(Techniques)>, 2> _qualityAvailable{};
-    std::deque<Trial> _singleTransfers, _pending, _priority, _deferredTransfers;
+    bool _postTransfersPending = false;
+    std::deque<Trial> _singleTransfers, _postTransfers, _pending, _priority, _deferredTransfers;
     using TransferPath = std::pair<int, int>;  // DXGI indices, -1 is the scene adapter.
     struct TransferSample
     {

@@ -745,8 +745,11 @@ void BistroBenchmark::SetWindows()
         begin = std::clamp(anchor, begin, std::max(begin, end - length));
         return Window{begin, begin + length, weight};
     };
-    const double primarySeconds = PrimaryProbeSeconds.GetValue();
-    const double supplementalSeconds = SupplementalProbeSeconds.GetValue();
+    const bool quickQuality = (_runMode == BistroBenchmarkData::RunMode::SingleGPU ||
+        _runMode == BistroBenchmarkData::RunMode::MultiGPU) &&
+        _placementProfile == BistroPlacement::Quality;
+    const double primarySeconds = quickQuality ? std::min<double>(PrimaryProbeSeconds.GetValue(), .75) : PrimaryProbeSeconds.GetValue();
+    const double supplementalSeconds = quickQuality ? std::min<double>(SupplementalProbeSeconds.GetValue(), 1.) : SupplementalProbeSeconds.GetValue();
     _maxProbeSeconds = 0;
     _windows = {{
         window(blue, green, blue + _route->Blue.At(3), primarySeconds, green),

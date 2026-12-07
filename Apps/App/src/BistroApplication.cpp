@@ -87,18 +87,17 @@ void ShowStartupError(const std::wstring& reason)
 }
 
 #if !defined(_DEBUG) && !defined(DEBUG)
-bool SkipAutomaticBenchmark()
+bool HasBenchmarkFlag(const wchar_t* flag)
 {
-	if (BistroBenchmark::SkipBenchmark.GetValue()) return true;
 	int count = 0;
 	auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
 	if (!args) return false;
-	const bool skip = std::any_of(args + 1, args + count, [](const wchar_t* arg)
+	const bool found = std::any_of(args + 1, args + count, [flag](const wchar_t* arg)
 	{
-		return _wcsicmp(arg, L"-SkipBenchmark") == 0;
+		return _wcsicmp(arg, flag) == 0;
 	});
 	LocalFree(args);
-	return skip;
+	return found;
 }
 #endif
 
@@ -255,7 +254,12 @@ class BistroApplication final : public App
 		});
 		Engine::UI::SetDebugReconstructionStatusVisible(false);
 #if !defined(_DEBUG) && !defined(DEBUG)
-		_autoBenchmarkPending = BistroBenchmark::AutoStart.GetValue() && !SkipAutomaticBenchmark();
+		_nativeQualityExperiment = HasBenchmarkFlag(L"-NativeQuality1080p");
+		_fullQualityExperiment = HasBenchmarkFlag(L"-Quality1080p");
+		_performanceExperiment = HasBenchmarkFlag(L"-Performance1080p");
+		_autoBenchmarkPending = (BistroBenchmark::AutoStart.GetValue() || _nativeQualityExperiment || _fullQualityExperiment ||
+			_performanceExperiment) &&
+			!BistroBenchmark::SkipBenchmark.GetValue() && !HasBenchmarkFlag(L"-SkipBenchmark");
 #endif
 		RefreshWindowCaption();
 		Log::Info("Bistro", "Benchmark settings ready; VSync on");
@@ -334,6 +338,13 @@ class BistroApplication final : public App
 			{
 				auto launch = _info.SelectedLaunch();
 				launch.Kind = BistroRun::Mode::Automatic;
+				if (_nativeQualityExperiment || _fullQualityExperiment || _performanceExperiment)
+				{
+					launch.Kind = BistroRun::Mode::Profile;
+					launch.Profile = _performanceExperiment ? BistroPlacement::Performance : BistroPlacement::Quality;
+					launch.AllowUpscalers = _fullQualityExperiment || _performanceExperiment;
+					launch.Output = {1920, 1080};
+				}
 				_benchmark.Launch(std::move(launch), *console);
 			}
 		}
@@ -1332,6 +1343,9 @@ class BistroApplication final : public App
 	ConsoleVariablePatch _startupQualityRestore;
 	BistroTaskbar _taskbar;
 	bool _autoBenchmarkPending = false;
+	bool _nativeQualityExperiment = false;
+	bool _fullQualityExperiment = false;
+	bool _performanceExperiment = false;
 	BistroInfoPanel _info;
 	BistroRenderPipeline* _bistroPipeline = nullptr;
 	void InitializeSky(World& world)
