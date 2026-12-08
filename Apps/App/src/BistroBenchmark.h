@@ -299,7 +299,7 @@ private:
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
-    bool NativeQuality() const { return _placementProfile == BistroPlacement::Quality && !BistroPlacement::IsUpscaled(_placementPhase); }
+    double QualityPhaseBudget() const { return _stageBaseSeconds / (_launch.AllowUpscalers ? 2. : 1.); }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
@@ -316,11 +316,10 @@ private:
     void ClosePlacementPhase();
     void AdvancePlacementPhase();
     void BeginPlacementStage();
-    bool GroupPlacementByImage() const;
     bool IsLivePlacementLeader(bool upscaled) const;
     std::string PlacementPhasePrefix(size_t stage) const;
     void ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        const BistroPlacement::Result& finalist);
+        const BistroPlacement::Result& finalist, bool stageAnchor = false);
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
     void NextPlacementSearchTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
@@ -452,9 +451,8 @@ private:
     size_t _placementStage = 0;
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
     double _remoteModeBudget = 0, _remoteBudget = 0;
-    double _localNativeSpent = 0;
     unsigned _fullRouteAttempts = 0;
-    bool _finalizingPlacement = false, _finalistsPrepared = false;
+    bool _finalizingPlacement = false, _finalistsPrepared = false, _anchorConfirmationIssued = false;
     std::optional<BistroPlacement::Config> _livePlacement;
     double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
     double _nativeStageExtraBudget = 0;

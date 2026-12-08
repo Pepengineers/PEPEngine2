@@ -426,11 +426,6 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     if (RemotePhase())
     {
         const auto* reference = ModeLeader(Upscaled());
-        if (_profile == Quality && !Upscaled() && reference && reference->Fps < Threshold[Quality])
-        {
-            journal.Config("PlacementDecision", "Native transfers skipped: confirmed Native route below minimum FPS");
-            return false;
-        }
         if (!reference)
         {
             journal.Config("PlacementDecision", "stage skipped without a confirmed reference in this image mode");
@@ -451,7 +446,8 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
         journal.Config("PlacementDecision", AllPlacementPeers() ?
             std::string("start shared ") + (Upscaled() ? "Upscaled" : "Native") +
                 " placement from Single GPU trial " + std::to_string(reference->Id) :
-            "GPU " + std::to_string(peer) + " added to Native trial " + std::to_string(reference->Id) +
+            "GPU " + std::to_string(peer) + " added to " + ImageModeName(reference->Settings.Mode()) +
+                " trial " + std::to_string(reference->Id) +
             " / additional adapters outside this stage held back");
         if (RemoteUpscaled()) PrepareInheritedPlacement(journal);
         SeedRemotePhase(journal);
@@ -470,6 +466,14 @@ bool Search::UsesStagePeer(const Config& config) const
 bool Search::CanAddWorkOn(int peer) const
 {
     return peer == _stagePeer || (AllPlacementPeers() && std::find(_adapters.begin(), _adapters.end(), peer) != _adapters.end());
+}
+
+bool Search::StageHasPeer(int peer) const
+{
+    const auto rank = std::find(_adapters.begin(), _adapters.end(), peer);
+    const auto last = std::find(_adapters.begin(), _adapters.end(), _stagePeer);
+    return rank != _adapters.end() && (AllPlacementPeers() || (last != _adapters.end() &&
+        (_profile == Quality ? rank <= last : rank == last)));
 }
 
 namespace
@@ -521,6 +525,8 @@ bool Search::EligiblePlacement(const Result& result) const
     if (_profile == Quality && _stageAnchor)
     {
         const auto& base = *_stageAnchor;
+        if (std::any_of(result.Settings.Owners.begin(), result.Settings.Owners.end(),
+            [this](int owner) { return owner >= 0 && !StageHasPeer(owner); })) return false;
         if (!PreservesPlacementQuality(result.Settings) || result.Output != base.Output) return false;
         if (result.Settings.Preset == base.Settings.Preset)
         {
@@ -891,6 +897,8 @@ void Search::PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal)
 {
     const auto* native = ModeLeader(false);
     if (native && native->Remote && !native->MixedOwners &&
+        (_profile != Quality || (UsesStagePeer(native->Settings) &&
+            RetainsAssignedOwners(_stageAnchor->Settings, native->Settings))) &&
         (native->Settings.Owners[Post] < 0 || native->Settings.Owners[Post] == native->PresentOwner))
     {
         auto config = _stageAnchor->Settings;
@@ -1742,16 +1750,23 @@ bool Search::FullRouteCovered(const Result& sample) const
     return !RemotePhase() && !hasConfig && _fullSettings.count(sample.ConfirmationSettings);
 }
 
-Trial Search::Confirm(const Result& result)
+const Result* Search::ConfirmationAnchor() const
+{
+    return _stageAnchor ? &*_stageAnchor : BestReference(Upscaled());
+}
+
+Trial Search::Confirm(const Result& result, bool stageAnchor)
 {
     if (SingleStageConfirmation()) _stageFinalIssued = true;
     if (GateFps(result) < Threshold[_profile]) _triedClosest = true;
-    const auto source = _retryFullRoutes.count({result.ConfirmationSettings, result.Render, result.PresentOwner}) ?
+    const auto source = stageAnchor ? "confirm retained layout from trial " :
+        _retryFullRoutes.count({result.ConfirmationSettings, result.Render, result.PresentOwner}) ?
         "retry finalist of trial " : LocalNativePerformance() && GateFps(result) < Threshold[Performance] ?
         "confirm fastest below-target Native probe for reference / trial " : "finalist of trial ";
-    auto trial = Make(result.ConfirmationSettings, source + std::to_string(result.Id), true);
+    auto trial = Make(stageAnchor ? result.Settings : result.ConfirmationSettings, source + std::to_string(result.Id), true);
     if (HighFirst() && result.RestoredEffect) trial.Candidate = CandidateClass::RaiseQuality;
     trial.PrimaryPostControl = _primaryPostSample && _primaryPostSample->Id == result.Id;
+    trial.StageAnchorConfirmation = stageAnchor;
     trial.SourceTrial = result.Id;
     trial.SourcePass = result.PassId;
     trial.ExpectedRender = result.Render;
@@ -1761,14 +1776,14 @@ Trial Search::Confirm(const Result& result)
 
 void Search::RecordStageFull(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal)
 {
-    _fullSettings.insert(trial.Settings);
-    const auto* sample = PlacementSample(trial.SourceTrial);
+    const auto* sample = trial.StageAnchorConfirmation ? MeasuredPlacement(trial.SourceTrial) : PlacementSample(trial.SourceTrial);
     const bool comparable = result.Valid && !result.Reused && !result.MixedOwners && sample &&
         SameMeasuredRoute(result, *sample) &&
         std::equal(sample->Activity.begin(), sample->Activity.end(), result.Activity.begin(),
             [](bool required, bool active) { return !required || active; }) &&
-        (!RemotePhase() || (result.Remote && EligiblePlacement(result)));
-    if (comparable)
+        (trial.StageAnchorConfirmation || !RemotePhase() || (result.Remote && EligiblePlacement(result)));
+    if (!trial.StageAnchorConfirmation) _fullSettings.insert(trial.Settings);
+    if (comparable && !trial.StageAnchorConfirmation)
     {
         ObserveComposition(result);
         _confirmed.push_back(result);
@@ -1780,8 +1795,9 @@ void Search::RecordStageFull(const Trial& trial, const Result& result, BistroBen
     if (!_stageFullConfirmed)
     {
         _stageFinalIssued = false;
-        _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender.first ? trial.ExpectedRender : result.Render,
-            trial.ExpectedPresentOwner.value_or(result.PresentOwner)});
+        if (!trial.StageAnchorConfirmation)
+            _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender.first ? trial.ExpectedRender : result.Render,
+                trial.ExpectedPresentOwner.value_or(result.PresentOwner)});
     }
     journal.TrialField(trial.Id, _profile == Quality ? "QualityConfirmation" : "PerformanceConfirmation",
         _stageFullConfirmed ? "confirmed" :
@@ -3572,7 +3588,7 @@ std::vector<size_t> Search::TransferredRoles(const Config& before, const Config&
     {
         if (before.Owners[i] == after.Owners[i]) continue;
         if ((!allowReassignment && before.Owners[i] >= 0) || after.Owners[i] < 0 ||
-            (!AllPlacementPeers() && after.Owners[i] != _stagePeer) ||
+            !StageHasPeer(after.Owners[i]) ||
             (!roles.empty() && after.Owners[i] != after.Owners[roles.front()]) ||
             (i == Wind && _windAlgorithm != "1")) return {};
         roles.push_back(i);
@@ -4223,7 +4239,7 @@ void Search::Expand(const Result& result, BistroBenchmarkData::RunJournal& journ
         if (GateFps(result) >= threshold * .75)
             for (const int peer : _adapters)
             {
-                if (!CanAddWorkOn(peer)) continue;
+                if (!StageHasPeer(peer)) continue;
                 for (size_t i = 0; i < _placements.size(); ++i)
                 {
                     if (config.Owners[i] >= 0) continue;

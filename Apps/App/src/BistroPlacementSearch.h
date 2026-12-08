@@ -278,6 +278,7 @@ struct Trial
     bool NativeHybrid = false;
     size_t WinningTransferSource = 0;
     bool PairedTransfer = false;
+    bool StageAnchorConfirmation = false;
 
     TrialPurpose Purpose() const;
 };
@@ -377,7 +378,8 @@ public:
     std::optional<Trial> NextFinalistRecheck(BistroBenchmarkData::RunJournal& journal);
     const Result* PlacementFinalist() const;
     const Result* Finalist() const;
-    Trial Confirm(const Result& result);
+    Trial Confirm(const Result& result, bool stageAnchor = false);
+    const Result* ConfirmationAnchor() const;
 
     void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
         bool placementExtra);
@@ -427,8 +429,9 @@ private:
     bool ShadowTransfersAllowed(const Config& config) const;
     void RecordSingleSunCascade(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal,
         TrialFailure rejection);
-    bool AllPlacementPeers() const { return RemoteUpscaled() || (_profile == Quality && _phase == SearchPhase::RemoteNative); }
+    bool AllPlacementPeers() const { return _profile == Performance && RemoteUpscaled(); }
     bool CanAddWorkOn(int peer) const;
+    bool StageHasPeer(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
     bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
     bool PreservesNativeHybridActivity(const Result& result) const;
