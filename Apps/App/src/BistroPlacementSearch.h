@@ -356,6 +356,7 @@ public:
         bool canCompare);
     const Config* PendingNativeHybrid(bool extraOnly = false) const;
     std::optional<Trial> NextNativeHybridProbe(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> NextInheritedQualityProbe(BistroBenchmarkData::RunJournal& journal);
     const Result* FinalStageChallenger(bool extraOnly) const;
     bool NeedsPrimaryPostControl(const Result& finalist) const;
     std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
@@ -433,6 +434,7 @@ private:
     bool CanAddWorkOn(int peer) const;
     bool StageHasPeer(int peer) const;
     bool PreservesStageAssignments(const Config& config) const;
+    const Config* NativePlacementBase(const Config& config) const;
     bool PreservesPlacementQuality(const Config& config, const Config* qualityFloor = nullptr) const;
     bool PreservesNativeHybridActivity(const Result& result) const;
     void InheritNativeHybrid(const Config& config, size_t sourceTrial);
@@ -616,9 +618,11 @@ private:
         bool SharedProbe;
         size_t CleanProbe = 0, Probe = 0;
         bool Measured = false;
+        std::optional<Config> CleanSettings;
     };
     std::optional<NativeHybridSearch> _nativeHybrid;
     std::set<Config> _nativeHybridFamily;
+    std::set<Config> _nativeLayoutFamily;
     std::map<Config, int> _nativeHybridTransferPresent;
     std::array<std::optional<Result>, 2> _stageLeaders;
     std::array<std::tuple<size_t, size_t, const char*>, 2> _stageComparisons{};

@@ -419,6 +419,7 @@ bool Search::BeginPhase(SearchPhase phase, int peer, BistroBenchmarkData::RunJou
     _inheritedImageReference.reset();
     _nativeHybrid.reset();
     _nativeHybridFamily.clear();
+    _nativeLayoutFamily.clear();
     _nativeHybridTransferPresent.clear();
     _stageAnchor.reset();
     _transferAnchor.reset();
@@ -487,16 +488,23 @@ bool RetainsAssignedOwners(const Config& before, const Config& after)
 
 bool Search::PreservesStageAssignments(const Config& config) const
 {
-    const auto& base = _nativeHybridFamily.count(config) && !_nativeHybridTransferPresent.count(config) ?
-        _nativeHybrid->Settings : _transferAnchor->Settings;
+    const auto* inherited = NativePlacementBase(config);
+    const auto& base = inherited && !_nativeHybridTransferPresent.count(config) ? *inherited : _transferAnchor->Settings;
     return RetainsAssignedOwners(base, config);
+}
+
+const Config* Search::NativePlacementBase(const Config& config) const
+{
+    if (_nativeHybridFamily.count(config)) return &_nativeHybrid->Settings;
+    if (_nativeLayoutFamily.count(config)) return &*_nativeHybrid->CleanSettings;
+    return nullptr;
 }
 
 bool Search::PreservesPlacementQuality(const Config& config, const Config* qualityFloor) const
 {
     if (_profile != Quality || !_stageAnchor) return true;
-    const auto& base = qualityFloor ? *qualityFloor :
-        _nativeHybridFamily.count(config) ? _nativeHybrid->Settings : _stageAnchor->Settings;
+    const auto* inherited = NativePlacementBase(config);
+    const auto& base = qualityFloor ? *qualityFloor : inherited ? *inherited : _stageAnchor->Settings;
     return std::equal(base.Levels.begin(), base.Levels.end(), config.Levels.begin(),
         [](Level minimum, Level level) { return level >= minimum; }) &&
         config.ProbeFrequency >= base.ProbeFrequency &&
@@ -511,20 +519,20 @@ bool Search::PreservesNativeHybridActivity(const Result& result) const
 
 void Search::InheritNativeHybrid(const Config& config, size_t sourceTrial)
 {
-    if (!_nativeHybrid || !_nativeHybrid->Measured) return;
-    const auto& base = _nativeHybrid->Settings;
-    if (config.Provider != base.Provider || config.Preset != base.Preset || config.Owners[Post] != base.Owners[Post] ||
-        !RetainsAssignedOwners(base, config)) return;
     const auto* source = MeasuredPlacement(sourceTrial);
-    if (source && _nativeHybridFamily.count(source->Settings))
-        _nativeHybridFamily.insert(config);
+    const auto* base = source ? NativePlacementBase(source->Settings) : nullptr;
+    if (!base || config.Provider != base->Provider || config.Preset != base->Preset ||
+        config.Owners[Post] != base->Owners[Post] || !RetainsAssignedOwners(*base, config)) return;
+    auto& family = _nativeHybridFamily.count(source->Settings) ? _nativeHybridFamily : _nativeLayoutFamily;
+    family.insert(config);
 }
 
 bool Search::EligiblePlacement(const Result& result) const
 {
     if (_profile == Quality && _stageAnchor)
     {
-        const auto& base = *_stageAnchor;
+        const auto* inherited = NativePlacementBase(result.Settings);
+        const auto& base = inherited ? *BestReference(true) : *_stageAnchor;
         if (std::any_of(result.Settings.Owners.begin(), result.Settings.Owners.end(),
             [this](int owner) { return owner >= 0 && !StageHasPeer(owner); })) return false;
         if (!PreservesPlacementQuality(result.Settings) || result.Output != base.Output) return false;
@@ -534,15 +542,16 @@ bool Search::EligiblePlacement(const Result& result) const
         }
         else if (result.Render.first < base.Render.first || result.Render.second < base.Render.second ||
             result.Render == base.Render) return false;
-        if (_nativeHybridFamily.count(result.Settings) &&
-            !(_nativeHybrid->SharedProbe && result.Settings == _nativeHybrid->Settings))
+        if (inherited)
         {
             const auto transfer = _nativeHybridTransferPresent.find(result.Settings);
             const int present = transfer == _nativeHybridTransferPresent.end() ? _nativeHybrid->PresentOwner : transfer->second;
-            if (result.PresentOwner != present || !PreservesNativeHybridActivity(result)) return false;
+            if (result.PresentOwner != present ||
+                (_nativeHybridFamily.count(result.Settings) && !PreservesNativeHybridActivity(result))) return false;
         }
     }
-    return !result.MixedOwners && (AllPlacementPeers() ? result.Remote : UsesStagePeer(result.Settings)) &&
+    return !result.MixedOwners && ((AllPlacementPeers() || NativePlacementBase(result.Settings)) ?
+        result.Remote : UsesStagePeer(result.Settings)) &&
         PreservesStageAssignments(result.Settings);
 }
 
@@ -663,11 +672,11 @@ void Search::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::strin
         std::string work;
         for (size_t role = 0; role < transfer->Settings.Owners.size(); ++role)
             if (const auto owner = transfer->Settings.Owners[role]; owner >= 0 &&
-                (AllPlacementPeers() || owner == _stagePeer))
+                (AllPlacementPeers() || NativePlacementBase(transfer->Settings) || owner == _stagePeer))
             {
                 if (!work.empty()) work += ", ";
                 work += _placements[role].Owner;
-                if (AllPlacementPeers())
+                if (AllPlacementPeers() || NativePlacementBase(transfer->Settings))
                     work += " @ " + (_transferSubmissions ? _transferSubmissions->AdapterLabel(owner + 1) :
                         "adapter " + std::to_string(owner));
             }
@@ -896,46 +905,57 @@ void Search::SchedulePlacementSdkAlternatives(const Config& config, std::int64_t
 void Search::PrepareInheritedPlacement(BistroBenchmarkData::RunJournal& journal)
 {
     const auto* native = ModeLeader(false);
+    const auto* upscaled = _profile == Quality ? BestReference(true) : &*_stageAnchor;
     if (native && native->Remote && !native->MixedOwners &&
-        (_profile != Quality || (UsesStagePeer(native->Settings) &&
-            RetainsAssignedOwners(_stageAnchor->Settings, native->Settings))) &&
+        upscaled &&
+        (_profile != Quality || std::all_of(native->Settings.Owners.begin(), native->Settings.Owners.end(),
+            [this](int owner) { return owner < 0 || StageHasPeer(owner); })) &&
         (native->Settings.Owners[Post] < 0 || native->Settings.Owners[Post] == native->PresentOwner))
     {
-        auto config = _stageAnchor->Settings;
+        auto config = upscaled->Settings;
         config.Owners = native->Settings.Owners;
-        if (_profile != Quality)
-        {
-            config.Sync = native->Settings.Sync;
-            config.RemoteAOFilter = native->Settings.RemoteAOFilter;
-            config.ProbeDelivery = native->Settings.ProbeDelivery;
-        }
+        config.Sync = native->Settings.Sync;
+        config.RemoteAOFilter = native->Settings.RemoteAOFilter;
+        config.ProbeDelivery = native->Settings.ProbeDelivery;
         config = Canonical(std::move(config));
-        if (std::any_of(config.Owners.begin(), config.Owners.end(), [](int owner) { return owner >= 0; }))
+        if ((_profile != Quality || config.Owners[Post] == native->Settings.Owners[Post]) &&
+            std::any_of(config.Owners.begin(), config.Owners.end(), [](int owner) { return owner >= 0; }))
         {
             _inheritedLayout = std::move(config);
             journal.Config("PlacementDecision", "try Native layout from full-route trial " + std::to_string(native->Id) +
-                " on Upscaled anchor trial " + std::to_string(_stageAnchor->Id));
+                " on Upscaled anchor trial " + std::to_string(upscaled->Id));
         }
         auto exact = native->Settings;
-        exact.Provider = _stageAnchor->Settings.Provider;
-        exact.Preset = _stageAnchor->Settings.Preset;
+        exact.Provider = upscaled->Settings.Provider;
+        exact.Preset = upscaled->Settings.Preset;
         const bool sharedProbe = _inheritedLayout && *_inheritedLayout == exact;
         _nativeHybrid = NativeHybridSearch{std::move(exact), native->Activity, native->PresentOwner,
             native->Id, native->PassId, sharedProbe};
-        if (_profile == Quality) _nativeHybridFamily.insert(_nativeHybrid->Settings);
+        if (_profile == Quality)
+        {
+            _nativeHybridFamily.insert(_nativeHybrid->Settings);
+            if (_inheritedLayout)
+            {
+                _nativeHybrid->CleanSettings = *_inheritedLayout;
+                _nativeLayoutFamily.insert(*_inheritedLayout);
+            }
+        }
     }
-    if (!_inheritedLayout)
+    if (!_inheritedLayout && (_profile != Quality || !_nativeHybrid))
         journal.Config("PlacementDecision",
             "no compatible confirmed Native layout; search the eligible adapters from Single GPU Upscaled");
 }
 
 const Config* Search::PendingNativeHybrid(bool extraOnly) const
 {
-    if (_postTransfersPending || !_nativeHybrid || _nativeHybrid->Probe || _nativeHybrid->SharedProbe || _stageFinalIssued) return nullptr;
+    if ((_profile != Quality && _postTransfersPending) || !_nativeHybrid ||
+        _nativeHybrid->Probe || _nativeHybrid->SharedProbe || _stageFinalIssued) return nullptr;
     const auto& config = _nativeHybrid->Settings;
     if (!ShadowTransfersAllowed(config)) return nullptr;
     const auto owner = config.Owners[Post];
-    if (_unavailableModes.count({owner, config.Provider, config.Preset}) || _scheduled.count(config)) return nullptr;
+    const bool alreadyProbed = _profile == Quality ?
+        _dispatched.count(config) || _short.count(config) || _failedProbes.count(config) : _scheduled.count(config);
+    if (_unavailableModes.count({owner, config.Provider, config.Preset}) || alreadyProbed) return nullptr;
     if (!_nativeHybrid->CleanProbe && _inheritedLayout)
     {
         const auto& clean = *_inheritedLayout;
@@ -957,11 +977,31 @@ std::optional<Trial> Search::NextNativeHybridProbe(BistroBenchmarkData::RunJourn
     trial.SourceTrial = _nativeHybrid->SourceTrial;
     trial.SourcePass = _nativeHybrid->SourcePass;
     trial.ExpectedPresentOwner = _nativeHybrid->PresentOwner;
+    if (_profile == Quality) trial.ExpectedRender = BestReference(true)->Render;
     _nativeHybrid->Probe = trial.Id;
     _scheduled.insert(*config);
+    if (_profile == Quality) _dispatched.insert(*config);
     journal.TrialField(trial.Id, "NativeHybrid", "exact Native preset with Single GPU Upscaled reconstruction");
     EstimateTransfers(trial);
     return trial;
+}
+
+std::optional<Trial> Search::NextInheritedQualityProbe(BistroBenchmarkData::RunJournal& journal)
+{
+    if (_profile != Quality || !RemoteUpscaled() || _stageFinalIssued) return {};
+    if (_inheritedLayout)
+    {
+        if (ShadowTransfersAllowed(*_inheritedLayout))
+        {
+            if (auto trial = ProbeInheritedPlacement(journal, false, true, false)) return trial;
+        }
+        else
+        {
+            journal.Config("PlacementDecision", "inherited layout skipped without a passing single-cascade probe");
+            _inheritedLayout.reset();
+        }
+    }
+    return NextNativeHybridProbe(journal);
 }
 
 std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJournal& journal, bool canInspect,
@@ -972,7 +1012,12 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
     const auto& native = *ModeLeader(false);
     const auto probe = [&](const Config& settings, bool alternative = false) -> std::optional<Trial>
     {
-        if (!_scheduled.insert(settings).second) return {};
+        if (_profile == Quality)
+        {
+            if (!_dispatched.insert(settings).second) return {};
+            _scheduled.insert(settings);
+        }
+        else if (!_scheduled.insert(settings).second) return {};
         auto trial = Make(settings, alternative ? "measure fallback SDK on the inherited Native layout" :
             "measure inherited Native layout on common windows", false);
         trial.InheritedPlacement = trial.RequireLive = true;
@@ -987,10 +1032,16 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
                 journal.TrialField(trial.Id, "NativeHybrid", "shared with the regular inherited placement probe");
             }
         }
-        const auto& source = _profile == Quality ? *_stageAnchor : native;
+        const auto& source = _profile == Quality ? *BestReference(true) : native;
         trial.SourceTrial = source.Id;
         trial.SourcePass = source.PassId;
-        if (owner == _stageAnchor->Settings.Owners[Post])
+        if (_profile == Quality)
+        {
+            trial.ExpectedRender = source.Render;
+            trial.ExpectedPresentOwner = native.PresentOwner;
+            journal.TrialField(trial.Id, "NativeLayoutTrial", std::to_string(native.Id));
+        }
+        else if (owner == _stageAnchor->Settings.Owners[Post])
         {
             trial.ExpectedRender = _stageAnchor->Render;
             trial.ExpectedPresentOwner = _stageAnchor->PresentOwner;
@@ -999,7 +1050,9 @@ std::optional<Trial> Search::ProbeInheritedPlacement(BistroBenchmarkData::RunJou
         return trial;
     };
     const bool unavailable = _unavailableModes.count({owner, config.Provider, config.Preset});
-    if (!unavailable && !_scheduled.count(config) && (!_extraPlacement || CanContinueWithExtra(config)))
+    const bool alreadyProbed = _profile == Quality ?
+        _dispatched.count(config) || _short.count(config) || _failedProbes.count(config) : _scheduled.count(config);
+    if (!unavailable && !alreadyProbed && (!_extraPlacement || CanContinueWithExtra(config)))
         return canProbe ? probe(config) : std::nullopt;
 
     std::vector<const Result*> inherited;
@@ -1995,7 +2048,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             SchedulePlacementSdkAlternatives(trial.Settings, trial.SourcePass, trial.Id);
     }
     const bool exactSettings = imageTuning || trial.InheritedPlacement || trial.WinningTransferSource ||
-        trial.Candidate == CandidateClass::RaiseQuality || _nativeHybridFamily.count(trial.Settings);
+        trial.Candidate == CandidateClass::RaiseQuality || NativePlacementBase(trial.Settings);
     const bool differentLayout = result.MixedOwners || (exactSettings && !(trial.Settings == result.Settings));
     if (!result.Valid || differentLayout)
     {
@@ -2360,7 +2413,8 @@ bool Search::SupportsImage(const Config& config, const Config* qualityFloor) con
         _unavailableModes.count({owner, config.Provider, config.Preset})) return false;
     if (_profile == Quality && _stageAnchor)
     {
-        const auto& base = _stageAnchor->Settings;
+        const auto* inherited = NativePlacementBase(config);
+        const auto& base = inherited ? *inherited : _stageAnchor->Settings;
         if (!PreservesPlacementQuality(config, qualityFloor) || !CanRequestMode(config.Provider, config.Preset)) return false;
         if (config.Preset != base.Preset && (!Upscaled() || ImageRank(config.Preset) <= ImageRank(base.Preset)))
             return false;
@@ -3548,8 +3602,11 @@ Trial Search::Make(const Config& config, std::string source, bool full)
 {
     assert(AllowsAutomaticReconstruction(config.Provider, config.Preset));
     Trial trial{++_nextId, config, std::move(source), full, full};
-    if (_profile == Quality && _stageAnchor && config.Preset == _stageAnchor->Settings.Preset)
-        trial.ExpectedRender = _stageAnchor->Render;
+    if (_profile == Quality && _stageAnchor)
+    {
+        if (NativePlacementBase(config)) trial.ExpectedRender = BestReference(true)->Render;
+        else if (config.Preset == _stageAnchor->Settings.Preset) trial.ExpectedRender = _stageAnchor->Render;
+    }
     return trial;
 }
 
@@ -3558,7 +3615,8 @@ void Search::Schedule(Config config, const std::string& source, bool priority, s
 {
     config = Canonical(std::move(config));
     InheritNativeHybrid(config, sourceTrial);
-    if (RemotePhase() && !_tuningImage && ((!AllPlacementPeers() && !UsesStagePeer(config)) || !PreservesStageAssignments(config))) return;
+    if (RemotePhase() && !_tuningImage &&
+        ((!AllPlacementPeers() && !NativePlacementBase(config) && !UsesStagePeer(config)) || !PreservesStageAssignments(config))) return;
     if (!ApplyLockedImage(config) || !SupportsImage(config) || !_scheduled.insert(config).second) return;
     auto trial = Make(config, source, false);
     trial.RequireLive = _tuningImage || RemotePhase();
@@ -3609,7 +3667,8 @@ void Search::ScheduleMeasured(Config config, std::string source, const Result& p
 {
     config = Canonical(std::move(config));
     InheritNativeHybrid(config, parent.Id);
-    if (!ApplyLockedImage(config) || !SupportsImage(config) || (!AllPlacementPeers() && !UsesStagePeer(config)) ||
+    if (!ApplyLockedImage(config) || !SupportsImage(config) ||
+        (!AllPlacementPeers() && !NativePlacementBase(config) && !UsesStagePeer(config)) ||
         _dispatched.count(config) || _short.count(config) || _failedProbes.count(config) ||
         !PreservesStageAssignments(config)) return;
     const double cost = MeanFrameMs(parent);
@@ -4203,7 +4262,7 @@ void Search::Expand(const Result& result, BistroBenchmarkData::RunJournal& journ
     const auto& config = result.Settings;
     const auto source = std::to_string(result.Id);
     const auto threshold = Threshold[_profile];
-    const bool consumed = result.Remote && (AllPlacementPeers() || UsesStagePeer(config));
+    const bool consumed = result.Remote && (AllPlacementPeers() || NativePlacementBase(config) || UsesStagePeer(config));
     const bool inheritedBase = RemoteUpscaled() && _transferAnchor->Id == result.Id;
     const bool placementQuality = RemotePhase() && _profile == Quality;
     if (placementQuality)

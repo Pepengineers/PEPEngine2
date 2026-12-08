@@ -1569,9 +1569,11 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
                     return _placementSearch.NextProbe(_journal, BistroPlacement::Search::ProbeQueue::QualityUpgrades);
                 };
                 const bool justRaised = _trial.Candidate == BistroPlacement::CandidateClass::RaiseQuality && !_trial.WinningTransferSource;
-                if (const auto* promoted = _placementSearch.PendingWinningTransferProbe();
-                    promoted && promoted->PairedTransfer && affordable(*promoted))
-                    probe = _placementSearch.NextWinningTransferProbe();
+                if (quality) probe = _placementSearch.NextInheritedQualityProbe(_journal);
+                if (!probe)
+                    if (const auto* promoted = _placementSearch.PendingWinningTransferProbe();
+                        promoted && promoted->PairedTransfer && affordable(*promoted))
+                        probe = _placementSearch.NextWinningTransferProbe();
                 if (!probe && quality && (!justRaised || _phaseExtraStart != Clock::time_point{})) probe = nextQuality();
                 if (!probe && _placementSearch.PendingNativeHybrid()) probe = _placementSearch.NextNativeHybridProbe(_journal);
                 if (!probe)
