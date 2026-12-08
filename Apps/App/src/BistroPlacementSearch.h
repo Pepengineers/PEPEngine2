@@ -368,7 +368,8 @@ public:
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
 
-    std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal, bool singlesOnly = false);
+    enum class ProbeQueue { General, SingleTransfers, QualityUpgrades };
+    std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal, ProbeQueue queue = ProbeQueue::General);
     std::optional<Trial> NextPerformanceProbe(BistroBenchmarkData::RunJournal& journal);
     std::optional<Trial> NextNativeQualityProbe(BistroBenchmarkData::RunJournal& journal);
     size_t PlacementFinalistCount() const;

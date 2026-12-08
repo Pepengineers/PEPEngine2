@@ -1552,7 +1552,6 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
             const bool canInspect = remaining >= probeAndFull + comparisonReserve + SdkCheckCost + FinishReserve;
             if (remote)
             {
-                if (_placementSearch.PendingNativeHybrid()) probe = _placementSearch.NextNativeHybridProbe(_journal);
                 const auto affordable = [&](const BistroPlacement::Trial& trial)
                 {
                     if (!trial.PostComparison && !trial.InspectImage) return true;
@@ -1560,6 +1559,16 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
                     return !budget.Released && _comparisonBudgetPerGpu - budget.Spent >=
                         (trial.InspectImage ? SdkCheckCost : PlacementProbeCost());
                 };
+                const auto nextQuality = [&] {
+                    return _placementSearch.NextProbe(_journal, BistroPlacement::Search::ProbeQueue::QualityUpgrades);
+                };
+                const bool quality = _placementProfile == BistroPlacement::Quality;
+                const bool justRaised = _trial.Candidate == BistroPlacement::CandidateClass::RaiseQuality && !_trial.WinningTransferSource;
+                if (const auto* promoted = _placementSearch.PendingWinningTransferProbe();
+                    promoted && promoted->PairedTransfer && affordable(*promoted))
+                    probe = _placementSearch.NextWinningTransferProbe();
+                if (!probe && quality && !justRaised) probe = nextQuality();
+                if (!probe && _placementSearch.PendingNativeHybrid()) probe = _placementSearch.NextNativeHybridProbe(_journal);
                 if (!probe)
                     if (const auto* promoted = _placementSearch.PendingWinningTransferProbe(); promoted && affordable(*promoted))
                         probe = _placementSearch.NextWinningTransferProbe();
@@ -1575,6 +1584,7 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
                         if (next->InspectImage) _placementSearch.RecordImageMode(*next, std::nullopt, _journal);
                     }
                 }
+                if (!probe && quality && justRaised) probe = nextQuality();
             }
             else if (_placementPhase == SearchPhase::LocalNative)
             {

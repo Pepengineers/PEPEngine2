@@ -1106,7 +1106,7 @@ std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal
     if (_postTransfersPending)
     {
         if (!canProbe) return {};
-        if (auto trial = NextProbe(journal, true)) return trial;
+        if (auto trial = NextProbe(journal, ProbeQueue::SingleTransfers)) return trial;
         _postTransfersPending = false;
         _singleTransfers.swap(_postTransfers);
         journal.Config("PlacementDecision", std::string(Upscaled() ? "Upscaled" : "Native") +
@@ -1126,7 +1126,7 @@ std::optional<Trial> Search::NextFinalStageProbe(BistroBenchmarkData::RunJournal
     if (_profile != Quality && _transferAnchor->Settings.Owners[Post] < 0 && _nextPlacementImagePeer < _adapters.size() && !_extraPlacement)
     {
         if (canProbe && !_tuningImage)
-            if (auto trial = NextProbe(journal, true)) return trial;
+            if (auto trial = NextProbe(journal, ProbeQueue::SingleTransfers)) return trial;
         while (_nextPlacementImagePeer < _adapters.size())
         {
             const auto owner = _adapters[_nextPlacementImagePeer];
@@ -1497,63 +1497,65 @@ void Search::ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const
             " GPU " + std::to_string(_stagePeer) + ": remaining probes skipped by budget to reserve a full route");
 }
 
-std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal, bool singlesOnly)
+std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal, ProbeQueue queue)
 {
+    const bool singlesOnly = queue == ProbeQueue::SingleTransfers;
+    const bool qualityOnly = queue == ProbeQueue::QualityUpgrades;
+    const auto isQualityUpgrade = [](const Trial& trial) { return trial.Candidate == CandidateClass::RaiseQuality; };
     const auto skipShadows = [&](const Trial& trial) {
         if (trial.Settings.SingleRemoteSunCascade || ShadowTransfersAllowed(trial.Settings)) return false;
         journal.TrialField(trial.Id, "Source", trial.Source);
         journal.TrialField(trial.Id, "Status", "skipped: shadow adapter has no passing single-cascade probe");
         return true;
     };
-    while (SingleTransfersPending() || (!singlesOnly && (!_priority.empty() || !_pending.empty() || !_proposals.empty())))
+    while (qualityOnly ? !_proposals.empty() :
+        SingleTransfersPending() || (!singlesOnly && (!_priority.empty() || !_pending.empty() || !_proposals.empty())))
     {
-        ++_probeIndex;
+        if (!qualityOnly) ++_probeIndex;
         Trial trial;
         constexpr CandidateClass proposalSlots[]{
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::MeasuredRefinement,
             CandidateClass::Scheduled, CandidateClass::Mixed, CandidateClass::NativeAA};
         const auto slot = proposalSlots[_probeIndex % std::size(proposalSlots)];
-        auto adjustment = _proposals.end();
-        if (!singlesOnly && _qualityUpgradeParent && _probeIndex % 2)
-        {
-            const auto rank = [this](const MeasuredProposal& proposal) {
-                return std::tuple{proposal.Probe.SourceTrial != _qualityUpgradeParent, proposal.ParentFrameMs, proposal.Probe.Id};
-            };
-            for (auto it = _proposals.begin(); it != _proposals.end(); ++it)
-                if (it->second.Probe.Candidate == CandidateClass::RaiseQuality &&
-                    (adjustment == _proposals.end() || rank(it->second) < rank(adjustment->second))) adjustment = it;
-        }
-        if (adjustment != _proposals.end())
-        {
-            trial = std::move(adjustment->second.Probe);
-            _proposals.erase(adjustment);
-        }
-        else if (SingleTransfersPending())
+        if (!qualityOnly && SingleTransfersPending())
         {
             trial = std::move(_singleTransfers.front());
             _singleTransfers.pop_front();
         }
-        else if (!_proposals.empty() && (slot != CandidateClass::Scheduled || (_priority.empty() && _pending.empty())))
-        {
-            const auto order = [slot](const MeasuredProposal& proposal) {
-                return std::pair{proposal.Probe.Candidate != slot, proposal.ParentFrameMs};
-            };
-            const auto best = std::min_element(_proposals.begin(), _proposals.end(), [&](const auto& a, const auto& b) {
-                return order(a.second) < order(b.second);
-            });
-            trial = std::move(best->second.Probe);
-            _proposals.erase(best);
-        }
         else
         {
-            const bool preferPriority = RemotePhase() || slot != CandidateClass::Scheduled;
-            const bool priority = !_priority.empty() && (_pending.empty() || preferPriority);
-            auto& queue = priority ? _priority : _pending;
-            trial = std::move(queue.front());
-            trial.Candidate = priority ? CandidateClass::Priority : CandidateClass::Scheduled;
-            queue.pop_front();
-            _proposals.erase(trial.Settings);
+            const bool hasScheduled = !_priority.empty() || !_pending.empty();
+            auto best = _proposals.end();
+            if (qualityOnly || slot != CandidateClass::Scheduled || !hasScheduled)
+            {
+                const auto rank = [&](const MeasuredProposal& proposal) {
+                    const auto& probe = proposal.Probe;
+                    return std::tuple{isQualityUpgrade(probe) != qualityOnly,
+                        qualityOnly ? probe.SourceTrial != _qualityUpgradeParent : probe.Candidate != slot,
+                        proposal.ParentFrameMs, qualityOnly ? probe.Id : size_t{0}};
+                };
+                best = std::min_element(_proposals.begin(), _proposals.end(), [&](const auto& a, const auto& b) {
+                    return rank(a.second) < rank(b.second);
+                });
+            }
+            if (best != _proposals.end() && isQualityUpgrade(best->second.Probe) == qualityOnly)
+            {
+                trial = std::move(best->second.Probe);
+                _proposals.erase(best);
+            }
+            else if (!qualityOnly && hasScheduled)
+            {
+                const bool preferPriority = RemotePhase() || slot != CandidateClass::Scheduled;
+                const bool priority = !_priority.empty() && (_pending.empty() || preferPriority);
+                auto& scheduled = priority ? _priority : _pending;
+                trial = std::move(scheduled.front());
+                trial.Candidate = priority ? CandidateClass::Priority : CandidateClass::Scheduled;
+                scheduled.pop_front();
+                _proposals.erase(trial.Settings);
+            }
+            else break;
         }
+        assert(isQualityUpgrade(trial) == qualityOnly);
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
         if (skipShadows(trial)) continue;
         const auto previous = _short.find(trial.Settings);
@@ -1575,10 +1577,14 @@ std::optional<Trial> Search::NextProbe(BistroBenchmarkData::RunJournal& journal,
         journal.TrialField(trial.Id, "SourceTrial", std::to_string(trial.SourceTrial));
         journal.TrialField(trial.Id, "Status", "skipped: image mode unavailable on post adapter");
     }
-    while ((!singlesOnly || _postTransfersPending) && !_deferredTransfers.empty())
+    while (!singlesOnly || _postTransfersPending)
     {
-        auto trial = std::move(_deferredTransfers.front());
-        _deferredTransfers.pop_front();
+        const auto next = std::find_if(_deferredTransfers.begin(), _deferredTransfers.end(), [&](const Trial& trial) {
+            return isQualityUpgrade(trial) == qualityOnly;
+        });
+        if (next == _deferredTransfers.end()) break;
+        auto trial = std::move(*next);
+        _deferredTransfers.erase(next);
         if (RemoteUpscaled() && !PreservesStageAssignments(trial.Settings)) continue;
         if (skipShadows(trial)) continue;
         const auto previous = _short.find(trial.Settings);
