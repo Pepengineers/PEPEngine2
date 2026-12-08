@@ -1420,16 +1420,25 @@ bool BistroBenchmark::TryUsePlacementExtra(Clock::time_point now, double require
     const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
     if (inFlight && !_placementSearch.CanContinueWithExtra(*inFlight)) return false;
 
+    const bool quality = _placementProfile == BistroPlacement::Quality;
     const auto nextProbeReserve = PlacementProbeAndFullReserve() + _primaryPostReserveSeconds;
-    if (_placementPhase == SearchPhase::RemoteUpscaled && Seconds(now, baseEnd) < nextProbeReserve)
+    if (quality && BistroPlacement::IsUpscaled(_placementPhase) && Seconds(now, _phaseDeadline) < required)
+        ReleaseComparisonBudget(_placementStages[_placementStage]);
+    else if (!quality && _placementPhase == SearchPhase::RemoteUpscaled && Seconds(now, baseEnd) < nextProbeReserve)
     {
         // The Upscaled base can no longer pay for a probe. Release unused SDK time for placement.
-        const auto end = _placementProfile == BistroPlacement::Quality ? _placementStage + 1 : _placementStages.size();
-        for (size_t stage = _placementStage; stage < end; ++stage)
+        for (size_t stage = _placementStage; stage < _placementStages.size(); ++stage)
             ReleaseComparisonBudget(_placementStages[stage]);
     }
     auto extra = AvailablePlacementExtra();
-    if (_placementPhase == SearchPhase::RemoteNative && _placementProfile != BistroPlacement::Quality)
+    if (quality)
+    {
+        const auto remainingStages = _placementStages.size() - _placementStage;
+        const auto remainingPhases = _launch.AllowUpscalers ?
+            remainingStages * 2 - size_t(BistroPlacement::IsUpscaled(_placementPhase)) : remainingStages;
+        extra /= remainingPhases;
+    }
+    else if (_placementPhase == SearchPhase::RemoteNative)
         extra = std::min(extra, _nativeStageExtraBudget);
     const auto extraEnd = std::min(_placementDeadline, baseEnd + std::chrono::ceil<Clock::duration>(
         std::chrono::duration<double>(extra)));
@@ -1438,7 +1447,7 @@ bool BistroBenchmark::TryUsePlacementExtra(Clock::time_point now, double require
     _phaseExtraStart = baseEnd;
     _phaseDeadline = extraEnd;
     if (inFlight) _trialExtraStart = baseEnd;
-    else if (!_placementSearch.ExtraPlacementActive()) _placementSearch.BeginExtraPlacement(_journal);
+    else if (!quality && !_placementSearch.ExtraPlacementActive()) _placementSearch.BeginExtraPlacement(_journal);
     _journal.Config(PlacementPhasePrefix(_placementStage) + ".ExtraPlacementBudgetSeconds",
         RunJournal::Number(Seconds(baseEnd, extraEnd)));
     return true;
@@ -1479,6 +1488,8 @@ void BistroBenchmark::AccountPostOwnerTrial(Clock::time_point now)
     budget.Spent += Seconds(started, now);
     _phaseComparisonSeconds += Seconds(started, now);
     _phaseDeadline = std::min(_placementDeadline, _phaseDeadline + elapsed);
+    if (_placementProfile == BistroPlacement::Quality && _phaseExtraStart != Clock::time_point{})
+        _phaseExtraStart = std::min(_phaseDeadline, _phaseExtraStart + elapsed);
 }
 
 void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
@@ -1526,6 +1537,7 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
     };
     const double fullReserve = PlacementFullReserve();
     const double supplementalCost = PlacementSupplementalCost();
+    const bool quality = _placementProfile == BistroPlacement::Quality;
     if (!_finalistsPrepared)
     {
         constexpr size_t maxFinalists = 4;
@@ -1533,7 +1545,9 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
         const double comparisonReserve = availableFinalists >= 2 ? availableFinalists * supplementalCost : 0.;
         const double probeAndFull = PlacementProbeAndFullReserve();
         const bool remote = _placementSearch.RemotePhase();
-        if (remote && availableFinalists < 2 && Seconds(now, _phaseDeadline) < probeAndFull)
+        if (quality && Seconds(now, _phaseDeadline) < probeAndFull + comparisonReserve)
+            TryUsePlacementExtra(now, probeAndFull + comparisonReserve);
+        else if (!quality && remote && availableFinalists < 2 && Seconds(now, _phaseDeadline) < probeAndFull)
             TryUsePlacementExtra(now, probeAndFull);
         const double remaining = Seconds(now, _phaseDeadline);
         if (remaining < probeAndFull + comparisonReserve)
@@ -1554,12 +1568,11 @@ void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& cons
                 const auto nextQuality = [&] {
                     return _placementSearch.NextProbe(_journal, BistroPlacement::Search::ProbeQueue::QualityUpgrades);
                 };
-                const bool quality = _placementProfile == BistroPlacement::Quality;
                 const bool justRaised = _trial.Candidate == BistroPlacement::CandidateClass::RaiseQuality && !_trial.WinningTransferSource;
                 if (const auto* promoted = _placementSearch.PendingWinningTransferProbe();
                     promoted && promoted->PairedTransfer && affordable(*promoted))
                     probe = _placementSearch.NextWinningTransferProbe();
-                if (!probe && quality && !justRaised) probe = nextQuality();
+                if (!probe && quality && (!justRaised || _phaseExtraStart != Clock::time_point{})) probe = nextQuality();
                 if (!probe && _placementSearch.PendingNativeHybrid()) probe = _placementSearch.NextNativeHybridProbe(_journal);
                 if (!probe)
                     if (const auto* promoted = _placementSearch.PendingWinningTransferProbe(); promoted && affordable(*promoted))
@@ -1634,7 +1647,7 @@ void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, B
     Clock::time_point now)
 {
     _primaryPostReserveSeconds = 0;
-    const bool inBase = !_placementSearch.ExtraPlacementActive();
+    const bool inBase = _placementProfile != BistroPlacement::Quality && !_placementSearch.ExtraPlacementActive();
     if (inBase && _phaseExtraStart != Clock::time_point{})
     {
         // Extending one trial does not switch the queue to the rules for extra time.

@@ -477,6 +477,8 @@ private:
     void SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal);
     void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
     std::optional<Trial> NextImageQualityProbe();
+    std::optional<Trial> NextUpscaledQualityUpgrade(const Result& base);
+    Config RestoreTechnique(const Config& config, size_t technique) const;
     std::optional<Trial> NextUpscaledSdkProbe(const Result& reference);
     Config OnImageLayout(Config config) const;
     size_t Step(const Config& settings) const;

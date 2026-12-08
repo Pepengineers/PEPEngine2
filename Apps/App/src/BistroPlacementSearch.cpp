@@ -33,13 +33,13 @@ constexpr std::pair<size_t, size_t> TechniqueOwners[]{
     {0, AO}, {2, Wind}, {3, 2}, {WaterQuality, Water}, {5, Clouds}, {10, 6}, {10, 7},
     {13, HUD}, {16, 5}, {SunShadowQuality, SunShadow}};
 
-constexpr TechniqueId NativeQualityTechniqueOrder[]{
+constexpr TechniqueId QualityTechniqueOrder[]{
     TechniqueId::Water, TechniqueId::SunShadows, TechniqueId::LocalShadows, TechniqueId::VolumetricClouds,
     TechniqueId::ReflectionProbes, TechniqueId::Particles, TechniqueId::Atmosphere, TechniqueId::ScreenSpaceReflections,
     TechniqueId::AmbientOcclusion, TechniqueId::Grass, TechniqueId::DepthOfField, TechniqueId::CloudPicture,
     TechniqueId::Wind, TechniqueId::MotionBlur, TechniqueId::Skinning, TechniqueId::Trees,
     TechniqueId::Sky, TechniqueId::Hud, TechniqueId::Canvas};
-static_assert(std::size(NativeQualityTechniqueOrder) == std::size(Techniques));
+static_assert(std::size(QualityTechniqueOrder) == std::size(Techniques));
 
 template<size_t Field = 0, class... Values>
 const char* RankCriterion(const std::tuple<Values...>& a, const std::tuple<Values...>& b,
@@ -2038,8 +2038,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         ContinuePairedTransfer(trial.Id, journal);
         return;
     }
-    if ((HighFirst() || (_profile == Quality && _phase == SearchPhase::RemoteNative)) &&
-        trial.Candidate == CandidateClass::RaiseQuality)
+    if (_profile == Quality && trial.Candidate == CandidateClass::RaiseQuality)
     {
         const auto* parent = MeasuredPlacement(trial.SourceTrial);
         if (!parent) return;
@@ -2591,6 +2590,58 @@ std::optional<Trial> Search::NextUpscaledSdkProbe(const Result& reference)
     return {};
 }
 
+Config Search::RestoreTechnique(const Config& config, size_t technique) const
+{
+    auto next = config;
+    next.Levels[technique] = _minimum.Levels[technique];
+    if (technique == ProbeQuality)
+    {
+        next.ProbeFrequency = _minimum.ProbeFrequency;
+        next.ProbeCapture = _minimum.ProbeCapture;
+    }
+    return next;
+}
+
+std::optional<Trial> Search::NextUpscaledQualityUpgrade(const Result& base)
+{
+    const auto probe = [&](Config config, const char* action, size_t technique) -> std::optional<Trial>
+    {
+        config = Canonical(std::move(config));
+        if (config == base.Settings || !SupportsImage(config) || _short.count(config) ||
+            _failedProbes.count(config) || !_scheduled.insert(config).second) return {};
+        auto trial = Make(config, std::string(action) + _techniques[technique].Pass +
+            " on measured Upscaled trial " + std::to_string(base.Id), false);
+        trial.Candidate = CandidateClass::RaiseQuality;
+        trial.RequireLive = true;
+        trial.SourceTrial = base.Id;
+        trial.SourcePass = base.PassId;
+        trial.ExpectedRender = base.Render;
+        trial.ExpectedPresentOwner = base.PresentOwner;
+        return trial;
+    };
+    for (const auto technique : QualityTechniqueOrder)
+    {
+        const auto i = size_t(technique);
+        if (base.Settings.Levels[i] == Off && _available[i] && _minimum.Levels[i] != Off)
+            if (auto trial = probe(RestoreTechnique(base.Settings, i), "restore ", i)) return trial;
+    }
+    for (const auto technique : QualityTechniqueOrder)
+    {
+        const auto i = size_t(technique);
+        const auto current = base.Settings.Levels[i];
+        if (!base.Activity[i] || _fixedQuality[i]) continue;
+        for (int level = current + 1; level <= Epic; ++level)
+        {
+            if (QualityValue(i, Level(level)) <= QualityValue(i, current)) continue;
+            auto next = base.Settings;
+            next.Levels[i] = Level(level);
+            if (auto trial = probe(std::move(next), "raise ", i)) return trial;
+            break;
+        }
+    }
+    return {};
+}
+
 std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& journal, bool canInspect, bool canProbe)
 {
     const auto ownerPrefix = "ReconstructionOwner." + std::to_string(_imageOwner) + ".";
@@ -2633,6 +2684,16 @@ std::optional<Trial> Search::NextImageTrial(BistroBenchmarkData::RunJournal& jou
         }
         if (const auto* reference = QualityShort(seed))
             if (auto alternative = NextUpscaledSdkProbe(*reference)) return alternative;
+        const Result* passing = nullptr;
+        for (const auto& [settings, result] : _short)
+            if (result.Valid && !result.Reused && !result.MixedOwners && !result.Remote &&
+                GateFps(result) >= Threshold[Quality] &&
+                (!passing || Better(result, *passing, false, true))) passing = &result;
+        if (passing)
+        {
+            if (auto upgrade = NextUpscaledQualityUpgrade(*passing)) return upgrade;
+            return NextUpscaledSdkProbe(*passing);
+        }
         if (auto probe = NextImageQualityProbe()) return probe;
         const Result* best = nullptr;
         for (const auto& [settings, result] : _short)
@@ -2946,7 +3007,7 @@ std::optional<Trial> Search::NextNativeQualityProbe(BistroBenchmarkData::RunJour
     richer.Provider = base->Settings.Provider;
     if (auto trial = probe(richer, "measure higher Native preset on common windows", base)) return trial;
     if (const auto* sample = QualityShort(richer); passes(sample)) base = sample;
-    for (const auto technique : NativeQualityTechniqueOrder)
+    for (const auto technique : QualityTechniqueOrder)
     {
         const auto i = size_t(technique);
         auto settings = base->Settings;
@@ -4110,20 +4171,13 @@ void Search::ImprovePlacementQuality(const Result& result, bool qualityIncrease)
     _qualityUpgradeParent = result.Id;
     const auto& config = result.Settings;
     const auto source = " on measured placement / trial " + std::to_string(result.Id);
-    if (_phase == SearchPhase::RemoteNative)
-        for (const auto technique : NativeQualityTechniqueOrder)
-        {
-            const auto i = size_t(technique);
-            if (config.Levels[i] != Off || !_available[i] || _minimum.Levels[i] == Off) continue;
-            auto next = config;
-            next.Levels[i] = _minimum.Levels[i];
-            if (i == ProbeQuality)
-            {
-                next.ProbeFrequency = _minimum.ProbeFrequency;
-                next.ProbeCapture = _minimum.ProbeCapture;
-            }
-            ScheduleMeasured(std::move(next), "restore " + std::string(_techniques[i].Pass) + source, result, CandidateClass::RaiseQuality);
-        }
+    for (const auto technique : QualityTechniqueOrder)
+    {
+        const auto i = size_t(technique);
+        if (config.Levels[i] != Off || !_available[i] || _minimum.Levels[i] == Off) continue;
+        ScheduleMeasured(RestoreTechnique(config, i), "restore " + std::string(_techniques[i].Pass) + source,
+            result, CandidateClass::RaiseQuality);
+    }
     for (size_t i = 0; i < config.Levels.size(); ++i)
     {
         if (!result.Activity[i] || _fixedQuality[i]) continue;
