@@ -75,6 +75,7 @@ class BistroComparePanel
         const PlacementResult& Multi;
         std::string SingleStatus, MultiStatus, Winner;
         std::optional<double> EqualQualityGain;
+        std::optional<double> MeasuredGain;
         std::vector<std::array<std::string, 3>> Rows(double targetFps) const;
         std::string EqualQualityConclusion() const;
     };

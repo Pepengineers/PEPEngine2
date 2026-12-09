@@ -288,7 +288,11 @@ private:
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
-    bool UsesPostOwnerBudget() const { return _placementSearch.RemoteUpscaled() && (_trial.InspectImage || _trial.PostComparison); }
+    bool UsesPostOwnerBudget() const
+    {
+        return _placementProfile != BistroPlacement::Quality && _placementSearch.RemoteUpscaled() &&
+            (_trial.InspectImage || _trial.PostComparison);
+    }
     void AccountPostOwnerTrial(Clock::time_point now);
     void SettlePlacementComparison(bool interrupted = false);
     void ReleaseComparisonBudget(int owner);
@@ -299,7 +303,10 @@ private:
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
-    double QualityPhaseBudget() const { return _stageBaseSeconds / (_launch.AllowUpscalers ? 2. : 1.); }
+    double QualityPhaseBudget() const
+    {
+        return BistroPlacement::IsUpscaled(_placementPhase) ? _comparisonBudgetPerGpu : _stageBaseSeconds;
+    }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
@@ -450,9 +457,10 @@ private:
     std::vector<int> _placementStages;
     size_t _placementStage = 0;
     double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
+    bool _qualityWarmingUp = false;
     double _remoteModeBudget = 0, _remoteBudget = 0;
     unsigned _fullRouteAttempts = 0;
-    bool _finalizingPlacement = false, _finalistsPrepared = false, _anchorConfirmationIssued = false;
+    bool _finalizingPlacement = false, _finalistsPrepared = false;
     std::optional<BistroPlacement::Config> _livePlacement;
     double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
     double _nativeStageExtraBudget = 0;

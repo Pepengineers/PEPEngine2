@@ -356,7 +356,6 @@ public:
         bool canCompare);
     const Config* PendingNativeHybrid(bool extraOnly = false) const;
     std::optional<Trial> NextNativeHybridProbe(BistroBenchmarkData::RunJournal& journal);
-    std::optional<Trial> NextInheritedQualityProbe(BistroBenchmarkData::RunJournal& journal);
     const Result* FinalStageChallenger(bool extraOnly) const;
     bool NeedsPrimaryPostControl(const Result& finalist) const;
     std::optional<Trial> NextPrimaryPostControl(const Result& finalist, const std::function<Size(int, int)>& primaryGrid,
@@ -373,14 +372,16 @@ public:
     enum class ProbeQueue { General, SingleTransfers, QualityUpgrades };
     std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal, ProbeQueue queue = ProbeQueue::General);
     std::optional<Trial> NextPerformanceProbe(BistroBenchmarkData::RunJournal& journal);
-    std::optional<Trial> NextNativeQualityProbe(BistroBenchmarkData::RunJournal& journal);
+    std::optional<Trial> NextQualityWarmup();
+    void RecordQualityWarmup(const Trial& trial, std::optional<Size> render);
+    std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, double remaining,
+        double probeCost, double recheckCost, double fullCost);
     size_t PlacementFinalistCount() const;
     void PreparePlacementFinalists(size_t compareCount, bool extraOnly);
     std::optional<Trial> NextFinalistRecheck(BistroBenchmarkData::RunJournal& journal);
     const Result* PlacementFinalist() const;
     const Result* Finalist() const;
     Trial Confirm(const Result& result, bool stageAnchor = false);
-    const Result* ConfirmationAnchor() const;
 
     void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
         bool placementExtra);
@@ -394,6 +395,41 @@ public:
     bool StageFullConfirmed() const { return _stageFullConfirmed; }
 
 private:
+    struct QualityStage
+    {
+        std::optional<Result> Incumbent;
+        const Result* Base = nullptr;
+        std::array<const Result*, 2> Branches{};
+        std::array<const Result*, 2> ProviderAnchors{};
+        std::vector<const Result*> Finalists;
+        std::set<size_t> EligibleFull, ReportOnly;
+        std::vector<size_t> Full;
+        std::vector<Config> Current, Alternative;
+        std::map<Config, Config> TransferControls;
+        size_t Branch = 0;
+        bool Seeded = false, Selected = false, Ranked = false, Finished = false;
+        bool HadContender = false, AlternativeOpened = false;
+    };
+    std::deque<Config> _qualityWarmup;
+    std::map<std::tuple<int, int, int>, Size> _qualityModes;
+    std::array<std::map<std::pair<size_t, int>, double>, 2> _qualityGpu2Transfers;
+    QualityStage _quality;
+    std::optional<Trial> QualityProbe(const Config& config, std::string source, const Result* parent = nullptr);
+    std::optional<Trial> QualityNativeBase(const Result*& base);
+    std::optional<Trial> QualityUpscaledBase(const Config& layout, const Result*& base);
+    std::optional<Trial> QualityRaise(const Result*& base);
+    std::optional<Trial> QualityCompareProviders(const Result*& base, const Result*& comparisonAnchor,
+        bool canProbe, bool brief = false);
+    void SeedQualityTransfers(const Config& base);
+    std::vector<const Result*> QualityTransfers(bool contenders) const;
+    const Result* QualityTransferControl(const Config& candidate) const;
+    bool QualityCurrentFrame(const Config& config) const;
+    bool QualityMaximum(const Result& result) const;
+    bool QualityPreserves(const Result& candidate, const Result& base) const;
+    bool QualityWins(const Result& candidate, const Result& incumbent, const char** criterion = nullptr) const;
+    void EndQualityPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
+    void ReportTransfer(BistroBenchmarkData::RunJournal& journal, const std::string& prefix,
+        const Result* transfer, bool allOwners) const;
     enum class PerformanceStage { Medium, Lower, Remove, RemovalResults, RecoverMedium, Raise, Refine, High, Reduce,
         ReductionResults, NeighborHigh, Improve, ImprovementResults, Done };
 

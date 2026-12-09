@@ -251,7 +251,8 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
     auto& t = _trialMeasurements;
     t.Frames += w.Frames;
     t.Seconds += w.Seconds;
-    if (!_trial.Full && _multiGPU && !_manualPlacement && w.Frames && w.Seconds > 0)
+    if (!_trial.Full && !_manualPlacement && (_multiGPU || _placementProfile == BistroPlacement::Quality) &&
+        w.Frames && w.Seconds > 0)
     {
         const bool extra = _window.Role == WindowRole::ThresholdRecheck;
         auto& windows = extra ? _trialResult.ExtraWindowFrameMs : _trialResult.CommonWindowFrameMs;

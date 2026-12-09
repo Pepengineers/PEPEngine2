@@ -176,15 +176,18 @@ void BistroBenchmark::SaveFailure(const char* status, const std::string& reason)
 
 double BistroBenchmark::HudRemainingSeconds() const
 {
+    if (_qualityWarmingUp && _stage == Stage::Placement && !_manualPlacement)
+        return (_stageBaseSeconds + (_launch.AllowUpscalers ? _comparisonBudgetPerGpu : 0.)) * _placementStages.size();
     if (_stage == Stage::Placement && !_manualPlacement)
-        return std::max(0., Seconds(Clock::now(), _placementDeadline) + FinishReserve);
+        return std::max(0., Seconds(Clock::now(), _placementDeadline) +
+            (_placementProfile == BistroPlacement::Quality ? 0. : FinishReserve));
     if (TimedSearch()) return std::max(0., Remaining());
     return std::max(0., LegWarmup() + _window.End - _preroll - _elapsed);
 }
 
 std::optional<double> BistroBenchmark::HudPhaseRemainingSeconds() const
 {
-    if (_stage != Stage::Placement || _manualPlacement) return {};
+    if (_stage != Stage::Placement || _manualPlacement || _qualityWarmingUp) return {};
     const auto deadline = _comparisonDeadline == Clock::time_point{} ? _phaseDeadline : _comparisonDeadline;
     return std::max(0., Seconds(Clock::now(), deadline));
 }
@@ -193,6 +196,7 @@ std::string BistroBenchmark::HudPhase() const
 {
     if (_stage != Stage::Placement) return StageName();
     if (_manualPlacement) return Measuring() ? "Manual route" : "Route warmup";
+    if (_qualityWarmingUp) return "Preliminary warmup / verify reconstruction";
     std::string stage = _placementSearch.RemotePhase() ? "Multi-GPU / " : "Single GPU / ";
     if (_calibrating) return stage + "Native AA and route checkpoints";
     if (_trial.InspectImage) stage += _trial.Settings.Upscaled() ? "Check reference SDK" : "Check Native AA";
@@ -341,7 +345,7 @@ std::wstring BistroBenchmark::Caption() const
     bool budget = false;
     if (_stage == Stage::Exhaustive)
         remaining += (Cases - _mask - 1) * (_warmup + Duration());
-    else if (_stage == Stage::Placement && !_manualPlacement)
+    else if (_stage == Stage::Placement && !_manualPlacement && !_qualityWarmingUp)
     {
         remaining = Seconds(Clock::now(), _placementDeadline);
         budget = true;
@@ -442,7 +446,7 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
         if (_stage == Stage::Placement)
         {
             const auto presentedAt = pipeline.PresentCompletedAt();
-            if (_trial.InspectImage && _trialConfig.empty() && presentedAt < _placementDeadline)
+            if (_trial.InspectImage && _trialConfig.empty() && (_qualityWarmingUp || presentedAt < _placementDeadline))
             {
                 ObservePlacementImage(render, pipeline);
                 if (_trialFailure == TrialFailure::None)
@@ -1896,15 +1900,19 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             {
                 AccountPostOwnerTrial(Clock::now());
                 SettlePlacementComparison(true);
+                if (_qualityWarmingUp)
+                    _journal.Config("PreliminaryWarmupSeconds", RunJournal::Number(SecondsSince(_started)));
                 if (_phaseStarted != Clock::time_point{})
                 {
-                    if (_placementStage && Clock::now() >= _placementDeadline && status == "placement budget exhausted")
+                    if ((_placementStage || _placementProfile == BistroPlacement::Quality) &&
+                        Clock::now() >= _placementDeadline && status == "placement budget exhausted")
                         AdvancePlacementPhase();
                     else
                     {
                         ClosePlacementPhase();
                         const auto prefix = PlacementPhasePrefix(_placementStage);
-                        const auto budget = _placementStage ? _remoteModeBudget : _stageBaseSeconds;
+                        const auto budget = _placementProfile == BistroPlacement::Quality ? QualityPhaseBudget() + _stageCarry :
+                            _placementStage ? _remoteModeBudget : _stageBaseSeconds;
                         _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(std::max(0., budget - _stageSpent)));
                         _placementSearch.EndPhase(_journal, prefix);
                     }

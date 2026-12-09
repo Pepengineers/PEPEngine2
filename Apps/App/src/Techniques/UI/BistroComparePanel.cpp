@@ -2030,7 +2030,7 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     const bool hasSingle = single.Confirmed();
     const bool hasMulti = multi.Confirmed();
     PlacementComparison result{single, multi, Value(single.Fields, "Status"), Value(multi.Fields, "Status"),
-        hasSingle && hasMulti ? recordedWinner : std::string{}, {}};
+        hasSingle && hasMulti ? recordedWinner : std::string{}, {}, {}};
     if (!hasSingle)
     {
         result.SingleStatus = Value(winner.Fields, "Reason");
@@ -2051,6 +2051,8 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     const auto& baseline = Value(winner.Fields, "SameImageBaselinePassId");
     if (hasSingle && hasMulti && !baseline.empty() && baseline == Value(single.Fields, "PassId"))
         result.EqualQualityGain = Number(Value(winner.Fields, "SameImageFpsGainPct"));
+    if (hasSingle && hasMulti && !result.EqualQualityGain)
+        result.MeasuredGain = Number(Value(winner.Fields, "MeasuredFpsGainPct"));
     return result;
 }
 
@@ -2085,6 +2087,12 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         char label[64];
         std::snprintf(label, sizeof(label), "Frames over %.2f ms (%%)", 1000. / targetFps);
         rows.insert(rows.begin() + 3, {label, timing(Single, "OverTargetPct"), timing(Multi, "OverTargetPct")});
+    }
+    if (MeasuredGain)
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%+.1f%%", *MeasuredGain);
+        rows.insert(rows.begin() + 2, {"Change in measured FPS", "Baseline", text});
     }
     return rows;
 }
@@ -2146,6 +2154,12 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
     };
     add("Stage leader", summary("Leader"));
     add("Best measured transfer", summary("BestTransfer"));
+    if (const auto gain = Number(value("BestTransfer.FpsGainPct")))
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%+.1f%%", *gain);
+        add("Change in measured FPS from anchor", text);
+    }
     add("Work by adapter", value("BestTransfer.Work"));
     add("Active techniques and levels", value("BestTransfer.ActiveLevels"));
     if (const auto seconds = Number(value("RemainingSeconds")))
