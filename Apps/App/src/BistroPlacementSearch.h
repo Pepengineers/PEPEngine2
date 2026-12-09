@@ -368,7 +368,7 @@ public:
     std::optional<Trial> InspectNative(bool canInspect, BistroBenchmarkData::RunJournal& journal);
     void ReportProbeBudget(BistroBenchmarkData::RunJournal& journal) const;
 
-    enum class ProbeQueue { General, SingleTransfers, QualityUpgrades };
+    enum class ProbeQueue { General, SingleTransfers };
     std::optional<Trial> NextProbe(BistroBenchmarkData::RunJournal& journal, ProbeQueue queue = ProbeQueue::General);
     std::optional<Trial> NextPerformanceProbe(BistroBenchmarkData::RunJournal& journal);
     std::optional<Trial> NextQualityWarmup();
@@ -431,8 +431,11 @@ private:
     std::optional<Trial> QualityCompareProviders(const Result*& base, const Result*& comparisonAnchor,
         bool canProbe, bool brief = false);
     void SeedQualityTransfers(const Config& base);
-    std::vector<const Result*> QualityTransfers(bool contenders) const;
+    std::vector<const Result*> QualityTransfers(const std::vector<Config>& layouts) const;
     const Result* QualityTransferControl(const Config& candidate) const;
+    bool QualityTransferPasses(const Result& sample) const;
+    void RecordQualityTransferEvidence();
+    std::optional<Trial> RecheckQualityFinalist(const Result& sample);
     bool QualityCurrentFrame(const Config& config) const;
     bool QualityHigh(const Result& result) const;
     bool QualityMaximum(const Result& result) const;
@@ -527,7 +530,6 @@ private:
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
     void SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal);
     void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
-    Config RestoreTechnique(const Config& config, size_t technique) const;
     std::optional<Trial> NextUpscaledSdkProbe(const Result& reference);
     Config OnImageLayout(Config config) const;
     size_t Step(const Config& settings) const;
@@ -573,9 +575,7 @@ private:
     static double MeanFrameMs(const Result& result) { return 1000. / result.Fps; }
 
     void ExpandPolicies(size_t trialId, const Result& result);
-    void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal, bool qualityIncrease = false);
-    void ImprovePlacementQuality(const Result& result, bool qualityIncrease);
-    bool WinsAtAnchorQuality(const Result& result) const;
+    void Expand(const Result& result, BistroBenchmarkData::RunJournal& journal);
 
     bool HasQualityScale(size_t i) const;
     bool PerformanceScale(size_t i) const;
@@ -598,7 +598,6 @@ private:
     PlacementSupport _support;
     bool _remote = false, _aoDepthNormals = false;
     unsigned _probeIndex = 0;
-    size_t _qualityUpgradeParent = 0;
     size_t _nextId = 0;
     bool _allowUpscalers = false;
     Size _output{};
