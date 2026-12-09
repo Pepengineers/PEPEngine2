@@ -3480,7 +3480,7 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
                     passing.push_back(sample);
                 }
             }
-            if (hadTransfers && !state.HadContender && canProbe)
+            if (hadTransfers && !state.HadContender)
             {
                 // The failed rechecks stay recorded. Finish this queue before considering alternative synchronization.
                 state.Finalists.clear();
