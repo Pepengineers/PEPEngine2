@@ -326,7 +326,7 @@ private:
     bool IsLivePlacementLeader(bool upscaled) const;
     std::string PlacementPhasePrefix(size_t stage) const;
     void ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        const BistroPlacement::Result& finalist, bool stageAnchor = false);
+        const BistroPlacement::Result& finalist);
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
     void NextPlacementSearchTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,

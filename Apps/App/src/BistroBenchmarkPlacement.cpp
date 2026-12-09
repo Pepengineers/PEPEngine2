@@ -1502,7 +1502,7 @@ void BistroBenchmark::AccountPostOwnerTrial(Clock::time_point now)
 }
 
 void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-    const BistroPlacement::Result& finalist, bool stageAnchor)
+    const BistroPlacement::Result& finalist)
 {
     _primaryPostReserveSeconds = 0;
     if (_placementSearch.NeedsPrimaryPostControl(finalist))
@@ -1525,10 +1525,10 @@ void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& cons
     }
     const auto now = Clock::now();
     const auto fullCost = PlacementFullCost();
-    const auto& settings = stageAnchor ? finalist.Settings : finalist.ConfirmationSettings;
+    const auto& settings = finalist.ConfirmationSettings;
     if (Seconds(now, _phaseDeadline) >= fullCost || TryUsePlacementExtra(now, fullCost, &settings))
     {
-        BeginPlacementTrial(world, console, pipeline, _placementSearch.Confirm(finalist, stageAnchor));
+        BeginPlacementTrial(world, console, pipeline, _placementSearch.Confirm(finalist));
         return;
     }
     _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus", "final confirmation skipped by budget");

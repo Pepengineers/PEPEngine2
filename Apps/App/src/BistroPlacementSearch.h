@@ -218,7 +218,7 @@ struct Result
         std::vector<Role> Roles;
     };
     std::vector<WindowEvidence> CommonEvidence, ExtraEvidence;
-    bool Reused = false, RestoredEffect = false;
+    bool Reused = false;
     std::array<bool, std::size(Techniques)> Activity{};
     std::int64_t PassId = 0;
     int PresentOwner = -1;
@@ -278,7 +278,6 @@ struct Trial
     bool NativeHybrid = false;
     size_t WinningTransferSource = 0;
     bool PairedTransfer = false;
-    bool StageAnchorConfirmation = false;
 
     TrialPurpose Purpose() const;
 };
@@ -381,7 +380,7 @@ public:
     std::optional<Trial> NextFinalistRecheck(BistroBenchmarkData::RunJournal& journal);
     const Result* PlacementFinalist() const;
     const Result* Finalist() const;
-    Trial Confirm(const Result& result, bool stageAnchor = false);
+    Trial Confirm(const Result& result);
 
     void Record(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection,
         bool placementExtra);
@@ -395,14 +394,22 @@ public:
     bool StageFullConfirmed() const { return _stageFullConfirmed; }
 
 private:
+    struct QualityBranch
+    {
+        const Result* Base = nullptr;
+        const Result* ProviderAnchor = nullptr;
+        std::vector<const Result*> Candidates;
+        bool FinalTuning = false;
+    };
     struct QualityStage
     {
         std::optional<Result> Incumbent;
         const Result* Base = nullptr;
-        std::array<const Result*, 2> Branches{};
-        std::array<const Result*, 2> ProviderAnchors{};
+        std::array<QualityBranch, 2> Branches{};
         std::vector<const Result*> Finalists;
-        std::set<size_t> EligibleFull, ReportOnly;
+        const Result* ReportOnly = nullptr;
+        std::set<size_t> EligibleFull;
+        std::optional<size_t> RefiningBranch;
         std::vector<size_t> Full;
         std::vector<Config> Current, Alternative;
         std::map<Config, Config> TransferControls;
@@ -416,16 +423,22 @@ private:
     QualityStage _quality;
     std::optional<Trial> QualityProbe(const Config& config, std::string source, const Result* parent = nullptr);
     std::optional<Trial> QualityNativeBase(const Result*& base);
-    std::optional<Trial> QualityUpscaledBase(const Config& layout, const Result*& base);
-    std::optional<Trial> QualityRaise(const Result*& base);
+    std::vector<std::pair<Size, Config>> QualityImageModes(const Config& layout, ImageMode mode) const;
+    std::optional<Trial> QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe);
+    std::optional<Trial> QualityLowerTier(const Result*& base, bool canProbe);
+    std::optional<Trial> QualityRaise(const Result*& base, Level limit, bool canProbe);
+    std::optional<Trial> QualityRefine(QualityBranch& branch, unsigned probesAvailable, bool brief);
     std::optional<Trial> QualityCompareProviders(const Result*& base, const Result*& comparisonAnchor,
         bool canProbe, bool brief = false);
     void SeedQualityTransfers(const Config& base);
     std::vector<const Result*> QualityTransfers(bool contenders) const;
     const Result* QualityTransferControl(const Config& candidate) const;
     bool QualityCurrentFrame(const Config& config) const;
+    bool QualityHigh(const Result& result) const;
     bool QualityMaximum(const Result& result) const;
     bool QualityPreserves(const Result& candidate, const Result& base) const;
+    bool QualityPasses(const Result& sample) const;
+    const Result* BestQualityProbe(const std::vector<const Result*>& candidates, bool preferRechecked = false) const;
     bool QualityWins(const Result& candidate, const Result& incumbent, const char** criterion = nullptr) const;
     void EndQualityPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     void ReportTransfer(BistroBenchmarkData::RunJournal& journal, const std::string& prefix,
@@ -514,8 +527,6 @@ private:
     void RecordComparison(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal);
     void SelectComparisonRoute(const Result& result, bool comparable, bool reused, BistroBenchmarkData::RunJournal& journal);
     void FinishComparison(BistroBenchmarkData::RunJournal& journal, std::string_view status);
-    std::optional<Trial> NextImageQualityProbe();
-    std::optional<Trial> NextUpscaledQualityUpgrade(const Result& base);
     Config RestoreTechnique(const Config& config, size_t technique) const;
     std::optional<Trial> NextUpscaledSdkProbe(const Result& reference);
     Config OnImageLayout(Config config) const;
