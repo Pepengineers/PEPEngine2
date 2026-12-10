@@ -1,8 +1,11 @@
 ﻿#pragma once
 
+#include <atomic>
+#include <future>
 #include <optional>
 #include <string>
 
+#include "App.Base/ECS/WorldLoader.h"
 #include "Engine.Core/ECS/Entity.h"
 
 class RenderModule;
@@ -15,12 +18,13 @@ namespace Engine::UI
     class HierarchyPanel
     {
     public:
+        ~HierarchyPanel();
         void Draw(SceneManagerModule* sceneManager, bool saveRequested = false);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
         void LoadIcons(RenderModule& renderer);
 
     private:
-        enum class CreateKind { None, Empty, Camera, Spline };
+        enum class CreateKind { None, Empty, Camera, Spline, Mesh };
         struct CreateRequest
         {
             CreateKind kind = CreateKind::None;
@@ -28,6 +32,11 @@ namespace Engine::UI
             Entity parent = InvalidEntity;
         };
         CreateRequest _pendingCreate;
+        CreateRequest _meshTarget;
+        std::atomic<bool> _cancelMeshLoad{false};
+        std::future<PreparedStaticMesh> _meshPreparation;
+        std::unique_ptr<WorldLoader::MeshCommitter> _meshCommitter;
+        bool _meshCreateFailed = false;
         std::string _searchText;
         
         Entity _selectedEntity = InvalidEntity;

@@ -1,9 +1,8 @@
 // TODO move helpers to separate utility libs
-#include "App.Base/ECS/WorldLoader.h"
-
 #include <ryml.hpp>
 #include <ryml_std.hpp>
 
+#include "App.Base/ECS/WorldLoader.h"
 #include "App.Base/ECS/World.h"
 #include "App.Base/ECS/WorldLoadContext.h"
 #include "App.Base/Modules/RenderModule.h"
@@ -33,6 +32,12 @@
 
 namespace
 {
+    std::filesystem::path GetSavedMeshSource(const std::filesystem::path& path)
+    {
+        auto relative = path.lexically_relative(std::filesystem::current_path());
+        return !relative.empty() && *relative.begin() != L".." ? relative : path;
+    }
+
     std::filesystem::path ResolveResourcePath(const std::filesystem::path& worldDirectory, const std::filesystem::path& sourcePath)
     {
         if (sourcePath.empty() || sourcePath.is_absolute())
@@ -392,11 +397,38 @@ namespace
         return std::make_unique<Engine::Core::Texture>(textureDesc, std::move(subresources));
     }
 
-    /// Loads a texture through AssetManager, creates the corresponding GPU texture and caches it by normalized path and semantic type.
+    constexpr std::filesystem::path Engine::Core::MeshMaterial::* MaterialTexturePaths[] = {
+        &Engine::Core::MeshMaterial::DiffuseTexturePath, &Engine::Core::MeshMaterial::NormalTexturePath,
+        &Engine::Core::MeshMaterial::SpecularTexturePath, &Engine::Core::MeshMaterial::RoughnessTexturePath,
+        &Engine::Core::MeshMaterial::EmissiveTexturePath, &Engine::Core::MeshMaterial::OpacityTexturePath
+    };
+
+    struct MeshTextureSource
+    {
+        const Engine::Core::Mesh& Mesh;
+        Engine::Core::AssetManager* Assets;
+        const PreparedStaticMesh* Prepared = nullptr;
+
+        const Engine::Core::Texture* Find(const std::filesystem::path& path) const
+        {
+            if (Mesh.HasEmbeddedTexture(path))
+            {
+                return Mesh.FindEmbeddedTexture(path);
+            }
+            if (Prepared)
+            {
+                const auto it = Prepared->Textures.find(path);
+                return it == Prepared->Textures.end() ? nullptr : it->second.get();
+            }
+            return path.empty() ? nullptr : Assets->LoadTexture(path);
+        }
+    };
+
+    /// Creates the GPU texture and caches it by normalized path and semantic type.
     /// Returns an already created GPU texture when the same source texture is requested again.
     GPUTexture* LoadSceneGpuTexture(
         RenderModule& renderModule,
-        Engine::Core::AssetManager& assetManager,
+        const MeshTextureSource& source,
         const std::filesystem::path& texturePath,
         const Engine::Core::ETextureType textureType,
         const std::string& sceneName,
@@ -414,15 +446,14 @@ namespace
             return cachedTextureIterator->second;
         }
 
-        const Engine::Core::Texture* texture = assetManager.LoadTexture(texturePath);
+        const Engine::Core::Texture* texture = source.Find(texturePath);
         if (texture == nullptr)
         {
             return nullptr;
         }
 
         const std::string textureName = sceneName + "_Texture_" + std::to_string(gpuTexturesByPath.size());
-        const Engine::Core::Texture typedTexture = texture->WithType(textureType);
-        GPUTexture* gpuTexture = renderModule.CreateTexture(textureName, &typedTexture);
+        GPUTexture* gpuTexture = renderModule.CreateTexture(textureName, texture, textureType);
         if (gpuTexture == nullptr)
         {
             gpuTexture = renderModule.GetTextureByName(textureName);
@@ -440,7 +471,7 @@ namespace
     /// Falls back to the original diffuse texture if the opacity texture is missing or cannot be merged.
     GPUTexture* LoadSceneDiffuseGpuTexture(
         RenderModule& renderModule,
-        Engine::Core::AssetManager& assetManager,
+        const MeshTextureSource& source,
         const std::filesystem::path& diffuseTexturePath,
         const std::filesystem::path& opacityTexturePath,
         const std::string& sceneName,
@@ -453,7 +484,7 @@ namespace
 
         if (opacityTexturePath.empty())
         {
-            return LoadSceneGpuTexture(renderModule, assetManager, diffuseTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
+            return LoadSceneGpuTexture(renderModule, source, diffuseTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
         }
 
         const std::wstring textureKey = BuildMergedOpacityTextureCacheKey(diffuseTexturePath, opacityTexturePath);
@@ -463,21 +494,30 @@ namespace
             return cachedTextureIterator->second;
         }
 
-        const Engine::Core::Texture* diffuseTexture = assetManager.LoadTexture(diffuseTexturePath);
-        const Engine::Core::Texture* opacityTexture = assetManager.LoadTexture(opacityTexturePath);
-        if (diffuseTexture == nullptr || opacityTexture == nullptr)
+        std::unique_ptr<Engine::Core::Texture> merged;
+        const Engine::Core::Texture* texture = nullptr;
+        if (source.Prepared)
         {
-            return LoadSceneGpuTexture(renderModule, assetManager, diffuseTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
+            const auto it = source.Prepared->MergedDiffuseTextures.find(textureKey);
+            if (it != source.Prepared->MergedDiffuseTextures.end()) { texture = it->second.get(); }
         }
-
-        std::unique_ptr<Engine::Core::Texture> mergedTexture = TryCreateDiffuseTextureWithOpacityAlpha(*diffuseTexture, *opacityTexture);
-        if (mergedTexture == nullptr)
+        else
         {
-            return LoadSceneGpuTexture(renderModule, assetManager, diffuseTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
+            const auto* diffuse = source.Find(diffuseTexturePath);
+            const auto* opacity = source.Find(opacityTexturePath);
+            if (diffuse && opacity)
+            {
+                merged = TryCreateDiffuseTextureWithOpacityAlpha(*diffuse, *opacity);
+                texture = merged.get();
+            }
+        }
+        if (!texture)
+        {
+            return LoadSceneGpuTexture(renderModule, source, diffuseTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
         }
 
         const std::string textureName = sceneName + "_Texture_" + std::to_string(gpuTexturesByPath.size());
-        GPUTexture* gpuTexture = renderModule.CreateTexture(textureName, mergedTexture.get());
+        GPUTexture* gpuTexture = renderModule.CreateTexture(textureName, texture);
         if (gpuTexture == nullptr)
         {
             gpuTexture = renderModule.GetTextureByName(textureName);
@@ -494,11 +534,10 @@ namespace
     /// Creates the renderer fallback material used when an imported material cannot be built.
     GDX12Material* CreateSceneFallbackMaterial(
         RenderModule& renderModule,
-        Engine::Core::AssetManager& assetManager,
+        const Engine::Core::Texture* fallbackTexture,
         const std::string& sceneName,
         const SceneDefaultMaterialTextures& defaultTextures)
     {
-        const Engine::Core::Texture* fallbackTexture = assetManager.LoadTextureOrDefault(L"missing_texture.dds");
         if (fallbackTexture == nullptr)
         {
             return nullptr;
@@ -603,89 +642,53 @@ namespace
 		return material;
 	}
     
-    /// Builds renderer material slots for every material referenced by an obj mesh.
-    /// Missing material textures are replaced with scene defaults or solid-color fallbacks.
-    std::vector<GDX12Material*> BuildObjMaterialSlots(
-        RenderModule& renderModule,
-        Engine::Core::AssetManager& assetManager,
-        const Engine::Core::Mesh& mesh,
-        const std::string& sceneName,
-        GDX12Material* fallbackMaterial,
-        const SceneDefaultMaterialTextures& defaultTextures,
-        std::unordered_map<std::wstring, GPUTexture*>& gpuTexturesByPath)
+    GDX12Material* BuildMeshMaterial(RenderModule& render, const MeshTextureSource& source,
+        const std::string& name, size_t index, const SceneDefaultMaterialTextures& defaults,
+        std::unordered_map<std::wstring, GPUTexture*>& gpuTextures)
     {
-        std::vector<GDX12Material*> materialSlots = BuildFallbackMaterialSlots(mesh, fallbackMaterial);
-        const std::vector<Engine::Core::MeshMaterial>& materials = mesh.GetMaterials();
-
-        const size_t materialCount = (std::min)(materialSlots.size(), materials.size());
-        for (size_t materialIndex = 0; materialIndex < materialCount; ++materialIndex)
+        using Engine::Core::ETextureType;
+        const auto& material = source.Mesh.GetMaterial(index);
+        MaterialTextureSet textures{};
+        textures.Diffuse = LoadSceneDiffuseGpuTexture(render, source, material.DiffuseTexturePath,
+            material.OpacityTexturePath, name, gpuTextures);
+        if (!textures.Diffuse)
         {
-            const std::filesystem::path diffuseTexturePath = materials[materialIndex].DiffuseTexturePath;
-            
-            MaterialTextureSet textures = {};
-            if (!diffuseTexturePath.empty())
-            {
-                textures.Diffuse = LoadSceneDiffuseGpuTexture(
-                    renderModule,
-                    assetManager,
-                    diffuseTexturePath,
-                    materials[materialIndex].OpacityTexturePath,
-                    sceneName,
-                    gpuTexturesByPath);
-            }
+            textures.Diffuse = CreateDiffuseColorTexture(render, name, material);
+        }
+        if (!textures.Diffuse)
+        {
+            return nullptr;
+        }
 
-            if (textures.Diffuse == nullptr)
-            {
-                textures.Diffuse = CreateDiffuseColorTexture(renderModule, sceneName, materials[materialIndex]);
-            }
-            
-            textures.Normal = defaultTextures.FlatNormal;
-            textures.Specular = defaultTextures.White;
-            textures.Roughness = defaultTextures.White;
-            textures.Emissive = defaultTextures.Black;
+        const auto bindTexture = [&](const auto& path, ETextureType type, GPUTexture* fallback,
+                                     GPUTexture*& slot, bool& hasMap)
+        {
+            slot = LoadSceneGpuTexture(render, source, path, type, name, gpuTextures);
+            hasMap = slot != nullptr;
+            if (!slot) { slot = fallback; }
+        };
+        bindTexture(material.NormalTexturePath, ETextureType::Data, defaults.FlatNormal, textures.Normal, textures.HasNormalMap);
+        bindTexture(material.SpecularTexturePath, ETextureType::Data, defaults.White, textures.Specular, textures.HasSpecularMap);
+        bindTexture(material.RoughnessTexturePath, ETextureType::Data, defaults.White, textures.Roughness, textures.HasRoughnessMap);
+        bindTexture(material.EmissiveTexturePath, ETextureType::Color, defaults.Black, textures.Emissive, textures.HasEmissiveMap);
+        return CreateSceneMaterial(render, name + "_Material_" + std::to_string(index), material, textures);
+    }
 
-            GPUTexture* normalTexture = LoadSceneGpuTexture(renderModule, assetManager, materials[materialIndex].NormalTexturePath, Engine::Core::ETextureType::Data, sceneName, gpuTexturesByPath);
-            if (normalTexture != nullptr)
+    std::vector<GDX12Material*> BuildMeshMaterialSlots(RenderModule& render, Engine::Core::AssetManager& assets,
+        const Engine::Core::Mesh& mesh, const std::string& name, GDX12Material* fallback,
+        const SceneDefaultMaterialTextures& defaults, std::unordered_map<std::wstring, GPUTexture*>& gpuTextures)
+    {
+        auto slots = BuildFallbackMaterialSlots(mesh, fallback);
+        const MeshTextureSource source{mesh, &assets};
+        const auto count = (std::min)(slots.size(), mesh.GetMaterials().size());
+        for (size_t index = 0; index < count; ++index)
+        {
+            if (auto* material = BuildMeshMaterial(render, source, name, index, defaults, gpuTextures))
             {
-                textures.Normal = normalTexture;
-                textures.HasNormalMap = true;
-            }
-
-            GPUTexture* specularTexture = LoadSceneGpuTexture(renderModule, assetManager, materials[materialIndex].SpecularTexturePath, Engine::Core::ETextureType::Data, sceneName, gpuTexturesByPath);
-            if (specularTexture != nullptr)
-            {
-                textures.Specular = specularTexture;
-                textures.HasSpecularMap = true;
-            }
-
-            GPUTexture* roughnessTexture = LoadSceneGpuTexture(renderModule, assetManager, materials[materialIndex].RoughnessTexturePath, Engine::Core::ETextureType::Data, sceneName, gpuTexturesByPath);
-            if (roughnessTexture != nullptr)
-            {
-                textures.Roughness = roughnessTexture;
-                textures.HasRoughnessMap = true;
-            }
-            
-            GPUTexture* emissiveTexture = LoadSceneGpuTexture(renderModule, assetManager, materials[materialIndex].EmissiveTexturePath, Engine::Core::ETextureType::Color, sceneName, gpuTexturesByPath);
-            if (emissiveTexture != nullptr)
-            {
-                textures.Emissive = emissiveTexture;
-                textures.HasEmissiveMap = true;
-            }
-            
-            if (textures.Diffuse == nullptr)
-            {
-                continue;
-            }
-            
-            GDX12Material* material = CreateSceneMaterial(renderModule, sceneName + "_Material_" + std::to_string(materialIndex), materials[materialIndex], textures);
-            
-            if (material != nullptr)
-            {
-                materialSlots[materialIndex] = material;
+                slots[index] = material;
             }
         }
-        
-        return materialSlots;
+        return slots;
     }
 
     /// Loads one obj file as a renderable world entity.
@@ -731,7 +734,8 @@ namespace
             return false;
         }
         
-        GDX12Material* fallbackMaterial = CreateSceneFallbackMaterial(renderModule, assetManager, sceneName, defaultMaterialTextures);
+        GDX12Material* fallbackMaterial = CreateSceneFallbackMaterial(renderModule,
+            assetManager.LoadTextureOrDefault(L"missing_texture.dds"), sceneName, defaultMaterialTextures);
         if (fallbackMaterial == nullptr)
         {
             Logger::Error(
@@ -754,7 +758,7 @@ namespace
             Vector3(1.0f, 1.0f, 1.0f));
         sceneEntity.AddComponent<StaticMeshRenderComponent>(
             sceneMeshHandle,
-            BuildObjMaterialSlots(
+            BuildMeshMaterialSlots(
                 renderModule,
                 assetManager,
                 *sceneMesh,
@@ -1481,19 +1485,10 @@ std::unique_ptr<PreparedScene> WorldLoader::PrepareScene(const std::filesystem::
             {
                 for (const Engine::Core::MeshMaterial& material : preparedMesh.Data->GetMaterials())
                 {
-                    const std::filesystem::path texturePaths[] = 
+                    for (auto member : MaterialTexturePaths)
                     {
-                        material.DiffuseTexturePath,
-                        material.NormalTexturePath,
-                        material.SpecularTexturePath,
-                        material.RoughnessTexturePath,
-                        material.EmissiveTexturePath,
-                        material.OpacityTexturePath
-                    };
-                    
-                    for (const auto& texturePath : texturePaths)
-                    {
-                        if (texturePath.empty())
+                        const auto& texturePath = material.*member;
+                        if (texturePath.empty() || preparedMesh.Data->HasEmbeddedTexture(texturePath))
                         {
                             continue;
                         }
@@ -1834,7 +1829,7 @@ static bool LoadMesh(WorldLoadContext& context, const WorldMeshResource& resourc
 
         GDX12Material* fallbackMaterial = CreateSceneFallbackMaterial(
             *context.Render,
-            *context.AssetManager,
+            context.AssetManager->LoadTextureOrDefault(L"missing_texture.dds"),
             resource.Id,
             defaultTextures);
         if (!fallbackMaterial)
@@ -1845,7 +1840,7 @@ static bool LoadMesh(WorldLoadContext& context, const WorldMeshResource& resourc
             return false;
         }
 
-        std::vector<GDX12Material*> importedMaterials = BuildObjMaterialSlots(
+        std::vector<GDX12Material*> importedMaterials = BuildMeshMaterialSlots(
             *context.Render,
             *context.AssetManager,
             *cpuMesh,
@@ -1864,6 +1859,104 @@ static bool LoadMesh(WorldLoadContext& context, const WorldMeshResource& resourc
     }
 
     return true;
+}
+
+PreparedStaticMesh WorldLoader::PrepareStaticMesh(const std::filesystem::path& path,
+    const SceneLoadCancellationCallback& cancelled)
+{
+    PreparedStaticMesh prepared;
+    prepared.SourcePath = std::filesystem::absolute(path).lexically_normal();
+    prepared.Mesh = Engine::Core::MeshImporter::ImportSingleMeshAsset(prepared.SourcePath, {}, {}, cancelled);
+    if (!prepared.Mesh) { return prepared; }
+
+    const MeshTextureSource source{*prepared.Mesh, nullptr, &prepared};
+    for (const auto& material : prepared.Mesh->GetMaterials())
+    {
+        for (auto member : MaterialTexturePaths)
+        {
+            if (cancelled && cancelled()) { return {}; }
+            const auto& texturePath = material.*member;
+            if (!texturePath.empty() && !prepared.Mesh->HasEmbeddedTexture(texturePath))
+            {
+                const auto [it, inserted] = prepared.Textures.try_emplace(texturePath);
+                if (inserted) { it->second = Engine::Core::TextureLoader::LoadTextureAsset(texturePath); }
+            }
+        }
+        if (!material.DiffuseTexturePath.empty() && !material.OpacityTexturePath.empty())
+        {
+            const auto key = BuildMergedOpacityTextureCacheKey(material.DiffuseTexturePath, material.OpacityTexturePath);
+            const auto [it, inserted] = prepared.MergedDiffuseTextures.try_emplace(key);
+            if (inserted)
+            {
+                const auto* diffuse = source.Find(material.DiffuseTexturePath);
+                const auto* opacity = source.Find(material.OpacityTexturePath);
+                if (diffuse && opacity) { it->second = TryCreateDiffuseTextureWithOpacityAlpha(*diffuse, *opacity); }
+            }
+        }
+    }
+    return prepared;
+}
+
+struct WorldLoader::MeshCommitter::Impl
+{
+    explicit Impl(PreparedStaticMesh mesh) : Prepared(std::move(mesh)), Name("LiveMesh/" + Prepared.SourcePath.generic_u8string()) {}
+
+    PreparedStaticMesh Prepared;
+    std::string Name;
+    Engine::Core::MeshHandle Handle;
+    const Engine::Core::Mesh* Mesh = nullptr;
+    SceneDefaultMaterialTextures Defaults;
+    std::vector<GDX12Material*> Materials;
+    std::unordered_map<std::wstring, GPUTexture*> GpuTextures;
+    size_t MaterialIndex = 0;
+};
+
+WorldLoader::MeshCommitter::MeshCommitter(PreparedStaticMesh prepared)
+    : _impl(std::make_unique<Impl>(std::move(prepared)))
+{
+}
+
+WorldLoader::MeshCommitter::~MeshCommitter() = default;
+
+std::optional<StaticMeshRenderComponent> WorldLoader::MeshCommitter::Tick(RenderModule& render)
+{
+    auto& job = *_impl;
+    auto& assets = Engine::Core::AssetManager::GetInstance();
+    if (!job.Mesh)
+    {
+        if (!job.Prepared.Mesh) { throw std::runtime_error("Mesh preparation failed"); }
+        Engine::Core::MeshAssetLocator locator{};
+        locator.SourcePath = job.Prepared.SourcePath;
+        job.Handle = assets.Meshes().Register(locator);
+        if (!job.Handle.IsValid()) { throw std::runtime_error("Could not register the mesh asset"); }
+        job.Mesh = assets.Meshes().Cache(job.Handle, std::move(job.Prepared.Mesh));
+        if (!job.Mesh) { throw std::runtime_error("Could not cache the mesh asset"); }
+
+        job.Defaults = CreateSceneDefaultMaterialTextures(render, job.Name);
+        const auto checker = Engine::Core::TextureLoader::CreateDefaultTexture();
+        auto* fallback = CreateSceneFallbackMaterial(render, checker.get(), job.Name, job.Defaults);
+        if (!job.Defaults.IsValid() || !fallback) { throw std::runtime_error("Could not create fallback mesh materials"); }
+        job.Materials = BuildFallbackMaterialSlots(*job.Mesh, fallback);
+    }
+
+    const MeshTextureSource source{*job.Mesh, &assets, &job.Prepared};
+    const auto count = (std::min)(job.Materials.size(), job.Mesh->GetMaterials().size());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    while (job.MaterialIndex < count)
+    {
+        const size_t index = job.MaterialIndex++;
+        if (auto* material = BuildMeshMaterial(render, source, job.Name, index, job.Defaults, job.GpuTextures))
+        {
+            job.Materials[index] = material;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) { return std::nullopt; }
+    }
+
+    render.SubmitMesh(job.Mesh, job.Handle);
+    StaticMeshRenderComponent component(job.Handle, std::move(job.Materials));
+    component.Bounds = job.Mesh->GetBounds();
+    component.SourcePath = std::move(job.Prepared.SourcePath);
+    return component;
 }
 
 static bool LoadWorldResources(WorldLoadContext& context, WorldDocument& document)
@@ -2420,7 +2513,51 @@ namespace
         }
     }
 
-    void WriteWorldEntity(ryml::NodeRef node, const World& world, Entity entity,
+    std::string BindMeshResource(WorldDocument& document, const std::filesystem::path& source)
+    {
+        const auto savedSource = GetSavedMeshSource(source).generic_u8string();
+        std::string meshId = "EditorMesh/" + savedSource;
+        for (const auto& resource : document.Meshes)
+        {
+            if (resource.SourcePath == source && resource.SubmitToRenderer && resource.ImportMaterials)
+            {
+                return resource.Id;
+            }
+        }
+        while (std::any_of(document.Meshes.begin(), document.Meshes.end(),
+            [&](const auto& resource) { return resource.Id == meshId; }))
+        {
+            meshId += '_';
+        }
+
+        auto resources = document.GetWorldNode()["Resources"];
+        if (!resources.readable())
+        {
+            resources |= ryml::MAP;
+        }
+        else if (resources.has_val() && resources.val_is_null())
+        {
+            resources.change_type(ryml::MAP);
+        }
+        auto meshes = resources["Meshes"];
+        if (!meshes.readable())
+        {
+            meshes |= ryml::SEQ;
+        }
+        else if (meshes.has_val() && meshes.val_is_null())
+        {
+            meshes.change_type(ryml::SEQ);
+        }
+        auto mesh = meshes.append_child();
+        mesh |= ryml::MAP;
+        WriteString(mesh["Id"], meshId);
+        WriteString(mesh["Source"], savedSource);
+        mesh["ImportMaterials"] << true;
+        document.Meshes.push_back({meshId, source, true, true});
+        return meshId;
+    }
+
+    void WriteWorldEntity(WorldDocument& document, ryml::NodeRef node, const World& world, Entity entity,
         const std::unordered_map<Entity, std::string>& entityIds)
     {
         const auto& ecs = world.GetECS();
@@ -2433,12 +2570,18 @@ namespace
             components |= ryml::MAP;
         }
 
-        // Mesh and material IDs belong to the source document, while the ECS holds renderer handles.
         if (ecs.Has<StaticMeshRenderComponent>(entity))
         {
             if (!components.has_child("StaticMeshRender"))
             {
-                throw std::runtime_error("Missing mesh resource binding for entity '" + id + "'");
+                const auto& source = ecs.Get<StaticMeshRenderComponent>(entity).SourcePath;
+                if (source.empty())
+                {
+                    throw std::runtime_error("Missing mesh resource binding for entity '" + id + "'");
+                }
+                auto meshRender = components["StaticMeshRender"];
+                meshRender |= ryml::MAP;
+                WriteString(meshRender["Mesh"], BindMeshResource(document, source));
             }
         }
         else if (components.has_child("StaticMeshRender"))
@@ -2642,7 +2785,7 @@ bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
             {
                 node.move(previous);
             }
-            WriteWorldEntity(node, world, entity, entityIds);
+            WriteWorldEntity(document, node, world, entity, entityIds);
             previous = node;
         });
 

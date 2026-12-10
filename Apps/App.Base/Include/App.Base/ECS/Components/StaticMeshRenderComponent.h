@@ -4,6 +4,7 @@
 #include "Engine.Core/AssetHandles.h"
 #include "DirectXCollision.h"
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 class GDX12Material;
@@ -13,6 +14,8 @@ struct StaticMeshRenderComponent : ComponentTag
     Engine::Core::MeshHandle MeshHandler;
     std::vector<GDX12Material*> Materials;
     DirectX::BoundingBox Bounds;
+    // Saving a mesh created in the editor uses this path to bind a world resource.
+    std::filesystem::path SourcePath;
 
     bool DirtyFlag;
 

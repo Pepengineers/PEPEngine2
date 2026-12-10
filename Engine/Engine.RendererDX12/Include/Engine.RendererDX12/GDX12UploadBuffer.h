@@ -1,8 +1,12 @@
 #pragma once
 
+#include <cstring>
+#include <utility>
+
 #include "Engine.RendererDX12/D3DHelpers.h"
 
 #include "Engine.RendererDX12/GDX12Device.h"
+#include "Engine.RendererDX12/GDX12CommandQueue.h"
 #include "Engine.RendererDX12/GDX12Descriptor.h"
 #include "Engine.RendererDX12/GDX12Resource.h"
 #include "Engine.RendererDX12/GDX12DescriptorHeap.h"
@@ -92,6 +96,7 @@ void GDX12UploadBuffer<T>::CreateBuffer()
         ThrowIfFailed(_device->GetDevice()->CreateCommittedResource(
             &heapProps, D3D12_HEAP_FLAG_NONE, &resourceDesc,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&_buffer.D3DResource)));
+        _buffer.SetCurrentState(D3D12_RESOURCE_STATE_COMMON);
     }
     else
     {
@@ -99,6 +104,7 @@ void GDX12UploadBuffer<T>::CreateBuffer()
         ThrowIfFailed(_device->GetDevice()->CreateCommittedResource(
             &heapProps, D3D12_HEAP_FLAG_NONE, &resourceDesc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&_buffer.D3DResource)));
+        _buffer.SetCurrentState(D3D12_RESOURCE_STATE_GENERIC_READ);
         ThrowIfFailed(_buffer.D3DResource->Map(0, nullptr, reinterpret_cast<void**>(&_mappedData)));
     }
 }
@@ -203,19 +209,38 @@ void GDX12UploadBuffer<T>::Resize(UINT newElementCount)
 {
     if (newElementCount <= _elementCount) return;
 
-    UINT oldElementCount = _elementCount;
+    const auto oldSize = _totalBufferSize;
+    auto oldResource = std::move(_buffer.D3DResource);
+    const auto* oldData = _mappedData;
     _elementCount = newElementCount;
-
-    if (_bufferType == EBufferType::Upload && _mappedData)
-    {
-        _buffer.D3DResource->Unmap(0, nullptr);
-        _mappedData = nullptr;
-    }
+    _mappedData = nullptr;
 
     CreateBuffer();
 
-    if (_srv) CreateSRV(_heap, _SRVheapIndex);
-    if (_uav) CreateUAV(_heap, _UAVheapIndex);
+    if (_mappedData)
+    {
+        if (oldData)
+        {
+            std::memcpy(_mappedData, oldData, oldSize);
+            oldResource->Unmap(0, nullptr);
+        }
+        std::memset(_mappedData + oldSize, 0, _totalBufferSize - oldSize);
+    }
+
+    auto* queue = _device->GetCommandQueue();
+    if (queue->HasPendingCommands())
+    {
+        auto oldSrv = std::move(_srv);
+        auto oldUav = std::move(_uav);
+        if (oldSrv) CreateSRV(_heap, _heap->GetAvailableIndex(DynamicBufferViews));
+        if (oldUav) CreateUAV(_heap, _heap->GetAvailableIndex(DynamicBufferViews));
+        queue->RetireBuffer(std::move(oldResource), std::move(oldSrv), std::move(oldUav));
+    }
+    else
+    {
+        if (_srv) CreateSRV(_heap, _SRVheapIndex);
+        if (_uav) CreateUAV(_heap, _UAVheapIndex);
+    }
 }
 
 template<typename T>

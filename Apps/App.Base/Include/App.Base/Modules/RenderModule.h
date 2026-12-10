@@ -40,6 +40,7 @@ public:
     void Uninitialize() override;
 
     void OnResize();
+    void Flush();
 
     GDX12Material* GetMaterialByName(const std::string& name);
 
@@ -49,7 +50,8 @@ public:
     [[nodiscard]] GPUTexture* FindTextureByName(const std::string& name) const noexcept;
     GPUTexture* GetTextureByName(const std::string& name);
     //returns a pointer to a fully initialized structure that you can specify in materials
-    GPUTexture* CreateTexture(const std::string& name, const Texture* texture);
+    GPUTexture* CreateTexture(const std::string& name, const Texture* texture,
+        ETextureType semantic = ETextureType::Unknown);
 
     //Uploads Mesh geometry to GPU
     void SubmitMesh(const Mesh* mesh, MeshHandle handle);
@@ -133,7 +135,8 @@ private:
     void UnsubscribeFromSceneManager();
     void UnsubscribeFromAllWorlds();
 
-    GDX12Texture* CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture);
+    GDX12Texture* CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources,
+        const Texture* texture, ETextureType semantic);
 
     GameTimer* _timer;
     Window* _window;

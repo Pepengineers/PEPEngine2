@@ -3,7 +3,13 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+
+#include "App.Base/ECS/Components/StaticMeshRenderComponent.h"
+#include "Engine.Core/Types/MeshTypes.h"
+#include "Engine.Core/Types/TextureTypes.h"
 
 struct PreparedScene;
 struct AppConfig;
@@ -13,6 +19,14 @@ class World;
 
 using SceneLoadProgressCallback = std::function<void(float, const std::string&)>;
 using SceneLoadCancellationCallback = std::function<bool()>;
+
+struct PreparedStaticMesh
+{
+    std::filesystem::path SourcePath;
+    std::unique_ptr<Engine::Core::Mesh> Mesh;
+    std::unordered_map<std::filesystem::path, std::unique_ptr<Engine::Core::Texture>> Textures;
+    std::unordered_map<std::wstring, std::unique_ptr<Engine::Core::Texture>> MergedDiffuseTextures;
+};
 
 class WorldLoader
 {
@@ -53,6 +67,21 @@ public:
     };
     
     static bool LoadFromFile(World& world, const std::filesystem::path& path);
+
+    static PreparedStaticMesh PrepareStaticMesh(const std::filesystem::path& path,
+        const SceneLoadCancellationCallback& cancelled = {});
+
+    class MeshCommitter
+    {
+    public:
+        explicit MeshCommitter(PreparedStaticMesh prepared);
+        ~MeshCommitter();
+        std::optional<StaticMeshRenderComponent> Tick(RenderModule& render);
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> _impl;
+    };
 
     static bool SaveToFile(World& world, const std::filesystem::path& path);
 };

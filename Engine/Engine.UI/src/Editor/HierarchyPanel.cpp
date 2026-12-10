@@ -5,16 +5,28 @@
 #include <string>
 #include <string_view>
 
+#include <Windows.h>
+#include <commdlg.h>
+
+#include "App.Base/ECS/WorldLoader.h"
 #include "App.Base/Modules/RenderModule.h"
 #include "App.Base/Modules/SceneManagerModule.h"
+#include "Common/Logger.h"
 #include "Engine.Core/BenchmarkEngine.h"
 #include "Engine.UI/EditorUI.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 #include "imgui/misc/imgui_stdlib.h"
 
+#pragma comment(lib, "Comdlg32.lib")
+
 namespace Engine::UI
 {
+    HierarchyPanel::~HierarchyPanel()
+    {
+        _cancelMeshLoad.store(true);
+    }
+
     void HierarchyPanel::Draw(SceneManagerModule* sceneManager, bool saveRequested)
     {
         using Placement = World::HierarchyPlacement;
@@ -83,6 +95,7 @@ namespace Engine::UI
             return;
         }
 
+        const bool loadingMesh = _meshPreparation.valid() || _meshCommitter;
         const auto drawCreateItems = [&](World* world, Entity parent)
         {
             if (ImGui::MenuItem("Empty Object"))
@@ -101,7 +114,10 @@ namespace Engine::UI
             }
 
             ImGui::Separator();
-            ImGui::MenuItem("Mesh (asset required)", nullptr, false, false);
+            if (ImGui::MenuItem("Mesh...", nullptr, false, !loadingMesh))
+            {
+                _pendingCreate = {CreateKind::Mesh, world, parent};
+            }
         };
 
         ImGui::BeginDisabled(!hasWorlds);
@@ -123,6 +139,15 @@ namespace Engine::UI
         ImGui::InputTextWithHint("##HierarchySearch", "Search by name", &_searchText);
         const bool searchActive = ImGui::IsItemActive();
         ImGui::Separator();
+
+        if (loadingMesh)
+        {
+            ImGui::TextUnformatted("Loading mesh and materials...");
+        }
+        else if (_meshCreateFailed)
+        {
+            ImGui::TextUnformatted("Could not open or import the mesh asset.");
+        }
 
         const auto first = _searchText.find_first_not_of(whitespace);
         const std::string_view search = first == std::string::npos
@@ -676,6 +701,10 @@ namespace Engine::UI
             };
             if (!isDeleted(deleteWorld->ActiveCamera))
             {
+                if (_meshTarget.world == deleteWorld && isDeleted(_meshTarget.parent))
+                {
+                    _cancelMeshLoad.store(true);
+                }
                 for (Entity child : deleteEntityChildren)
                 {
                     ecs.DestroyEntity(child);
@@ -718,17 +747,18 @@ namespace Engine::UI
 
     void HierarchyPanel::ApplyPendingCreate(SceneManagerModule* sceneManager)
     {
-        const CreateRequest request = _pendingCreate;
+        const bool continuingMesh = _pendingCreate.kind == CreateKind::None && (_meshPreparation.valid() || _meshCommitter);
+        const CreateRequest request = continuingMesh ? _meshTarget : _pendingCreate;
         _pendingCreate = {};
         const CreateKind kind = request.kind;
 
-        if (kind == CreateKind::None || !sceneManager)
+        if (kind == CreateKind::None)
         {
             return;
         }
 
         World* world = nullptr;
-        for (size_t i = 0; i < sceneManager->GetWorldCount(); ++i)
+        for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); ++i)
         {
             World* candidate = sceneManager->GetWorld(i);
             if (!request.world || request.world == candidate)
@@ -737,15 +767,89 @@ namespace Engine::UI
                 break;
             }
         }
-        if (!world || (request.parent != InvalidEntity && !world->GetECS().IsAlive(request.parent)))
+        const bool validTarget = world && (request.parent == InvalidEntity || world->GetECS().IsAlive(request.parent));
+        if (!validTarget && !continuingMesh)
         {
             return;
         }
 
-        if (kind != CreateKind::Spline)
+        std::optional<StaticMeshRenderComponent> mesh;
+        if (continuingMesh)
+        {
+            if (!validTarget) { _cancelMeshLoad.store(true); }
+            try
+            {
+                if (_meshPreparation.valid())
+                {
+                    if (_meshPreparation.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) { return; }
+                    auto prepared = _meshPreparation.get();
+                    if (_cancelMeshLoad.load()) { return; }
+                    _meshCommitter = std::make_unique<WorldLoader::MeshCommitter>(std::move(prepared));
+                }
+                if (!_cancelMeshLoad.load())
+                {
+                    auto renderer = BenchmarkEngine::GetLocator().GetModule<RenderModule>();
+                    mesh = _meshCommitter->Tick(*renderer);
+                    if (!mesh) { return; }
+                }
+            }
+            catch (const DxException& error)
+            {
+                Logger::Error("Mesh upload failed with HRESULT {}", error.ErrorCode);
+            }
+            catch (const std::exception& error)
+            {
+                Logger::Error("Mesh creation failed: {}", error.what());
+            }
+            _meshCommitter.reset();
+            _meshCreateFailed = !mesh && !_cancelMeshLoad.load();
+            if (!mesh) { return; }
+        }
+        else if (kind == CreateKind::Mesh)
+        {
+            _meshCreateFailed = false;
+            const auto projectDirectory = std::filesystem::current_path();
+            const auto assetDirectory = projectDirectory / L"Assets";
+            wchar_t filename[32768] = {};
+            OPENFILENAMEW dialog = {};
+            dialog.lStructSize = sizeof(dialog);
+            dialog.hwndOwner = static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw);
+            dialog.lpstrFilter = L"Model files (*.obj, *.fbx, *.gltf, *.glb)\0*.obj;*.fbx;*.gltf;*.glb\0All files\0*.*\0";
+            dialog.lpstrFile = filename;
+            dialog.nMaxFile = ARRAYSIZE(filename);
+            dialog.lpstrInitialDir = assetDirectory.c_str();
+            dialog.lpstrTitle = L"Select a mesh asset";
+            dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            const bool picked = GetOpenFileNameW(&dialog) != FALSE;
+            const auto dialogError = picked ? 0 : CommDlgExtendedError();
+            std::filesystem::current_path(projectDirectory);
+            if (!picked)
+            {
+                _meshCreateFailed = dialogError != 0;
+                return;
+            }
+
+            _meshTarget = {CreateKind::Mesh, world, request.parent};
+            _cancelMeshLoad.store(false);
+            try
+            {
+                _meshPreparation = std::async(std::launch::async, [this, path = std::filesystem::path(filename)]
+                {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    return WorldLoader::PrepareStaticMesh(path, [this] { return _cancelMeshLoad.load(); });
+                });
+            }
+            catch (const std::exception& error)
+            {
+                Logger::Error("Could not start mesh loading: {}", error.what());
+                _meshCreateFailed = true;
+            }
+            return;
+        }
+        else if (kind != CreateKind::Spline)
         {
             auto renderer = BenchmarkEngine::GetLocator().GetModule<RenderModule>();
-            renderer->GetPrimaryDevice()->GetCommandQueue()->Flush();
+            renderer->Flush();
         }
 
         auto& ecs = world->GetECS();
@@ -762,7 +866,8 @@ namespace Engine::UI
             ? "Spline"
             : "Empty";
 
-        entity.AddComponent<NameComponent>(std::string(baseName) + " " + std::to_string(entity.GetId()));
+        entity.AddComponent<NameComponent>(mesh ? mesh->SourcePath.stem().u8string() :
+            std::string(baseName) + " " + std::to_string(entity.GetId()));
 
         if (kind == CreateKind::Spline)
         {
@@ -779,21 +884,9 @@ namespace Engine::UI
             {
                 entity.AddComponent<CameraComponent>();
             }
-
-            //reuploading existing contents because resizing replaces gpu buffers
-            for (size_t i = 0; i < sceneManager->GetWorldCount(); ++i)
+            else if (mesh)
             {
-                auto& worldEcs = sceneManager->GetWorld(i)->GetECS();
-
-                worldEcs.ForEach<TransformComponent>([](Entity, TransformComponent& transform)
-                {
-                    transform.DirtyFlag = true;
-                });
-
-                worldEcs.ForEach<CameraComponent>([](Entity, CameraComponent& camera)
-                {
-                    camera.DirtyFlag = true;
-                });
+                entity.AddComponent<StaticMeshRenderComponent>(std::move(*mesh));
             }
         }
 

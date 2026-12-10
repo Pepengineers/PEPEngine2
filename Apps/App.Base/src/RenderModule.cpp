@@ -31,8 +31,7 @@ RenderModule::RenderModule(Window* window, GameTimer* timer) :
 
 RenderModule::~RenderModule()
 {
-    _primaryDevice->GetCommandQueue()->Flush();
-    if (_dualGPUMode) { _secondaryDevice->GetCommandQueue()->Flush(); }
+    Flush();
 
     for (auto& renderpass : _primaryRenderPassExecutionList) { renderpass->ClearDenendencies(); }
     for (auto& renderpass : _secondaryRenderPassExecutionList) { renderpass->ClearDenendencies(); }
@@ -83,11 +82,15 @@ void RenderModule::Uninitialize()
     UnsubscribeFromSceneManager();
 }
 
-void RenderModule::OnResize()
+void RenderModule::Flush()
 {
     _primaryDevice->GetCommandQueue()->Flush();
     if (_dualGPUMode) { _secondaryDevice->GetCommandQueue()->Flush(); }
+}
 
+void RenderModule::OnResize()
+{
+    Flush();
     uint16_t width, height;
     _window->GetWindowSize(width, height);
 
@@ -161,7 +164,7 @@ GPUTexture* RenderModule::GetTextureByName(const std::string& name)
     return nullptr;
 }
 
-GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* texture)
+GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* texture, ETextureType semantic)
 {
     if (_textures.find(name) != _textures.end())
     {
@@ -170,22 +173,23 @@ GPUTexture* RenderModule::CreateTexture(const std::string& name, const Texture* 
         return nullptr;
     }
 
-    _textures[name] = std::make_unique<GPUTexture>();
-    _textures[name]->Name = name;
+    auto gpuTexture = std::make_unique<GPUTexture>();
+    gpuTexture->Name = name;
     if (_primaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture); }
+    { gpuTexture->PrimaryDeviceTexture = CreateDX12Texture(name, &_primaryResources, texture, semantic); }
     if (_secondaryPipelineFlags & RENDER_PASS_FLAG_USE_MATERIALS)
-    { _textures[name]->SecondaryDeviceTexture = CreateDX12Texture(name, &_secondaryResources, texture); }
+    { gpuTexture->SecondaryDeviceTexture = CreateDX12Texture(name, &_secondaryResources, texture, semantic); }
 
-    return _textures[name].get();
+    return _textures.emplace(name, std::move(gpuTexture)).first->second.get();
 }
 
-GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture)
+GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources,
+    const Texture* texture, ETextureType semantic)
 {
     GDX12TextureDesc desc;
     desc.SRV_UAV_Heap = resources->SRV_UAV_Heap.get();
     desc.Format = desc.SRVDesc.Format = texture->GetFormat();
-    desc.Semantic = ConvertTextureSemantic(texture->GetType());
+    desc.Semantic = ConvertTextureSemantic(semantic == ETextureType::Unknown ? texture->GetType() : semantic);
     desc.Width = texture->GetWidth();
     desc.Height = texture->GetHeight();
 
@@ -218,13 +222,13 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
             D3D12_TEXTURE_LAYOUT_UNKNOWN,
             D3D12_RESOURCE_DIMENSION_TEXTURE2D);
 
-        resources->Device->GetDevice()->CreateCommittedResource(
+        ThrowIfFailed(resources->Device->GetDevice()->CreateCommittedResource(
             &defaultHeap,
             D3D12_HEAP_FLAG_NONE,
             &texDesc,
             D3D12_RESOURCE_STATE_COMMON,
             nullptr,
-            IID_PPV_ARGS(&textureResource));
+            IID_PPV_ARGS(&textureResource)));
     }
     else
     {
@@ -240,13 +244,13 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
             desc.Format, desc.Width, desc.Height,
             numArraySlices, numMipLevels);
 
-        resources->Device->GetDevice()->CreateCommittedResource(
+        ThrowIfFailed(resources->Device->GetDevice()->CreateCommittedResource(
             &defaultHeap,
             D3D12_HEAP_FLAG_NONE,
             &texDesc,
             D3D12_RESOURCE_STATE_COMMON,
             nullptr,
-            IID_PPV_ARGS(&textureResource));
+            IID_PPV_ARGS(&textureResource)));
     }
 
     auto& subresources = texture->GetSubresources();
@@ -265,16 +269,17 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
     auto uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(totalSize);
 
     ComPtr<ID3D12Resource> uploadBuffer;
-    resources->Device->GetDevice()->CreateCommittedResource(
+    ThrowIfFailed(resources->Device->GetDevice()->CreateCommittedResource(
         &uploadHeap,
         D3D12_HEAP_FLAG_NONE,
         &uploadDesc,
         D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,
-        IID_PPV_ARGS(&uploadBuffer));
+        IID_PPV_ARGS(&uploadBuffer)));
 
     void* mappedData = nullptr;
-    uploadBuffer->Map(0, nullptr, &mappedData);
+    const D3D12_RANGE noRead{0, 0};
+    ThrowIfFailed(uploadBuffer->Map(0, &noRead, &mappedData));
 
     for (uint32_t arraySlice = 0; arraySlice < numArraySlices; arraySlice++)
     {
@@ -328,8 +333,9 @@ GDX12Texture* RenderModule::CreateDX12Texture(const std::string& name, GDX12Devi
 
     cmdList->GetCommandList()->ResourceBarrier(1, &Barrier);
 
+    cmdList->RetainResource(uploadBuffer);
+    cmdList->RetainResource(textureResource);
     cmdQueue->ExecuteCommandList(cmdList);
-    cmdQueue->Flush();
 
     desc.ExternalResource = textureResource;
 
@@ -710,49 +716,30 @@ void RenderModule::OnCameraComponentUpdated(World& world, Entity entity, CameraC
 
 void RenderModule::OnRenderComponentCreated(World& world, Entity entity, StaticMeshRenderComponent& component)
 {
-    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
+    const auto addInstances = [&](GDX12DeviceResources& resources)
     {
-        auto& MeshGPUData = _primaryResources.GeometryBuffer->_meshCache[component.MeshHandler.GetValue()];
-        for (int i = 0; i < MeshGPUData->SubMeshes.size(); i++)
+        const auto* mesh = resources.GeometryBuffer->GetGPUMeshByHandle(component.MeshHandler);
+        const auto submeshCount = static_cast<UINT>(mesh->SubMeshes.size());
+        const auto firstInstance = resources.IndirectCommandsCache->GetElementCount();
+        const auto endInstance = firstInstance + submeshCount;
+        for (UINT index = firstInstance; index < endInstance; ++index)
         {
-            component._CBufferIndices.push_back(_primaryResources.FrameConstants[0]->InstanceCache->GetElementCount());
-            _primaryResources.IndirectCommandsCache->Resize(_primaryResources.IndirectCommandsCache->GetElementCount() + 1);
-
-            for (auto& constants : _primaryResources.FrameConstants)
+            component._CBufferIndices.push_back(index);
+        }
+        resources.IndirectCommandsCache->Resize(endInstance);
+        for (auto& constants : resources.FrameConstants)
+        {
+            constants->InstanceCache->Resize(endInstance);
+            for (auto& buffers : constants->CameraVisibilityCommands)
             {
-                auto& CBuffer = constants->InstanceCache;
-                CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-                for (auto& buffers : constants->CameraVisibilityCommands)
-                {
-                    buffers.VisibleOpaqueCommandsCache->Resize(buffers.VisibleOpaqueCommandsCache->GetElementCount() + 1);
-                    buffers.VisibleTransparentCommandsCache->Resize(buffers.VisibleTransparentCommandsCache->GetElementCount() + 1);
-                }
+                buffers.VisibleOpaqueCommandsCache->Resize(endInstance);
+                buffers.VisibleTransparentCommandsCache->Resize(endInstance);
             }
         }
-    }
+    };
 
-    if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES))
-    {
-        auto& MeshGPUData = _secondaryResources.GeometryBuffer->_meshCache[component.MeshHandler.GetValue()];
-        for (int i = 0; i < MeshGPUData->SubMeshes.size(); i++)
-        {
-            component._CBufferIndices.push_back(_secondaryResources.FrameConstants[0]->InstanceCache->GetElementCount());
-            _secondaryResources.IndirectCommandsCache->Resize(_secondaryResources.IndirectCommandsCache->GetElementCount() + 1);
-
-            for (auto& constants : _secondaryResources.FrameConstants)
-            {
-                auto& CBuffer = constants->InstanceCache;
-                CBuffer->Resize(CBuffer->GetElementCount() + 1);
-
-                for (auto& buffers : constants->CameraVisibilityCommands)
-                {
-                    buffers.VisibleOpaqueCommandsCache->Resize(buffers.VisibleOpaqueCommandsCache->GetElementCount() + 1);
-                    buffers.VisibleTransparentCommandsCache->Resize(buffers.VisibleTransparentCommandsCache->GetElementCount() + 1);
-                }
-            }
-        }
-    }
+    if (PrimaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES)) { addInstances(_primaryResources); }
+    if (SecondaryPipelineHasFlag(RENDER_PASS_FLAG_USE_INSTANCES)) { addInstances(_secondaryResources); }
 }
 
 void RenderModule::OnRenderComponentDestroyed(World& world, Entity entity, StaticMeshRenderComponent& component)

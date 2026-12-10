@@ -30,6 +30,8 @@ namespace Engine::Core
 		///
 		/// Returns nullptr on any validation or loading failure.
 		[[nodiscard]] static std::unique_ptr<Texture> LoadTextureAsset(const std::filesystem::path& sourcePath);
+		[[nodiscard]] static std::unique_ptr<Texture> LoadTextureMemory(const std::uint8_t* data, size_t size,
+			const std::filesystem::path& format);
 
 		/// Creates a minimal 2x2 fallback texture used when a real texture fails to load.
 		///
