@@ -2884,20 +2884,34 @@ const char* Search::QualityStageFloorRejection(const Result& candidate) const
 std::optional<Trial> Search::QualityProbe(const Config& config, std::string source, const Result* parent)
 {
     const auto settings = Canonical(config);
+    const auto mode = _qualityModes.find({settings.Owners[Post], settings.Provider, settings.Preset});
+    if (mode == _qualityModes.end()) return {};
     if (RemotePhase())
     {
+        const auto* single = BestReference(Upscaled());
         const auto preservesLevels = [&](const Result* floor) {
             if (!floor) return true;
             for (size_t i = 0; i < floor->Activity.size(); ++i)
                 if (floor->Activity[i] && settings.Levels[i] < floor->Settings.Levels[i]) return false;
             return !floor->Activity[ProbeQuality] || settings.ProbeFrequency >= floor->Settings.ProbeFrequency;
         };
-        if (!preservesLevels(parent) || !preservesLevels(BestReference(Upscaled())) ||
+        if (!preservesLevels(parent) || !preservesLevels(single) ||
             !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr) ||
             (Upscaled() && !preservesLevels(ModeLeader(false)))) return {};
+        if (_profile == Quality)
+        {
+            if (parent)
+                for (size_t role = 0; role < settings.Owners.size(); ++role)
+                    if (parent->Settings.Owners[role] >= 0 && settings.Owners[role] != parent->Settings.Owners[role])
+                        return {};
+            const auto preservesRender = [&](const Result* floor) {
+                return !floor || !floor->Settings.Upscaled() ||
+                    (mode->second.first >= floor->Render.first && mode->second.second >= floor->Render.second);
+            };
+            if (Upscaled() && (!preservesRender(single) || !preservesRender(parent))) return {};
+        }
     }
-    const auto mode = _qualityModes.find({settings.Owners[Post], settings.Provider, settings.Preset});
-    if (mode == _qualityModes.end() || !_dispatched.insert(settings).second) return {};
+    if (!_dispatched.insert(settings).second) return {};
     auto trial = Make(settings, std::move(source), false);
     trial.RequireLive = true;
     trial.ExpectedRender = mode->second;
@@ -2981,9 +2995,9 @@ std::vector<std::pair<Size, Config>> Search::QualityImageModes(const Config& lay
 std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe)
 {
     auto layout = native.Settings;
+    const auto* single = RemotePhase() ? BestReference(true) : nullptr;
     if (RemotePhase())
     {
-        const auto* single = BestReference(true);
         const Result* incumbent = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
         for (const auto* floor : {single, incumbent})
         {
@@ -2994,10 +3008,22 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
                 layout.ProbeFrequency = std::max(layout.ProbeFrequency, floor->Settings.ProbeFrequency);
         }
     }
-    for (const auto& [render, config] : QualityImageModes(layout, ImageMode::Upscaled))
+    auto modes = QualityImageModes(layout, ImageMode::Upscaled);
+    if (single)
+    {
+        modes.erase(std::remove_if(modes.begin(), modes.end(), [&](const auto& mode) {
+            return mode.first.first < single->Render.first || mode.first.second < single->Render.second;
+        }), modes.end());
+        std::stable_partition(modes.begin(), modes.end(), [&](const auto& mode) {
+            return mode.second.Provider == single->Settings.Provider && mode.second.Preset == single->Settings.Preset;
+        });
+    }
+    for (const auto& [render, config] : modes)
     {
         if (canProbe)
-            if (auto trial = QualityProbe(config, "measure Upscaled with Native layout and technique levels", &native)) return trial;
+            if (auto trial = QualityProbe(config, single ?
+                "measure Single GPU Upscaled settings with the confirmed Native layout" :
+                "measure Upscaled with Native layout and technique levels", &native)) return trial;
         if (const auto* sample = QualityShort(config); sample && QualityPreserves(*sample, native))
         {
             if (!base || Better(WithExtraWindows(*sample), WithExtraWindows(*base), false, true)) base = sample;
@@ -3008,19 +3034,8 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
             }
         }
     }
-    if (!base && RemotePhase() && _quality.Incumbent)
-    {
-        auto fallback = _quality.Incumbent->Settings;
-        fallback.Levels = layout.Levels;
-        fallback.ProbeFrequency = layout.ProbeFrequency;
-        const auto& incumbent = *_quality.Incumbent;
-        if (canProbe)
-            if (auto trial = QualityProbe(fallback, "measure the previous Upscaled layout at protected technique levels", &incumbent))
-                return trial;
-        base = QualityShort(Canonical(fallback));
-        if (!base)
-            return QualityUnanchoredPlacement(Canonical(fallback), incumbent, canProbe);
-    }
+    if (!base && RemotePhase() && !modes.empty())
+        return QualityUnanchoredPlacement(modes.front().second, native, canProbe);
     return {};
 }
 
@@ -3178,7 +3193,12 @@ std::optional<Trial> Search::QualityCompareProviders(const Result*& base, const 
     std::vector<const Result*> measured{&anchor};
     for (const auto& [render, config] : QualityImageModes(layout, layout.Mode()))
     {
-        if (config.Provider == layout.Provider) continue;
+        if (RemoteUpscaled())
+        {
+            if (render == anchor.Render || render.first < anchor.Render.first || render.second < anchor.Render.second)
+                continue;
+        }
+        else if (config.Provider == layout.Provider) continue;
         if (brief && !tried.insert(config.Provider).second) continue;
         const bool measure = !Upscaled() || brief || pixels(render) >= pixels(anchor.Render) ||
             (preferred != _preferredProviders.end() && config.Provider == preferred->second);
@@ -3239,14 +3259,14 @@ std::optional<Trial> Search::QualityRefine(QualityBranch& branch, unsigned probe
         {
             // Reserve a resize and its first upgrade while still working at the starting resolution.
             const auto render = branch.Base->Render;
-            const bool reserveLower = render == branch.Candidates.front()->Render &&
+            const bool reserveLower = !RemotePhase() && render == branch.Candidates.front()->Render &&
                 std::any_of(_qualityModes.begin(), _qualityModes.end(), [&](const auto& entry) {
                     const auto [owner, provider, preset] = entry.first;
                     return owner == branch.Base->Settings.Owners[Post] && ReconstructionMode(provider, preset) == ImageMode::Upscaled &&
                         uint64_t(entry.second.first) * entry.second.second < uint64_t(render.first) * render.second;
                 });
             if (auto trial = QualityRaise(branch.Base, High, probesAvailable > (reserveLower ? 2u : 0u))) return trial;
-            if (QualityHigh(*branch.Base)) break;
+            if (QualityHigh(*branch.Base) || RemotePhase()) break;
             const auto* previous = branch.Base;
             if (auto trial = QualityLowerTier(branch.Base, probesAvailable >= 2)) return trial;
             if (branch.Base == previous) break;
@@ -3288,13 +3308,12 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
     std::stable_sort(roles.begin(), roles.end(), [&](size_t a, size_t b) {
         return (gain(a, current(a)) < 0) < (gain(b, current(b)) < 0);
     });
+    const auto* previous = RemoteUpscaled() && _quality.Incumbent ? &_quality.Incumbent->Settings : nullptr;
+    const auto canMove = [&](size_t role) {
+        return base.Owners[role] < 0 && (!previous || previous->Owners[role] < 0);
+    };
     std::set<Config> seen, alternatives;
     const auto schedule = [&](Config config, bool inheritSync = false) {
-        if (!inheritSync)
-        {
-            config.Sync.assign(config.Sync.size(), -1);
-            config.ProbeDelivery = 0;
-        }
         config = Canonical(std::move(config));
         if (config.Levels != base.Levels || config.Owners == base.Owners || !UsesStagePeer(config) ||
             !seen.insert(config).second) return;
@@ -3312,7 +3331,8 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
                 for (const auto& [postMode, render] : _qualityModes)
                 {
                     const auto [device, provider, preset] = postMode;
-                    if (device != owner || ReconstructionMode(provider, preset) != base.Mode()) continue;
+                    if (device != owner || ReconstructionMode(provider, preset) != base.Mode() ||
+                        (Upscaled() && (render.first < baseRender.first || render.second < baseRender.second))) continue;
                     for (const auto& [controlMode, controlRender] : _qualityModes)
                     {
                         const auto [controlDevice, controlProvider, controlPreset] = controlMode;
@@ -3328,8 +3348,12 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
                 }
                 if (!best) return;
             }
+            const bool currentTransfer = candidate.ProbeDelivery == base.ProbeDelivery &&
+                std::all_of(roles.begin(), roles.end(), [&](size_t role) {
+                    return candidate.Owners[role] < 0 || base.Owners[role] >= 0 || candidate.Sync[role] == current(role);
+                });
             _quality.TransferControls.emplace(candidate, control);
-            if (QualityCurrentFrame(candidate)) _quality.Current.push_back(std::move(candidate));
+            if (currentTransfer) _quality.Current.push_back(std::move(candidate));
             else if (alternatives.insert(candidate).second) _quality.Alternative.push_back(std::move(candidate));
         };
         add(config);
@@ -3337,7 +3361,7 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
         const auto addAlternatives = [&](const Config& layout) {
             for (size_t i = 0; i < layout.Owners.size(); ++i)
             {
-                if (layout.Owners[i] < 0) continue;
+                if (layout.Owners[i] < 0 || !canMove(i)) continue;
                 const auto& modes = _placements[i].Modes;
                 for (size_t m = 1; m < modes.size(); ++m)
                 {
@@ -3346,28 +3370,21 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
                     add(std::move(alternate));
                 }
             }
-            for (const int delivery : {1, 2})
-            {
-                auto alternate = layout;
-                alternate.ProbeDelivery = delivery;
-                alternate = Canonical(std::move(alternate));
-                if (alternate.ProbeDelivery) add(std::move(alternate));
-            }
+            if (std::all_of(base.Owners.begin() + FirstProbe, base.Owners.begin() + _firstLocalShadow,
+                [](int owner) { return owner < 0; }))
+                for (const int delivery : {1, 2})
+                {
+                    auto alternate = layout;
+                    alternate.ProbeDelivery = delivery;
+                    alternate = Canonical(std::move(alternate));
+                    if (alternate.ProbeDelivery) add(std::move(alternate));
+                }
         };
         addAlternatives(config);
-        auto inherited = config;
-        inherited.Sync = base.Sync;
-        inherited.ProbeDelivery = base.ProbeDelivery;
-        inherited = Canonical(std::move(inherited));
-        if (!QualityCurrentFrame(inherited))
-        {
-            add(inherited);
-            addAlternatives(inherited);
-        }
     };
-    if (RemoteUpscaled() && _quality.Incumbent && UsesStagePeer(base))
+    if (previous && UsesStagePeer(base))
     {
-        const auto& upscaled = _quality.Incumbent->Settings;
+        const auto& upscaled = *previous;
         auto combined = base;
         for (size_t role = 0; role < base.Owners.size(); ++role)
         {
@@ -3384,32 +3401,20 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
     }
     for (const auto role : roles)
     {
-        if (base.Owners[role] == _stagePeer) continue;
+        if (!canMove(role)) continue;
         auto config = base;
         config.Owners[role] = _stagePeer;
         if (role == AO) config.RemoteAOFilter = true;
         if (role == SunShadow) config.SingleRemoteSunCascade = false;
-        if (base.Owners[role] < 0)
+        schedule(config);
+        if (role == SunShadow && _sunNearCascades + 1 < _sunCascadeCount)
         {
+            config.SingleRemoteSunCascade = true;
             schedule(config);
-            if (role == SunShadow && _sunNearCascades + 1 < _sunCascadeCount)
-            {
-                config.SingleRemoteSunCascade = true;
-                schedule(config);
-            }
         }
-        else
-            for (const auto replacement : roles)
-                if (config.Owners[replacement] < 0)
-                {
-                    auto swapped = config;
-                    swapped.Owners[replacement] = base.Owners[role];
-                    if (replacement == AO) swapped.RemoteAOFilter = true;
-                    schedule(std::move(swapped));
-                }
     }
     for (const auto [first, second] : PlacementGroups)
-        if (base.Owners[first] < 0 && base.Owners[second] < 0)
+        if (canMove(first) && canMove(second))
         {
             auto config = base;
             config.Owners[first] = config.Owners[second] = _stagePeer;
@@ -3421,7 +3426,7 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
         if (end <= begin + 1) continue;
         auto config = base;
         for (size_t role = begin; role < end; ++role)
-            if (config.Owners[role] < 0) config.Owners[role] = _stagePeer;
+            if (canMove(role)) config.Owners[role] = _stagePeer;
         schedule(std::move(config));
     }
 }
@@ -3429,7 +3434,12 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
 std::optional<Trial> Search::QualityUnanchoredPlacement(const Config& layout, const Result& incumbent, bool canProbe)
 {
     auto& state = _quality;
-    if (state.TransferControls.empty() && canProbe) SeedQualityTransfers(layout, incumbent.Render);
+    if (state.TransferControls.empty() && canProbe)
+    {
+        const auto mode = _qualityModes.find({layout.Owners[Post], layout.Provider, layout.Preset});
+        if (mode == _qualityModes.end()) return {};
+        SeedQualityTransfers(layout, mode->second);
+    }
     for (const auto* queue : {&state.Current, &state.Alternative})
         for (const auto& config : *queue)
         {
