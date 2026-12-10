@@ -1295,15 +1295,15 @@ void BistroBenchmark::ClosePlacementPhase()
 void BistroBenchmark::AdvancePlacementPhase()
 {
     const auto prefix = PlacementPhasePrefix(_placementStage);
-    const bool quality = !_manualPlacement;
-    const bool reuseControl = !quality && _placementSearch.CanReuseStageControl();
-    const bool canProbe = !quality && _placementSearch.CanProbePlacements();
-    const bool lost = !quality && !_placementSearch.StageWon() && _placementSearch.StageHasMeasuredFinal();
+    const bool phased = !_manualPlacement;
+    const bool reuseControl = !phased && _placementSearch.CanReuseStageControl();
+    const bool canProbe = !phased && _placementSearch.CanProbePlacements();
+    const bool lost = !phased && !_placementSearch.StageWon() && _placementSearch.StageHasMeasuredFinal();
     ClosePlacementPhase();
     _placementSearch.EndPhase(_journal, prefix);
     const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
-    if (upscaled && !quality) ReleaseComparisonBudget(_placementStages[_placementStage]);
-    if (quality)
+    if (upscaled && !phased) ReleaseComparisonBudget(_placementStages[_placementStage]);
+    if (phased)
     {
         _stageCarry = std::max(0., PlacementPhaseBudget() + _stageCarry - _stageSpent);
         _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(_stageCarry));
@@ -1398,18 +1398,18 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
     {
         const auto now = Clock::now();
         const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
-        const bool quality = !_manualPlacement;
+        const bool phased = !_manualPlacement;
         if (_phaseStarted == Clock::time_point{}) _phaseStarted = now;
         const bool remote = _placementStage != 0;
         const auto peer = _placementStages[_placementStage];
-        const bool reuseControl = !remote || !quality || IsLivePlacementLeader(upscaled);
+        const bool reuseControl = !remote || !phased || IsLivePlacementLeader(upscaled);
         _fullRouteAttempts = 0;
         _finalizingPlacement = _finalistsPrepared = false;
         const bool active = _placementSearch.BeginPhase(_placementPhase, peer, _journal, reuseControl);
         const auto available = remote ? _remoteModeBudget : _stageBaseSeconds;
         auto budget = std::max(0., remote || upscaled ? available - _stageSpent :
             available / (_launch.AllowUpscalers ? 2. : 1.));
-        if (quality)
+        if (phased)
             budget = PlacementPhaseBudget() + _stageCarry;
         else if (_placementPhase == SearchPhase::RemoteNative)
         {
@@ -1419,14 +1419,14 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
             const auto extra = AvailablePlacementExtra();
             _nativeStageExtraBudget = std::min(extra, std::max(minimum - budget, extra / remainingStages));
         }
-        if (!quality && _placementPhase == SearchPhase::LocalNative)
+        if (!phased && _placementPhase == SearchPhase::LocalNative)
             budget = std::min(available, std::max(budget, Seconds(_phaseStarted, now) +
                 (firstProbe ? PlacementProbeAndFullReserve() : PlacementFullReserve())));
         _phaseDeadline = std::min(_placementDeadline, _phaseStarted +
             std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(budget)));
         const auto prefix = PlacementPhasePrefix(_placementStage);
-        _journal.Config(prefix + (quality ? ".BudgetSeconds" : "BudgetSeconds"), RunJournal::Number(budget));
-        if (!quality) _journal.Config(prefix + ".FullRouteLimit", std::to_string(PlacementFullLimit));
+        _journal.Config(prefix + (phased ? ".BudgetSeconds" : "BudgetSeconds"), RunJournal::Number(budget));
+        if (!phased) _journal.Config(prefix + ".FullRouteLimit", std::to_string(PlacementFullLimit));
         if (!active)
         {
             _journal.Config(prefix + ".Status", PerformanceSearch() && _placementSearch.PerformanceChainStopped()
@@ -1434,7 +1434,7 @@ void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& conso
             AdvancePlacementPhase();
             continue;
         }
-        _imageOwnerActive = !quality && upscaled && !remote && _placementSearch.BeginImageSearch(peer);
+        _imageOwnerActive = !phased && upscaled && !remote && _placementSearch.BeginImageSearch(peer);
         if (firstProbe && _placementPhase == SearchPhase::LocalNative)
             BeginPlacementTrial(world, console, pipeline, _trial);
         else
@@ -1448,8 +1448,8 @@ void BistroBenchmark::WritePlacementBudget()
 {
     const auto base = _stageBaseSeconds * _placementStages.size();
     _journal.Config("BaseBudgetSeconds", RunJournal::Number(base));
-    const bool quality = !_manualPlacement;
-    const auto extra = _comparisonBudgetPerGpu * (quality && _launch.AllowUpscalers ? _placementStages.size() : _comparisonBudgets.size());
+    const bool phased = !_manualPlacement;
+    const auto extra = _comparisonBudgetPerGpu * (phased && _launch.AllowUpscalers ? _placementStages.size() : _comparisonBudgets.size());
     _journal.Config("ReconstructionBudgetPerGpuSeconds", RunJournal::Number(_comparisonBudgetPerGpu));
     _journal.Config("ReconstructionBudgetSeconds", RunJournal::Number(extra));
     _journal.Config("BudgetSeconds", RunJournal::Number(base + extra));

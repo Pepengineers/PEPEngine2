@@ -341,6 +341,7 @@ void Search::FinishTransferScene(const Trial& trial, const Result& result)
     _maxRemoteSunCascades = 0;
     _minParticleTransfer = {};
     _particleTransferPopulation = 0;
+    _particleDepthMayTransfer = false;
 }
 
 void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
@@ -375,6 +376,7 @@ void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
 void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
     uint64_t interaction, bool depth, unsigned population)
 {
+    _particleDepthMayTransfer |= depth;
     auto& observed = _minParticleTransfer[ownerDraw];
     if (!_transferSceneFrames)
     {
@@ -838,6 +840,26 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
         traffic.Exact.push_back({"WBOIT then Post Exact", std::move(packets), {}});
     }
     return traffic;
+}
+
+double Search::PerformanceTransferCost(const Config& config) const
+{
+    if (!_transferSubmissions) return 0.;
+    const int post = config.Owners[Post];
+    const auto mode = _qualityModes.find({post, config.Provider, config.Preset});
+    const auto render = mode == _qualityModes.end() ? _output : mode->second;
+    const auto traffic = DescribeTraffic(config, render, post);
+    double cost = 0.;
+    for (const auto& [path, flow] : traffic.Flows)
+    {
+        const auto calibrated = _transferPaths.find(path);
+        if (calibrated == _transferPaths.end() || calibrated->second.empty()) continue;
+        const auto& samples = calibrated->second;
+        const auto packet = SampleFor(samples, flow.PacketBytes);
+        const auto& sample = packet != samples.end() ? *packet : samples.back();
+        if (sample.MBps > 0) cost += 1000. * flow.MBps / (sample.MBps * TargetFps[Performance]);
+    }
+    return cost;
 }
 
 void Search::EstimateTransfers(Trial& trial)

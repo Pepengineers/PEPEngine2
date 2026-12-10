@@ -1158,6 +1158,9 @@ void BistroBenchmark::PreparePerformanceCheckpoints(World& world, BistroRenderPi
 {
     std::tie(_originalPeople, _originalFoxes) = _characters->Population();
     _originalPhysics = BistroPhysics::EffectiveQuality;
+    _journal.Config("Before.CPU.People", std::to_string(_originalPeople));
+    _journal.Config("Before.CPU.Foxes", std::to_string(_originalFoxes));
+    _journal.Config("Before.CPU.PhysicsCategory", std::to_string(_originalPhysics));
     _densityPrepared = true;
     std::array<size_t, 8> order{};
     std::iota(order.begin(), order.end(), 0);

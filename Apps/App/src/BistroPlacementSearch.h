@@ -435,19 +435,27 @@ private:
     {
         std::optional<Result> Anchor;
         const Result* Control = nullptr;
-        std::vector<Config> Current, Alternative;
+        std::vector<Config> Current, Combinations, Alternative;
         std::map<Config, Config> Controls;
+        std::map<Config, double> TransferCosts;
         std::vector<const Result*> Layouts, Finalists;
         std::vector<size_t> Full;
-        const Result* ShortTransfer = nullptr;
         double PlacementBudget = 0;
         size_t SingleCount = 0;
+        bool TryInherited = false;
         bool Seeded = false, Combined = false, Ranked = false, Finalized = false, Finished = false;
     };
     PerformancePhase _performancePhase;
     std::array<bool, 2> _performanceStopped{};
     std::array<std::vector<Config>, 2> _performanceAlternatives;
-    std::array<std::vector<std::pair<Config, Config>>, 2> _performanceLosses;
+    struct PerformanceLoss
+    {
+        size_t Role;
+        Config Layout, Control;
+        Size Render;
+    };
+    std::array<std::vector<PerformanceLoss>, 2> _performanceLosses;
+    std::set<size_t> _performanceEligibleFull;
     std::array<std::optional<Result>, 2> _performanceSingle;
     bool PerformancePasses(const Result& result) const;
     bool PerformanceBetter(const Result& a, const Result& b, const char** criterion = nullptr) const;
@@ -455,12 +463,25 @@ private:
     std::optional<Trial> PerformanceProbe(const Config& config, std::string source, const Result* parent = nullptr);
     std::optional<Trial> PerformanceNative(const Result*& base);
     std::optional<Trial> PerformanceImage(const Config& layout, const Result*& base, const Result* reference,
-        bool brief, bool compare, bool lower = false);
+        bool compare, bool lower = false);
     std::optional<Trial> PerformanceOptimize(const Result*& base, size_t width, bool brief = false);
     std::optional<Trial> PerformanceReduce(const Result*& base, Level floor, size_t width);
     void SeedPerformanceTransfers(const Config& settings, bool reconsider = false);
     const Result* PerformanceControl(const Result& sample) const;
-    std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts);
+    std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr);
+    double PerformanceTransferCost(const Config& config) const;
+    struct PerformanceWindowPair
+    {
+        const Result& Candidate;
+        const Result& Control;
+        bool Supplemental;
+        double Gain() const { return Candidate.Fps / Control.Fps - 1.; }
+    };
+    std::optional<PerformanceWindowPair> MatchPerformanceWindows(const Result& candidate, const Result& control,
+        bool equalWorkload) const;
+    const Result* BestPerformanceTransfer(bool anchorOnly = false) const;
+    bool EligiblePerformanceFinal(const Result& result, const Result* anchor) const;
+    const Result* PerformanceWinner(std::optional<bool> upscaled = {}) const;
     bool ComparablePerformance(const Result& a, const Result& b, bool windows, bool extra = false) const;
     bool SamePerformanceFreshness(const Config& a, const Config& b) const;
     void RecordPerformance(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection);
@@ -785,6 +806,7 @@ private:
     };
     std::array<ParticleTransfer, 2> _minParticleTransfer{};
     unsigned _particleTransferPopulation = 0;
+    bool _particleDepthMayTransfer = false;
     struct PeerCoverage
     {
         size_t Attempt = 0, Completed = 0, Consumed = 0;

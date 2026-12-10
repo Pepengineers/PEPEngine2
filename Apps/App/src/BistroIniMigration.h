@@ -94,6 +94,9 @@ inline void MigrateBistroConfigKey(std::wstring& key)
         return;
     }
 #if !defined(_DEBUG) && !defined(DEBUG)
+    // These startup population overrides are available in Release and in exported presets.
+    if (_wcsicmp(key.c_str(), L"App.NPC.PresetCount") == 0 ||
+        _wcsicmp(key.c_str(), L"App.Fox.PresetCount") == 0) return;
     // Older presets and Debug INIs may also contain per-entity bounds.
     for (std::wstring_view group : {L"App.NPC.", L"App.Fox.", L"App.Bounds.", L"Render.Skinning.NPC.",
                                     L"Render.Skinning.Fox.", L"Render.Particles.Volume.", L"Render.Debug."})
