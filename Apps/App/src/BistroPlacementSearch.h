@@ -511,7 +511,8 @@ private:
     std::optional<Trial> QualityRefine(QualityBranch& branch, unsigned probesAvailable, bool brief);
     std::optional<Trial> QualityCompareProviders(const Result*& base, const Result*& comparisonAnchor,
         bool canProbe, bool brief = false);
-    void SeedQualityTransfers(const Config& base);
+    void SeedQualityTransfers(const Config& base, Size baseRender);
+    std::optional<Trial> QualityUnanchoredPlacement(const Config& layout, const Result& incumbent, bool canProbe);
     std::vector<const Result*> QualityTransfers(const std::vector<Config>& layouts) const;
     const Result* QualityTransferControl(const Config& candidate) const;
     bool QualityTransferPasses(const Result& sample) const;
@@ -522,6 +523,7 @@ private:
     bool QualityMaximum(const Result& result) const;
     bool QualityPreserves(const Result& candidate, const Result& base) const;
     const char* QualityPlacementRejection(const Result& candidate, const Result& single) const;
+    const char* QualityStageFloorRejection(const Result& candidate) const;
     bool QualityPasses(const Result& sample) const;
     const Result* BestQualityProbe(const std::vector<const Result*>& candidates, bool preferRechecked = false) const;
     bool QualityWins(const Result& candidate, const Result& incumbent, const char** criterion = nullptr) const;
