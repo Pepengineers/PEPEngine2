@@ -1178,11 +1178,13 @@ void BistroBenchmark::PreparePerformanceCheckpoints(World& world, BistroRenderPi
         constexpr float step = 1.f / 60.f;
         for (const size_t index : order)
         {
-            const double preroll = std::max(0., _placementWindows[index].Range.Begin - 1. - _warmup);
+            // Full and windowed runs both advance the simulation during warmup.
+            const double preroll = std::max(0., _placementWindows[index].Range.Begin - 1.);
             const auto targetTick = static_cast<unsigned>(std::floor(preroll * 60.));
             while (ticks < targetTick)
             {
-                AnimateDoor(world.GetECS(), ++ticks * step);
+                AnimateDoor(world.GetECS(), float(std::max(0., ticks * double(step) - _warmup)));
+                ++ticks;
                 _characters->Update(world, step, *_replayJobs);
                 _characters->AdvanceReplayAnimation(world, step);
                 _replayPhysics(step);

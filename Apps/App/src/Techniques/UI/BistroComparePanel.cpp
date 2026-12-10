@@ -2181,7 +2181,10 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
     if (const auto seconds = Number(value("BudgetSeconds")))
     {
         char text[80];
-        std::snprintf(text, sizeof(text), "%.1f s used of %.1f s", Number(value("SpentSeconds")).value_or(0.), *seconds);
+        auto spent = Number(value("SpentSeconds"));
+        if (!spent) spent = Number(Value(fields, std::string(mode) + "SpentSeconds"));
+        if (spent) std::snprintf(text, sizeof(text), "%.1f s used of %.1f s", *spent, *seconds);
+        else std::snprintf(text, sizeof(text), "%.1f s allocated", *seconds);
         add("Stage time", text);
     }
     if (const auto gain = Number(value("BestTransfer.FpsGainPct")))

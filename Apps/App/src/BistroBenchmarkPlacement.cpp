@@ -861,10 +861,11 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
             missing |= _placementSeenOnRoute[i] && _trial.Settings.Levels[i] != BistroPlacement::Off &&
                 !_trialResult.Activity[i];
         const auto p95 = BistroBenchmarkData::MeasureP95(measurements.PrimaryIntervals);
-        const bool borderlineTail = PerformanceSearch() && std::abs(p95 - 20.) <= .8;
+        const bool borderlineTail = PerformanceSearch() && p95 >= 19.2 && p95 <= 20.8;
         const bool fits = !PerformanceSearch() || Seconds(Clock::now(), _phaseDeadline) >=
-            PlacementFullReserve() + PlacementSupplementalCost();
-        if (fits && (missing || borderlineTail || std::abs(fps - threshold) <= threshold * .04))
+            _placementSearch.PerformanceRouteReserve(PlacementFullReserve()) + PerformanceWindowCost(true);
+        const bool borderlineFps = PerformanceSearch() ? fps >= 57.6 && fps <= 62.4 : std::abs(fps - threshold) <= threshold * .04;
+        if (fits && (missing || borderlineTail || borderlineFps))
             _trialWindowCount = _placementWindows.size();
     }
     if (_trialFailure == TrialFailure::None && !_trial.Full && _placementWindowIndex < _trialWindowCount)
@@ -1010,6 +1011,7 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
     if (PerformanceSearch())
     {
         if (measurements.Frames) _trialResult.CpuMs = _trialCpuMs / measurements.Frames;
+        _trialResult.ReflectionAgeSamples = measurements.Freshness.AgeSamples;
         if (measurements.Freshness.AgeSamples)
             _trialResult.ReflectionAgeMs = measurements.Freshness.MeanAgeSumMs / measurements.Freshness.AgeSamples;
         TrialField("CPU.MeanUpdateMs", RunJournal::Number(_trialResult.CpuMs));
@@ -1279,7 +1281,7 @@ void BistroBenchmark::ClosePlacementPhase()
     const double extra = _phaseExtraStart == Clock::time_point{} ? 0. : std::max(0., Seconds(_phaseExtraStart, now));
     const double spent = std::max(0., wall - _phaseComparisonSeconds - extra);
     const auto prefix = PlacementPhasePrefix(_placementStage);
-    _journal.Config(prefix + (PerformanceSearch() ? ".SpentSeconds" : "SpentSeconds"), RunJournal::Number(spent));
+    _journal.Config(prefix + ".SpentSeconds", RunJournal::Number(spent));
     _journal.Config(prefix + "ComparisonSeconds", RunJournal::Number(_phaseComparisonSeconds));
     if (_phaseExtraStart != Clock::time_point{})
     {

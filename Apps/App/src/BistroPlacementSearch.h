@@ -207,6 +207,7 @@ struct Result
     double CommonSeconds = 0, ExtraSeconds = 0, CpuMs = 0;
     size_t CommonFrames = 0, ExtraFrames = 0, DynamicBodies = 0;
     std::optional<double> ReflectionAgeMs;
+    uint64_t ReflectionAgeSamples = 0;
     int People = 0, Foxes = 0;
     std::optional<double> ShadowTexels;
     std::optional<double> OverTargetPct;
@@ -387,6 +388,7 @@ public:
     std::optional<Trial> NextPerformanceTrial(BistroBenchmarkData::RunJournal& journal, double remaining,
         double probeCost, double recheckCost, double fullCost);
     bool PerformanceChainStopped() const { return _performanceStopped[Upscaled()]; }
+    double PerformanceRouteReserve(double fullCost) const { return _performancePhase.ReserveSecond ? 2 * fullCost : fullCost; }
     std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, double remaining,
         double probeCost, double recheckCost, double fullCost);
     size_t PlacementFinalistCount() const;
@@ -442,6 +444,8 @@ private:
         std::vector<size_t> Full;
         double PlacementBudget = 0;
         size_t SingleCount = 0;
+        size_t NextLayout = 0;
+        bool ReserveSecond = false;
         bool TryInherited = false;
         bool Seeded = false, Combined = false, Ranked = false, Finalized = false, Finished = false;
     };
@@ -471,14 +475,18 @@ private:
     std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr);
     double PerformanceTransferCost(const Config& config) const;
     static bool BeatsPerformanceMargin(double fps, double reference) { return fps > reference + reference / 50.; }
-    static bool LosesPerformanceMargin(double fps, double reference) { return fps < reference - reference / 50.; }
+    static bool LosesPerformanceMargin(const Result& candidate, const Result& control)
+    {
+        return candidate.Fps < control.Fps - control.Fps / 50. &&
+            !(MeetsPerformance(candidate.Fps, candidate.P95) && !MeetsPerformance(control.Fps, control.P95));
+    }
     struct PerformanceWindowPair
     {
         const Result& Candidate;
         const Result& Control;
         bool Supplemental;
         bool Wins() const { return BeatsPerformanceMargin(Candidate.Fps, Control.Fps); }
-        bool Loses() const { return LosesPerformanceMargin(Candidate.Fps, Control.Fps); }
+        bool Loses() const { return LosesPerformanceMargin(Candidate, Control); }
         double Gain() const { return Candidate.Fps / Control.Fps - 1.; }
     };
     std::optional<PerformanceWindowPair> MatchPerformanceWindows(const Result& candidate, const Result& control,
