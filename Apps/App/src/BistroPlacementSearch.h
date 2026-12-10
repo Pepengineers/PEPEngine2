@@ -521,6 +521,7 @@ private:
     bool QualityHigh(const Result& result) const;
     bool QualityMaximum(const Result& result) const;
     bool QualityPreserves(const Result& candidate, const Result& base) const;
+    const char* QualityPlacementRejection(const Result& candidate, const Result& single) const;
     bool QualityPasses(const Result& sample) const;
     const Result* BestQualityProbe(const std::vector<const Result*>& candidates, bool preferRechecked = false) const;
     bool QualityWins(const Result& candidate, const Result& incumbent, const char** criterion = nullptr) const;

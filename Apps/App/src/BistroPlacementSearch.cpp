@@ -1995,9 +1995,12 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 const bool betterReserve = _quality.Incumbent && _quality.Incumbent->Fps < Threshold[Quality] &&
                     result.Fps < Threshold[Quality] && result.Fps > _quality.Incumbent->Fps;
                 const bool reportOnly = _quality.ReportOnly && _quality.ReportOnly->Id == source->Id;
-                if (!reportOnly || betterReserve) _quality.EligibleFull.insert(result.Id);
+                const auto* single = result.Remote ? BestReference(result.Settings.Upscaled()) : nullptr;
+                const auto* placementRejection = single ? QualityPlacementRejection(result, *single) : nullptr;
+                if (!placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
+                if (placementRejection) journal.TrialField(trial.Id, "ComparisonEligibility", placementRejection);
                 _referencesChanged = true;
-                _quality.Finished = result.Fps >= Threshold[Quality] &&
+                _quality.Finished = !placementRejection && result.Fps >= Threshold[Quality] &&
                     (reportOnly || !_quality.Incumbent || QualityWins(result, *_quality.Incumbent));
             }
             journal.TrialField(trial.Id, "QualityConfirmation", !reproduced ? "full route did not reproduce the probe" :
@@ -2231,7 +2234,10 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
         const auto* remote = !_remote ? nullptr : (best && best->Remote ? best : Best(upscaled, true));
         const auto [anchorTrial, transferTrial, criterion] = _stageComparisons[upscaled];
         ReportResult(journal, prefix, best);
-        if (criterion && reference && remote && anchorTrial == reference->Id && transferTrial == remote->Id)
+        const auto* placementRejection = _profile == Quality && reference && remote
+            ? QualityPlacementRejection(*remote, *reference) : nullptr;
+        if (placementRejection) journal.Config(prefix + "RankingCriterion", placementRejection);
+        else if (criterion && reference && remote && anchorTrial == reference->Id && transferTrial == remote->Id)
             journal.Config(prefix + "RankingCriterion", criterion);
         if (!upscaled)
         {
@@ -2293,7 +2299,8 @@ std::vector<PresetChoice> Search::Report(BistroBenchmarkData::RunJournal& journa
             else
             {
                 journal.Config(prefix + "Winner", best && best->Remote ? "Multi-GPU" : "Single GPU");
-                if (_profile == Quality || (best && best->Remote))
+                if ((_profile == Quality && QualityPreserves(*remote, *reference)) ||
+                    (_profile == Performance && best && best->Remote))
                     journal.Config(prefix + "MeasuredFpsGainPct",
                         BistroBenchmarkData::RunJournal::Number(100 * (remote->Fps / reference->Fps - 1)));
                 const auto* comparable = _profile == Performance
@@ -2850,6 +2857,14 @@ bool Search::QualityPreserves(const Result& candidate, const Result& base) const
     return !base.Activity[ProbeQuality] || candidate.Settings.ProbeFrequency >= base.Settings.ProbeFrequency;
 }
 
+const char* Search::QualityPlacementRejection(const Result& candidate, const Result& single) const
+{
+    if (!QualityPreserves(candidate, single)) return "reduces technique quality compared with Single GPU";
+    if (QualityPreserves(single, candidate) && candidate.Render == single.Render && candidate.Fps <= single.Fps)
+        return "no FPS gain at the same technique levels and internal resolution";
+    return nullptr;
+}
+
 std::optional<Trial> Search::QualityProbe(const Config& config, std::string source, const Result* parent)
 {
     const auto settings = Canonical(config);
@@ -2937,11 +2952,21 @@ std::vector<std::pair<Size, Config>> Search::QualityImageModes(const Config& lay
 
 std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe)
 {
-    for (const auto& [render, config] : QualityImageModes(native.Settings, ImageMode::Upscaled))
+    auto layout = native.Settings;
+    const auto* single = RemotePhase() ? BestReference(true) : nullptr;
+    if (single)
+    {
+        for (size_t i = 0; i < layout.Levels.size(); ++i)
+            if (single->Activity[i]) layout.Levels[i] = std::max(layout.Levels[i], single->Settings.Levels[i]);
+        if (single->Activity[ProbeQuality])
+            layout.ProbeFrequency = std::max(layout.ProbeFrequency, single->Settings.ProbeFrequency);
+    }
+    for (const auto& [render, config] : QualityImageModes(layout, ImageMode::Upscaled))
     {
         if (canProbe)
             if (auto trial = QualityProbe(config, "measure Upscaled with Native layout and technique levels", &native)) return trial;
-        if (const auto* sample = QualityShort(config); sample && QualityPreserves(*sample, native))
+        if (const auto* sample = QualityShort(config);
+            sample && QualityPreserves(*sample, native) && (!single || QualityPreserves(*sample, *single)))
         {
             if (!base || Better(WithExtraWindows(*sample), WithExtraWindows(*base), false, true)) base = sample;
             if (QualityPasses(*sample))
@@ -3604,6 +3629,7 @@ void Search::EndQualityPhase(BistroBenchmarkData::RunJournal& journal, const std
     const Result* leader = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
     const Result* confirmed = nullptr;
     const Result* transfer = nullptr;
+    const auto* single = RemotePhase() ? BestReference(Upscaled()) : nullptr;
     const char* criterion = nullptr;
     for (const auto& result : _confirmed)
     {
@@ -3619,10 +3645,13 @@ void Search::EndQualityPhase(BistroBenchmarkData::RunJournal& journal, const std
         journal.Config(prefix + ".AnchorTrial", std::to_string(incumbent.Id));
         if (transfer)
         {
-            QualityWins(*transfer, incumbent, &criterion);
+            const auto* placementRejection = single ? QualityPlacementRejection(*transfer, *single) : nullptr;
+            if (placementRejection) criterion = placementRejection;
+            else QualityWins(*transfer, incumbent, &criterion);
             journal.Config(prefix + ".RankingCriterion", criterion ? criterion : "same rank");
-            journal.Config(prefix + ".BestTransfer.FpsGainPct",
-                BistroBenchmarkData::RunJournal::Number(100 * (transfer->Fps / incumbent.Fps - 1)));
+            if (!single || QualityPreserves(*transfer, *single))
+                journal.Config(prefix + ".BestTransfer.FpsGainPct",
+                    BistroBenchmarkData::RunJournal::Number(100 * (transfer->Fps / incumbent.Fps - 1)));
         }
         journal.Config(prefix + ".Selection", leader == &incumbent ? "previous full-route leader retained" : "new full-route leader");
     }
