@@ -42,6 +42,7 @@ public:
 #endif
 
     PhysicsBodyHandle CreateBody(const PhysicsBodyDesc& desc);
+    void SetBodyDynamic(PhysicsBodyHandle handle, bool dynamic, const DirectX::SimpleMath::Vector3& authoredPosition);
     void DestroyBody(PhysicsBodyHandle handle);
 
     bool TryGetBodyTransform(PhysicsBodyHandle handle, DirectX::SimpleMath::Vector3& outPosition, DirectX::SimpleMath::Quaternion& outRotation) const;

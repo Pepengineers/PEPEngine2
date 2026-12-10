@@ -562,7 +562,8 @@ PhysicsBodyHandle JoltPhysicsBackend::CreateBody(const PhysicsBodyDesc& desc)
         isStatic ? ObjectLayers::Static : ObjectLayers::Dynamic
     );
 
-    if (desc.ContinuousCollision && !isStatic) settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+    settings.mAllowDynamicOrKinematic = desc.AllowDynamic;
+    if (desc.ContinuousCollision && (!isStatic || desc.AllowDynamic)) settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
 
     JPH::BodyInterface& bodyInterface = _physicsSystem->GetBodyInterface();
 
@@ -577,6 +578,23 @@ PhysicsBodyHandle JoltPhysicsBackend::CreateBody(const PhysicsBodyDesc& desc)
     bodyInterface.AddBody(bodyID, isStatic ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
 
     return PhysicsBodyHandle{ bodyID.GetIndexAndSequenceNumber() };
+}
+
+void JoltPhysicsBackend::SetBodyDynamic(PhysicsBodyHandle handle, bool dynamic, const DirectX::SimpleMath::Vector3& authoredPosition)
+{
+    auto& bodies = _physicsSystem->GetBodyInterface();
+    const JPH::BodyID id{handle.Value};
+    const auto motion = dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static;
+    bodies.SetMotionType(id, motion, JPH::EActivation::DontActivate);
+    bodies.SetObjectLayer(id, dynamic ? ObjectLayers::Dynamic : ObjectLayers::Static);
+    bodies.SetPositionAndRotation(id,
+        JPH::RVec3(authoredPosition.x, authoredPosition.y, authoredPosition.z) / _settings.WorldUnitsPerMeter,
+        JPH::Quat::sIdentity(), JPH::EActivation::DontActivate);
+    if (dynamic)
+    {
+        bodies.SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+        bodies.ActivateBody(id);
+    }
 }
 
 void JoltPhysicsBackend::DestroyBody(PhysicsBodyHandle handle)

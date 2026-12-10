@@ -392,7 +392,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
             }
             if (target > 0 && timing.Fps > 0)
                 html << "<p><strong>Target</strong> " << std::setprecision(0) << target << std::setprecision(1)
-                     << " FPS / " << run.TargetStatus(timing.Fps, winner) << "</p>";
+                     << " FPS / " << run.TargetStatus(timing, winner) << "</p>";
         }
 
         if (hasTrace || (candidate && (!candidate->Placements[0].Fields.empty() || !candidate->Placements[1].Fields.empty())))

@@ -314,7 +314,8 @@ class BistroApplication final : public App
 		BistroParticles::Update(world);
 		ReportLoading(_mapMode == MapMode::Benchmark ? L"Preparing the camera route and physics snapshots" : L"Preparing the free camera");
 		InitializeCamera(world);
-		if (_mapMode == MapMode::Benchmark) _benchmark.Initialize(world, _map->Characters, *_bistroPipeline);
+		if (_mapMode == MapMode::Benchmark) _benchmark.Initialize(world, _map->Characters, *_bistroPipeline,
+			GetJobs(), [this, &world](float step) { UpdatePhysics(world, step); });
 		_loadingPhase = BistroLoadingScreen::FirstFrame;
 		ReportLoading(L"Building draw commands for the first frame");
 		IndirectCommandBuildSystem commands;
@@ -396,6 +397,7 @@ class BistroApplication final : public App
 			_info.ResetMeasurementSeries();
 			RefreshWindowCaption();
 		}
+		const auto cpuUpdate = std::chrono::steady_clock::now();
 		_map->Reflections.Update(world, timer.DeltaTime());
 		const float sceneDelta = world.IsPaused() ? 0.f : timer.DeltaTime() * world.GetTimeScale();
 		UpdateSky(world, sceneDelta);
@@ -405,6 +407,8 @@ class BistroApplication final : public App
 		_map->Bounds->UpdateEmitters(world);
 		BistroParticles::Update(world);
 		App::Update(timer);
+		if (_benchmark.Active() && _benchmark.PerformanceSearch())
+			_benchmark.RecordCpuUpdate(std::chrono::duration<double>(std::chrono::steady_clock::now() - cpuUpdate).count());
 		_map->Reflections.DrawBounds(world, *render);
 		if (_mapMode != MapMode::Debug && !_loadingScreen)
 		{
@@ -984,7 +988,7 @@ class BistroApplication final : public App
 		const auto shared = WaterSharedResident(*console, patch);
 		if (const auto reason = BistroMemory::CheckWorkingMemory(*device, required, resident, shared, true); !reason.empty())
 			return reason;
-		const auto admission = BistroMemory::Check(*device, required, resident);
+		const auto admission = BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
 		if (reportAdmission && admission.Known && admission.Required != BistroMemory::Unknown)
 			Log::Info("Memory", device->GetDeviceFeatures().Name, " quality probe: additional ", admission.Required,
 				" bytes, available ", admission.Available, " bytes");
@@ -1020,7 +1024,7 @@ class BistroApplication final : public App
 			ObserveWaterRing(resident, shared);
 			if (const auto reason = BistroMemory::CheckWorkingMemory(peer, demand, resident, shared, false); !reason.empty())
 				return submit.AdapterLabel(id) + " " + reason;
-			const auto check = BistroMemory::Check(peer, demand, resident);
+			const auto check = BistroMemory::Check(peer, demand, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
 			if (!check.Fits()) return submit.AdapterLabel(id) + " " + check.Reason();
 		}
 		return {};
@@ -1044,7 +1048,9 @@ class BistroApplication final : public App
 
 	BistroMemory::Scene DescribeMemoryScene(const BistroRun::Map& map, const WorldLoader::ObjAssetFootprint& assets, bool loadCharacters)
 	{
-		const auto actors = BistroCharacters::DescribeGeometry(loadCharacters);
+		const auto* launch = _benchmark.PendingLaunch();
+		const bool fullPopulation = launch && launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
+		const auto actors = BistroCharacters::DescribeGeometry(loadCharacters, fullPopulation);
 		const auto revision = _memoryScene.Revision + (_memoryScenePath != map.Scene);
 		_memoryScenePath = map.Scene;
 		return {assets.VertexBytes + actors.SourceVertices + actors.PosedVertices, assets.IndexBytes + actors.Indices,

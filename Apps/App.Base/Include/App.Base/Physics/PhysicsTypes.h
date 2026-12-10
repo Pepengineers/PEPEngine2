@@ -101,4 +101,5 @@ struct PhysicsBodyDesc
     DirectX::SimpleMath::Vector3 Scale{ 1.0f, 1.0f, 1.0f }; // only for body creation
     PhysicsMotionType MotionType = PhysicsMotionType::Static;
     bool ContinuousCollision = false;
+    bool AllowDynamic = false;
 };

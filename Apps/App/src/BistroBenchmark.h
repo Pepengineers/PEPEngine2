@@ -208,7 +208,10 @@ public:
     void Stop(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, const char* status = "cancelled",
         const std::string& reason = {});
 
-    void Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline);
+    void Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline,
+        JobSystem& jobs, std::function<void(float)> replayPhysics);
+    void RecordCpuUpdate(double seconds) { _cpuUpdateMs = seconds * 1000.; }
+    bool PerformanceSearch() const { return _stage == Stage::Placement && !_manualPlacement && _placementProfile == BistroPlacement::Performance; }
     void ReleaseScene();
     uint64_t LegNumber() const { return _legNumber; }
     void RequestCancel()
@@ -303,13 +306,21 @@ private:
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
     double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
-    double QualityPhaseBudget() const
+    double PlacementPhaseBudget() const
     {
         return BistroPlacement::IsUpscaled(_placementPhase) ? _comparisonBudgetPerGpu : _stageBaseSeconds;
     }
     double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
     double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
     double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
+    double PerformanceWindowCost(bool extra) const
+    {
+        const auto& windows = extra ? _extraWindows : _windows;
+        double seconds = 0;
+        for (const auto& window : windows) seconds += _warmup + 1 + window.End - window.Begin + _performanceSetup;
+        return seconds;
+    }
+    double _performanceSetup = .5;
     double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
     double PlacementStageMinimum(bool hasControl) const
     {
@@ -483,6 +494,23 @@ private:
         std::function<void()> Restore;
     };
     std::array<PlacementCheckpoint, 8> _placementWindows;
+    void PreparePerformanceCheckpoints(World& world, BistroRenderPipeline& pipeline);
+    void SetPerformanceDensity(World& world, BistroRenderPipeline& pipeline, BistroPlacement::Level density);
+    void RestorePerformanceWindow();
+    struct ReplayProp { Entity Id; Vector3 Authored; int Category; bool InitiallyDynamic; };
+    std::vector<ReplayProp> _replayProps;
+    JobSystem* _replayJobs = nullptr;
+    std::function<void(float)> _replayPhysics;
+    struct DensityReplay
+    {
+        std::function<void()> Start;
+        std::array<std::function<void()>, 8> Windows;
+    };
+    std::array<DensityReplay, 4> _densityReplay;
+    int _originalPeople = 0, _originalFoxes = 0, _originalPhysics = 0;
+    bool _densityPrepared = false;
+    size_t _dynamicProps = 0;
+    double _cpuUpdateMs = 0, _trialCpuMs = 0;
     std::function<void()> _replayScene;
     size_t _startupBodies = 0;
     uint64_t _startupLayout = 14695981039346656037ull;

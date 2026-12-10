@@ -4,6 +4,8 @@
 #include "App.Base/Window.h"
 #include "BistroArch.h"
 #include "BistroCharacters.h"
+#include "BistroProps.h"
+#include <numeric>
 #include "BistroIniMigration.h"
 #include "Common/RuntimePaths.h"
 #include "Engine.Core/Logging/Logger.h"
@@ -272,10 +274,23 @@ void BistroBenchmark::Stop(World& world, ConsoleModule& console, BistroRenderPip
     }
 }
 
-void BistroBenchmark::Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline)
+void BistroBenchmark::Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline,
+    JobSystem& jobs, std::function<void(float)> replayPhysics)
 {
     _route.emplace();
     _characters = &characters;
+    _replayJobs = &jobs;
+    _replayPhysics = std::move(replayPhysics);
+    _replayProps.clear();
+    _densityPrepared = false;
+    auto& ecs = world.GetECS();
+    ecs.ForEach<NameComponent, TransformComponent, RigidBodyComponent>(
+        [&](Entity entity, const NameComponent& name, const TransformComponent& transform, const RigidBodyComponent& body)
+        {
+            if (body.AllowDynamic)
+                _replayProps.push_back({entity, transform.Location, int(ClassifyBistroProp(name.value)),
+                    body.MotionType == PhysicsMotionType::Dynamic});
+        });
     _startupLayout = 14695981039346656037ull;
     _doors.fill(InvalidEntity);
     _fountain = InvalidEntity;
@@ -312,6 +327,11 @@ void BistroBenchmark::ReleaseScene()
 {
     _route.reset();
     _characters = nullptr;
+    _replayJobs = nullptr;
+    _replayPhysics = {};
+    _replayProps.clear();
+    _densityReplay = {};
+    _densityPrepared = false;
     _replayScene = {};
     _placementWindows = {};
     _initialScene = {};
@@ -490,8 +510,8 @@ std::optional<BistroBenchmark::PresentInterval> BistroBenchmark::FrameRendered(
                     pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
                 // GPU preparation takes a different amount of time for each placement.
                 // Start each short Performance warmup with the same actors and physics.
-                if (_placementInitialProbesReady && !_trial.Full && _placementProfile == BistroPlacement::Performance)
-                    _replayScene();
+                if (_placementInitialProbesReady && PerformanceSearch())
+                    RestorePerformanceWindow();
             }
             else _placementPreparationFence = {};
             // The first fully prepared GPU frame starts the warmup at the same route position.
@@ -1071,7 +1091,8 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     {
         if (_stage == Stage::Placement)
         {
-            _replayScene();
+            if (PerformanceSearch() && _densityPrepared) RestorePerformanceWindow();
+            else _replayScene();
             pipeline.RetireLocalShadows();
         }
         else if (_stage == Stage::FinalControl || _stage == Stage::Final || _stage == Stage::Exhaustive) _initialScene();
@@ -1096,6 +1117,84 @@ void BistroBenchmark::BeginLeg(World& world, BistroRenderPipeline& pipeline, Win
     }
     _legStarted = Clock::now();
     _lastPresent.reset();
+}
+
+void BistroBenchmark::SetPerformanceDensity(World& world, BistroRenderPipeline& pipeline, BistroPlacement::Level density)
+{
+    const auto target = density == BistroPlacement::Off
+        ? BistroPlacement::CpuDensity{_originalPeople, _originalFoxes, _originalPhysics}
+        : BistroPlacement::Densities[density - BistroPlacement::Low];
+    _characters->SetPopulation(world, target.People, target.Foxes, *_replayJobs);
+    auto& physics = *BenchmarkEngine::GetLocator().GetModule<PhysicsModule>();
+    auto& ecs = world.GetECS();
+    _dynamicProps = 0;
+    for (const auto& prop : _replayProps)
+    {
+        const auto category = static_cast<BistroPropCategory>(prop.Category);
+        const bool dynamic = density == BistroPlacement::Off ? prop.InitiallyDynamic : BistroPropDynamic(category, target.Physics);
+        _dynamicProps += dynamic;
+        auto& body = ecs.Get<RigidBodyComponent>(prop.Id);
+        const auto motion = dynamic ? PhysicsMotionType::Dynamic : PhysicsMotionType::Static;
+        if (body.MotionType == motion) continue;
+        physics.SetBodyDynamic(world, body.Body, dynamic, prop.Authored);
+        body.MotionType = motion;
+        body._hasPhysicsRotation = false;
+        auto& transform = ecs.Get<TransformComponent>(prop.Id);
+        transform.Location = prop.Authored;
+        transform.Rotation = Vector3::Zero;
+        transform.DirtyFlag = true;
+        ecs.Get<StaticMeshRenderComponent>(prop.Id).ReflectionDynamic = dynamic;
+        if (dynamic)
+        {
+            pipeline.BenchmarkWaves().Register(prop.Id);
+            physics.AddBodyVelocityImpulse(world, body.Body, Vector3::Zero, BistroWaves::MaxSpeed);
+        }
+        else pipeline.BenchmarkWaves().Unregister(prop.Id);
+    }
+    BistroPhysics::EffectiveQuality = target.Physics;
+}
+
+void BistroBenchmark::PreparePerformanceCheckpoints(World& world, BistroRenderPipeline& pipeline)
+{
+    std::tie(_originalPeople, _originalFoxes) = _characters->Population();
+    _originalPhysics = BistroPhysics::EffectiveQuality;
+    _densityPrepared = true;
+    std::array<size_t, 8> order{};
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [this](size_t a, size_t b) {
+        return _placementWindows[a].Range.Begin < _placementWindows[b].Range.Begin;
+    });
+    for (auto density : {BistroPlacement::Low, BistroPlacement::Medium, BistroPlacement::High, BistroPlacement::Epic})
+    {
+        SetPerformanceDensity(world, pipeline, BistroPlacement::Off);
+        _replayScene();
+        SetPerformanceDensity(world, pipeline, density);
+        auto& replay = _densityReplay[density - BistroPlacement::Low];
+        replay.Start = CaptureScene(world, pipeline);
+        unsigned ticks = 0;
+        constexpr float step = 1.f / 60.f;
+        for (const size_t index : order)
+        {
+            const double preroll = std::max(0., _placementWindows[index].Range.Begin - 1. - _warmup);
+            const auto targetTick = static_cast<unsigned>(std::floor(preroll * 60.));
+            while (ticks < targetTick)
+            {
+                AnimateDoor(world.GetECS(), ++ticks * step);
+                _characters->Update(world, step, *_replayJobs);
+                _characters->AdvanceReplayAnimation(world, step);
+                _replayPhysics(step);
+            }
+            replay.Windows[index] = CaptureScene(world, pipeline);
+        }
+    }
+    _densityReplay.back().Start();
+}
+
+void BistroBenchmark::RestorePerformanceWindow()
+{
+    const auto& replay = _densityReplay[_trial.Settings.Density - BistroPlacement::Low];
+    if (_trial.Full) replay.Start();
+    else replay.Windows.at(_placementWindowIndex)();
 }
 
 void BistroBenchmark::CaptureWindows(World& world, BistroRenderPipeline& pipeline, const Windows& windows, PhysicsStates& snapshots)
@@ -1904,14 +2003,14 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
                     _journal.Config("PreliminaryWarmupSeconds", RunJournal::Number(SecondsSince(_started)));
                 if (_phaseStarted != Clock::time_point{})
                 {
-                    if ((_placementStage || _placementProfile == BistroPlacement::Quality) &&
+                    if ((_placementStage || !_manualPlacement) &&
                         Clock::now() >= _placementDeadline && status == "placement budget exhausted")
                         AdvancePlacementPhase();
                     else
                     {
                         ClosePlacementPhase();
                         const auto prefix = PlacementPhasePrefix(_placementStage);
-                        const auto budget = _placementProfile == BistroPlacement::Quality ? QualityPhaseBudget() + _stageCarry :
+                        const auto budget = !_manualPlacement ? PlacementPhaseBudget() + _stageCarry :
                             _placementStage ? _remoteModeBudget : _stageBaseSeconds;
                         _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(std::max(0., budget - _stageSpent)));
                         _placementSearch.EndPhase(_journal, prefix);
@@ -1966,7 +2065,9 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
             else if (outcome == Outcome::Cancelled) finalStatus = "cancelled";
             else if (winner)
             {
-                if (winner->Fps >= BistroPlacement::TargetFps[_placementProfile]) finalStatus = "target reached";
+                if (PerformanceSearch()) finalStatus = BistroPlacement::MeetsPerformance(winner->Fps, winner->P95)
+                    ? "target reached" : "reserve: Performance target not reached";
+                else if (winner->Fps >= BistroPlacement::TargetFps[_placementProfile]) finalStatus = "target reached";
                 else if (winner->Fps >= BistroPlacement::Threshold[_placementProfile]) finalStatus = "confirmed within tolerance";
                 else finalStatus = "reserve";
             }
@@ -2005,7 +2106,16 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
     AnimateDoor(ecs, 0);
     if (_initialScene)
     {
-        try { _initialScene(); }
+        try
+        {
+            if (_densityPrepared)
+            {
+                SetPerformanceDensity(world, pipeline, BistroPlacement::Off);
+                _densityPrepared = false;
+                _densityReplay = {};
+            }
+            _initialScene();
+        }
         catch (const std::exception& failure) { error = failure.what(); }
         _initialScene = {};
     }

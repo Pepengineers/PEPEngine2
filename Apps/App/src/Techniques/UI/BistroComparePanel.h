@@ -94,7 +94,7 @@ class BistroComparePanel
         Values IntegratedProcessors;
         double SaveSeconds = 0;
         std::optional<double> PresetSaveSeconds;
-        std::optional<double> SummaryFps, MinimumFps, TargetFps;
+        std::optional<double> SummaryFps, MinimumFps, TargetFps, MaximumP95;
         std::optional<double> BaseBudget, AddedRoutes, ReconstructionBudget, Budget, Elapsed;
         std::map<unsigned, Values> PlacementStages;
         std::vector<std::pair<std::string, std::string>> PlacementStageRows(const Values& fields, const char* mode) const;
@@ -114,7 +114,7 @@ class BistroComparePanel
         static std::vector<std::pair<std::string, std::string>> TransferTrialRows(const Values& fields);
         std::map<std::string, BistroBenchmarkData::TrialTiming> ReconstructionTimes;
         double Target() const { return TargetFps.value_or(0.); }
-        const char* TargetStatus(double fps, const Winner* winner) const;
+        const char* TargetStatus(FrameTiming timing, const Winner* winner) const;
         PlacementComparison ComparePlacement(const Winner& winner) const;
         std::vector<std::string> SearchPhaseDetails() const;
         Values FinalQueueSettings() const;

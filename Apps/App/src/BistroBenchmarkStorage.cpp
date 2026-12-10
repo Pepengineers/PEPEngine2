@@ -257,7 +257,7 @@ constexpr auto CatalogFields = R"sql(
     SELECT name,value FROM run_field WHERE run_id=? AND (
         name IN ('Mode','Profile','MapId','RouteId','RouteVersion','RouteSeconds','PaintingHoldSeconds',
             'MeasurementVersion','WarmupSeconds','RequestedOutput','Render.Display.OutputResolution','FinalStatus','StopReason','FailureReason',
-            'SelectedImage','RunId','RunDate','PrimaryAdapter','MeasuredPeer','FinalMask','MinimumFps') OR
+            'SelectedImage','RunId','RunDate','PrimaryAdapter','MeasuredPeer','FinalMask','MinimumFps','MaximumP95ms') OR
         name LIKE 'MaskBit%' OR ((name LIKE 'Native.%' OR name LIKE 'Upscaled.%') AND
             (name LIKE '%.FPS' OR name LIKE '%.Trial' OR name LIKE '%.PassId' OR name LIKE '%.Status' OR name LIKE '%.Output'))
     ) ORDER BY rowid
@@ -556,7 +556,8 @@ void LoadRunDetails(const std::filesystem::path& root, RunSummary& run)
             'Render.Upscaler.Provider','Render.Upscaler.Quality','Render.Upscaler.EffectiveProvider',
             'Render.Upscaler.EffectiveQuality','Render.Display.OutputResolution','Render.Display.InternalResolution',
             'ReconstructionApplied','ReconstructionFrameVerified','Status','FPS','P95ms','InternalScale','SdkCheckSeconds',
-            'WallSeconds','BudgetSource','LastPassId','PublicationError') OR name GLOB 'TransferBudget.*')
+            'WallSeconds','BudgetSource','LastPassId','PublicationError','CombinedFPS','CombinedP95ms','PerformanceConfirmation')
+            OR name GLOB 'TransferBudget.*' OR name GLOB 'CPU.*')
         ORDER BY trial_id,rowid
     )sql");
     trials.Bind(run.Id);

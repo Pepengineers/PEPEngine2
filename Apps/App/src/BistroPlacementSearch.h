@@ -118,6 +118,12 @@ inline constexpr auto LocalShadowQuality = size_t(TechniqueId::LocalShadows);
 
 enum Level { Off, Low, Medium, High, Epic };
 enum Profile { Performance, Quality };
+struct CpuDensity
+{
+    int People, Foxes, Physics;
+};
+inline constexpr CpuDensity Densities[]{{3, 1, 1}, {5, 2, 2}, {8, 4, 3}, {10, 5, 4}};
+inline constexpr bool MeetsPerformance(double fps, double p95) { return fps >= 60. && p95 > 0. && p95 <= 20.; }
 using Frequency = GDX12ReflectionSchedule::Frequency;
 inline constexpr double Threshold[]{60, 28};
 inline constexpr double TargetFps[]{60, 30};
@@ -165,6 +171,7 @@ const char* CandidateClassName(CandidateClass candidate);
 struct Config
 {
     int Provider = 0, Preset = 0;
+    Level Density = Epic;
     ImageMode Mode() const { return ReconstructionMode(Provider, Preset); }
     bool Upscaled() const { return Mode() == ImageMode::Upscaled; }
     std::array<Level, std::size(Techniques)> Levels{};
@@ -179,9 +186,9 @@ struct Config
 
     bool operator<(const Config& rhs) const
     {
-        return std::tie(Provider, Preset, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter,
+        return std::tie(Provider, Preset, Density, Levels, Owners, Sync, ProbeFrequency, ProbeCapture, ProbeDelivery, RemoteAOFilter,
                 LocalProjectedWind, SingleRemoteSunCascade) <
-            std::tie(rhs.Provider, rhs.Preset, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
+            std::tie(rhs.Provider, rhs.Preset, rhs.Density, rhs.Levels, rhs.Owners, rhs.Sync, rhs.ProbeFrequency,
                 rhs.ProbeCapture, rhs.ProbeDelivery, rhs.RemoteAOFilter, rhs.LocalProjectedWind, rhs.SingleRemoteSunCascade);
     }
     bool operator==(const Config& rhs) const
@@ -197,6 +204,10 @@ struct Result
     Config ConfirmationSettings;
     Size Output{}, Render{};
     double Fps = 0, P95 = 0, ThresholdFps = 0;
+    double CommonSeconds = 0, ExtraSeconds = 0, CpuMs = 0;
+    size_t CommonFrames = 0, ExtraFrames = 0, DynamicBodies = 0;
+    std::optional<double> ReflectionAgeMs;
+    int People = 0, Foxes = 0;
     std::optional<double> ShadowTexels;
     std::optional<double> OverTargetPct;
     std::array<double, 7> SectionShadowTexels{{-1, -1, -1, -1, -1, -1, -1}};
@@ -373,6 +384,9 @@ public:
     std::optional<Trial> NextPerformanceProbe(BistroBenchmarkData::RunJournal& journal);
     std::optional<Trial> NextQualityWarmup();
     void RecordQualityWarmup(const Trial& trial, std::optional<Size> render);
+    std::optional<Trial> NextPerformanceTrial(BistroBenchmarkData::RunJournal& journal, double remaining,
+        double probeCost, double recheckCost, double fullCost);
+    bool PerformanceChainStopped() const { return _performanceStopped[Upscaled()]; }
     std::optional<Trial> NextQualityTrial(BistroBenchmarkData::RunJournal& journal, double remaining,
         double probeCost, double recheckCost, double fullCost);
     size_t PlacementFinalistCount() const;
@@ -417,6 +431,40 @@ private:
         bool Seeded = false, Selected = false, Ranked = false, Finished = false;
         bool HadContender = false, AlternativeOpened = false;
     };
+    struct PerformancePhase
+    {
+        std::optional<Result> Anchor;
+        const Result* Control = nullptr;
+        std::vector<Config> Current, Alternative;
+        std::map<Config, Config> Controls;
+        std::vector<const Result*> Layouts, Finalists;
+        std::vector<size_t> Full;
+        const Result* ShortTransfer = nullptr;
+        double PlacementBudget = 0;
+        size_t SingleCount = 0;
+        bool Seeded = false, Combined = false, Ranked = false, Finalized = false, Finished = false;
+    };
+    PerformancePhase _performancePhase;
+    std::array<bool, 2> _performanceStopped{};
+    std::array<std::vector<Config>, 2> _performanceAlternatives;
+    std::array<std::vector<std::pair<Config, Config>>, 2> _performanceLosses;
+    std::array<std::optional<Result>, 2> _performanceSingle;
+    bool PerformancePasses(const Result& result) const;
+    bool PerformanceBetter(const Result& a, const Result& b, const char** criterion = nullptr) const;
+    const Result* PickPerformance(const std::vector<const Result*>& candidates, bool windows, bool fastest = false) const;
+    std::optional<Trial> PerformanceProbe(const Config& config, std::string source, const Result* parent = nullptr);
+    std::optional<Trial> PerformanceNative(const Result*& base);
+    std::optional<Trial> PerformanceImage(const Config& layout, const Result*& base, const Result* reference,
+        bool brief, bool compare, bool lower = false);
+    std::optional<Trial> PerformanceOptimize(const Result*& base, size_t width, bool brief = false);
+    std::optional<Trial> PerformanceReduce(const Result*& base, Level floor, size_t width);
+    void SeedPerformanceTransfers(const Config& settings, bool reconsider = false);
+    const Result* PerformanceControl(const Result& sample) const;
+    std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts);
+    bool ComparablePerformance(const Result& a, const Result& b, bool windows, bool extra = false) const;
+    bool SamePerformanceFreshness(const Config& a, const Config& b) const;
+    void RecordPerformance(const Trial& trial, const Result& result, BistroBenchmarkData::RunJournal& journal, TrialFailure rejection);
+    void EndPerformancePhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     std::deque<Config> _qualityWarmup;
     std::map<std::tuple<int, int, int>, Size> _qualityModes;
     std::array<std::map<std::pair<size_t, int>, double>, 2> _qualityGpu2Transfers;
@@ -590,7 +638,7 @@ private:
     static bool Dominates(const Result& a, const Result& b);
     const Result* Best(bool upscaled, bool remote) const;
 
-    void ReportResult(BistroBenchmarkData::RunJournal& journal, const std::string& prefix, const Result* r) const;
+    void ReportResult(BistroBenchmarkData::RunJournal& journal, const std::string& prefix, const Result* r, bool confirmed = true) const;
 
     SearchPhase _phase = SearchPhase::LocalNative;
     Profile _profile;

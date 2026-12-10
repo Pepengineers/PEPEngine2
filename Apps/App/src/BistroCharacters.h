@@ -21,10 +21,10 @@ namespace BistroCharacters
     inline DebugConsoleVariable<int> FoxCount(L"App.Fox.Count", 5,
         L"Initial single-file fox count; spawn positions repeat when crowded, 0 disables, applies on startup",
         EConsoleVariableFlags::ReadOnly | EConsoleVariableFlags::IniOnly, [](int value) { return value >= 0; });
-    inline DebugConsoleVariable<int> PresetNPCCount(L"App.NPC.PresetCount", -1,
+    inline AutoConsoleVariable<int> PresetNPCCount(L"App.NPC.PresetCount", -1,
         L"People count override, -1 inherits startup count. Restart Bistro to apply.",
         EConsoleVariableFlags::IniOnly, [](int value) { return value >= -1 && value <= 10; });
-    inline DebugConsoleVariable<int> PresetFoxCount(L"App.Fox.PresetCount", -1,
+    inline AutoConsoleVariable<int> PresetFoxCount(L"App.Fox.PresetCount", -1,
         L"Fox count override, -1 inherits startup count. Restart Bistro to apply.",
         EConsoleVariableFlags::IniOnly, [](int value) { return value >= -1 && value <= 5; });
     inline DebugConsoleVariable<int> NPCSkinningAdapter(L"Render.Skinning.NPC.Adapter", -1,
@@ -51,14 +51,14 @@ namespace BistroCharacters
         uint64_t SourceVertices = 0, Indices = 0, PosedVertices = 0;
     };
 
-    inline GeometryFootprint DescribeGeometry(bool load)
+    inline GeometryFootprint DescribeGeometry(bool load, bool fullPopulation = false)
     {
         auto& assets = Engine::Core::AssetManager::GetInstance();
         std::unordered_set<uint32_t> seen;
         GeometryFootprint result;
         for (const bool fox : {false, true})
         {
-            const auto count = GetCount(fox);
+            const auto count = fullPopulation ? (fox ? 5 : 10) : GetCount(fox);
             if (!count) continue;
             const auto path = AssetPath(fox);
             const auto* scene = load ? assets.LoadScene(path) : assets.Scenes().GetScene(assets.Scenes().FindHandle(path));
@@ -101,6 +101,36 @@ namespace BistroCharacters
         explicit Scene(unsigned seed = std::random_device{}()) : _seed(seed) {}
 
         unsigned Seed() const { return _seed; }
+
+        std::pair<int, int> Population() const
+        {
+            std::pair<int, int> counts{};
+            for (const auto& group : _groups)
+                (group.Fox ? counts.second : counts.first) += static_cast<int>(group.Count);
+            return counts;
+        }
+
+        void SetPopulation(World& world, int people, int foxes, JobSystem& jobs)
+        {
+            if (Population() == std::pair{people, foxes}) return;
+            auto& ecs = world.GetECS();
+            for (const auto entity : _entities) ecs.DestroyEntity(entity);
+            _entities.clear();
+            _groups.clear();
+            Spawn(ecs, people, false);
+            Spawn(ecs, foxes, true);
+            Update(world, 1.f / 60.f, jobs, nullptr, true);
+        }
+
+        void AdvanceReplayAnimation(World& world, double seconds)
+        {
+            auto& ecs = world.GetECS();
+            for (const auto entity : _entities)
+            {
+                auto& mesh = ecs.Get<SkeletalMeshRenderComponent>(entity);
+                mesh.SetTimeSeconds(mesh.GetTimeSeconds() + seconds);
+            }
+        }
 
         std::function<void()> CaptureReplayState(World& world)
         {

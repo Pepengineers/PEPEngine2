@@ -7,7 +7,7 @@
 std::string BistroBenchmark::RequestedWindowKey(const Window& window) const
 {
     std::ostringstream key;
-    if (_placementProfile == BistroPlacement::Performance) key << "startup-scene ";
+    if (PerformanceSearch()) key << "density-replay-v1 ";
     key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ';
     _trial.Settings.WriteCacheKey(key);
     return key.str();
@@ -251,10 +251,11 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
     auto& t = _trialMeasurements;
     t.Frames += w.Frames;
     t.Seconds += w.Seconds;
-    if (!_trial.Full && !_manualPlacement && (_multiGPU || _placementProfile == BistroPlacement::Quality) &&
-        w.Frames && w.Seconds > 0)
+    if (!_trial.Full && !_manualPlacement && w.Frames && w.Seconds > 0)
     {
         const bool extra = _window.Role == WindowRole::ThresholdRecheck;
+        (extra ? _trialResult.ExtraSeconds : _trialResult.CommonSeconds) += w.Seconds;
+        (extra ? _trialResult.ExtraFrames : _trialResult.CommonFrames) += w.Frames;
         auto& windows = extra ? _trialResult.ExtraWindowFrameMs : _trialResult.CommonWindowFrameMs;
         auto& intervals = extra ? _trialResult.ExtraIntervals : _trialResult.CommonIntervals;
         auto& evidence = extra ? _trialResult.ExtraEvidence : _trialResult.CommonEvidence;

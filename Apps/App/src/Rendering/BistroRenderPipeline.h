@@ -130,6 +130,7 @@ class BistroRenderPipeline final : public IRenderPipeline
 		_lighting->RetireLocalShadows();
 	}
 	std::function<void()> CaptureBenchmarkPhysics(World&);
+    BistroWaves::Controller& BenchmarkWaves() { return *_waves; }
 	std::vector<std::pair<std::string, std::string>> BenchmarkAdapters() const;
 	const auto& BenchmarkSubmissions() const { return *_executor->Submissions(); }
 	auto& BenchmarkSubmissions() { return *_executor->Submissions(); }

@@ -211,14 +211,14 @@ constexpr Bytes Uncovered(Bytes predicted, Bytes alreadyLive)
 static_assert(Uncovered(480 * MiB, 256 * MiB) == 224 * MiB);
 static_assert(Uncovered(480 * MiB, 512 * MiB) == 0);
 
-inline Estimate Capacity(GDX12Device& device, Bytes required)
+inline Estimate Capacity(GDX12Device& device, Bytes required, bool dxgiBudgetOnly = false)
 {
     DXGI_QUERY_VIDEO_MEMORY_INFO info{};
     auto* adapter = device.GetAdapter();
     if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
         return {required, 0, false};
     Bytes budget = info.Budget;
-    if (!Uma(device))
+    if (!dxgiBudgetOnly && !Uma(device))
     {
         const auto dedicated = device.GetDeviceFeatures().DedicatedVideoMemory;
         if (dedicated) budget = (std::min)(budget, Bytes(dedicated));
@@ -790,8 +790,9 @@ inline Bytes AdditionalBytes(const Footprint& requested, const Footprint& reside
     return (std::max)(additional, Add(frameTechniquesLive ? additional : earlyAdditional, transient));
 }
 
-inline Estimate Check(GDX12Device& device, const Footprint& requested, const Footprint& resident)
+inline Estimate Check(GDX12Device& device, const Footprint& requested, const Footprint& resident,
+    bool dxgiBudgetOnly = false)
 {
-    return Detail::Capacity(device, AdditionalBytes(requested, resident));
+    return Detail::Capacity(device, AdditionalBytes(requested, resident), dxgiBudgetOnly);
 }
 }

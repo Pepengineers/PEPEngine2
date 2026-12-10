@@ -685,6 +685,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             else if (name == "WinningTrial") group.Winner = value;
         }
         else if (key == "MinimumFps") run.MinimumFps = Number(value);
+        else if (key == "MaximumP95ms") run.MaximumP95 = Number(value);
         else if (key == "TargetFps") run.TargetFps = Number(value);
         else if (key == "RouteId") run.RouteId = value;
         else if (key == "FinalStatus") run.FinalStatus = value;
@@ -723,7 +724,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             }
             else if (dot != key.npos && key.compare(dot, key.npos, ".Effective") == 0)
                 placement.GpuSettings[ReportSettingName(key.substr(0, dot))] = value;
-            else if (key.find('.') == key.npos) placement.Fields[key] = value;
+            else if (key.find('.') == key.npos || key.rfind("CPU.", 0) == 0) placement.Fields[key] = value;
         }
         else ReadSetting(run.Settings, key, value);
     }
@@ -2082,6 +2083,10 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
         {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
         {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
     };
+    for (const auto& [key, label] : {std::pair{"CPU.People", "People"}, {"CPU.Foxes", "Foxes"},
+        {"CPU.PhysicsCategory", "Physics category"}, {"CPU.DynamicBodies", "Dynamic props"}})
+        if (!Value(Single.Fields, key).empty() || !Value(Multi.Fields, key).empty())
+            rows.push_back({label, Value(Single.Fields, key), Value(Multi.Fields, key)});
     if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
     {
         char label[64];
@@ -2152,8 +2157,33 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
             text += " / " + size + " output";
         return text;
     };
+    add("Previous leader", value("Anchor.Trial").empty() ? std::string{} : summary("Anchor"));
     add("Stage leader", summary("Leader"));
-    add("Best measured transfer", summary("BestTransfer"));
+    add("Best measured transfer", value("BestMeasuredTransfer.Trial").empty() ? std::string{} : summary("BestMeasuredTransfer"));
+    add(Profile == "Performance" ? "Best confirmed transfer" : "Best measured transfer", summary("BestTransfer"));
+    if (const auto gain = Number(value("EqualQualityGainPct")))
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%+.2f%%", *gain);
+        add("FPS gain at equal quality", std::string(text) + " / " + value("EqualQualityScope"));
+    }
+    if (const auto change = Number(value("FinalFpsChangePct")))
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%+.2f%%", *change);
+        add("Final leader FPS change", text);
+    }
+    add("Quality change", value("QualityChange"));
+    const auto& people = value("Leader.CPU.People");
+    if (!people.empty())
+        add("CPU workload", people + " people / " + value("Leader.CPU.Foxes") + " foxes / " +
+            value("Leader.CPU.DynamicBodies") + " dynamic props");
+    if (const auto seconds = Number(value("BudgetSeconds")))
+    {
+        char text[80];
+        std::snprintf(text, sizeof(text), "%.1f s used of %.1f s", Number(value("SpentSeconds")).value_or(0.), *seconds);
+        add("Stage time", text);
+    }
     if (const auto gain = Number(value("BestTransfer.FpsGainPct")))
     {
         char text[32];
@@ -2259,10 +2289,12 @@ BistroComparePanel::FrameTiming BistroComparePanel::SummaryTiming(const Winner* 
     return selection.Timing;
 }
 
-const char* BistroComparePanel::Run::TargetStatus(double fps, const Winner* winner) const
+const char* BistroComparePanel::Run::TargetStatus(FrameTiming timing, const Winner* winner) const
 {
-    if (fps >= Target()) return "Met";
-    const bool within = MinimumFps ? fps >= *MinimumFps :
+    if (MaximumP95)
+        return timing.Fps >= Target() && timing.P95 > 0 && timing.P95 <= *MaximumP95 ? "Met" : "Below target";
+    if (timing.Fps >= Target()) return "Met";
+    const bool within = MinimumFps ? timing.Fps >= *MinimumFps :
         winner && Value(winner->Fields, "Status") == "confirmed within tolerance";
     return within ? "Within tolerance" : "Below target";
 }
@@ -2632,7 +2664,11 @@ void BistroComparePanel::DrawRun(int index, PresetSelection& pendingPreset)
         const auto timing = SummaryTiming(winner, selection);
         if (timing.Fps > 0 || timing.P95 > 0) DrawRouteMetrics(timing, _headingFont);
         if (target > 0 && timing.Fps > 0)
-            ImGui::Text("Target   %.0f FPS   /   %s", target, run.TargetStatus(timing.Fps, winner));
+        {
+            if (run.MaximumP95)
+                ImGui::Text("Target   %.0f FPS / p95 <= %.0f ms   /   %s", target, *run.MaximumP95, run.TargetStatus(timing, winner));
+            else ImGui::Text("Target   %.0f FPS   /   %s", target, run.TargetStatus(timing, winner));
+        }
     }
     if (hasTrace || (placement && (!placement->Placements[0].Fields.empty() || !placement->Placements[1].Fields.empty())))
     {
@@ -2822,7 +2858,7 @@ void BistroComparePanel::DrawRunList()
             ImGui::TableNextColumn();
             if (run.SummaryFps && (run.FinalStatus.empty() || run.FinalStatus == "completed" ||
                 run.FinalStatus == "target reached" || run.FinalStatus == "confirmed within tolerance" ||
-                run.FinalStatus == "reserve"))
+                run.FinalStatus.rfind("reserve", 0) == 0))
                 ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%.1f", *run.SummaryFps);
             ImGui::PopID();
         }

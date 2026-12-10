@@ -92,6 +92,11 @@ PhysicsBodyHandle PhysicsModule::CreateBody(World& world, const PhysicsBodyDesc&
     return physics ? physics->CreateBody(desc) : PhysicsBodyHandle{};
 }
 
+void PhysicsModule::SetBodyDynamic(World& world, PhysicsBodyHandle handle, bool dynamic, const Vector3& authoredPosition)
+{
+    if (auto* physics = GetPhysics(world)) physics->SetBodyDynamic(handle, dynamic, authoredPosition);
+}
+
 void PhysicsModule::DestroyBody(World& world, PhysicsBodyHandle handle)
 {
     if (auto* physics = GetPhysics(world); physics && handle.IsValid()) physics->DestroyBody(handle);
@@ -144,6 +149,7 @@ void PhysicsModule::TryCreateBody(World& world, Entity entity)
     desc.Scale = transform.Scale;
     desc.MotionType = rigidBody.MotionType;
     desc.ContinuousCollision = rigidBody.ContinuousCollision;
+    desc.AllowDynamic = rigidBody.AllowDynamic;
 
     rigidBody.Body = CreateBody(world, desc);
 

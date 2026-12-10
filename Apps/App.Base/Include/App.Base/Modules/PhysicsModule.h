@@ -39,6 +39,7 @@ public:
     bool RayCastStatic(World& world, const DirectX::SimpleMath::Vector3& origin, const DirectX::SimpleMath::Vector3& displacement, PhysicsRayHit& hit) const;
 
     PhysicsBodyHandle CreateBody(World& world, const PhysicsBodyDesc& desc);
+    void SetBodyDynamic(World& world, PhysicsBodyHandle handle, bool dynamic, const DirectX::SimpleMath::Vector3& authoredPosition);
     void DestroyBody(World& world, PhysicsBodyHandle handle);
     bool AddBodyVelocityImpulse(World& world, PhysicsBodyHandle handle, const DirectX::SimpleMath::Vector3& deltaVelocity, float maxSpeed);
     bool TryGetBodyVelocity(World& world, PhysicsBodyHandle handle, DirectX::SimpleMath::Vector3& velocity, bool& active) const;

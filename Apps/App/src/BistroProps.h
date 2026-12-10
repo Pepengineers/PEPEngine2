@@ -457,7 +457,8 @@ inline void CreateBistroPropEntities(World& world, const std::string& sceneName,
         }
         auto& body = entity.AddComponent<RigidBodyComponent>();
         body.MotionType = motion;
-        body.ContinuousCollision = motion == PhysicsMotionType::Dynamic;
+        body.AllowDynamic = categorized && partition.Interior && BistroPropDynamic(ClassifyBistroProp(name), 4);
+        body.ContinuousCollision = motion == PhysicsMotionType::Dynamic || body.AllowDynamic;
         try { entity.AddComponent<ColliderComponent>(shape); }
         catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
         if (waves && motion == PhysicsMotionType::Dynamic)
