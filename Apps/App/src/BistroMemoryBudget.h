@@ -739,22 +739,33 @@ inline std::string CheckWorkingMemory(GDX12Device& device, const Footprint& requ
     return {};
 }
 
+inline Bytes AllocationGrowth(const Footprint::Allocation& next, const Footprint::Allocation& old, bool retired = false)
+{
+    if (next.Size == Unknown) return Unknown;
+    const Bytes reusable = retired || next.Shape == old.Shape ? old.Size : old.RetiresBeforeReplacement;
+    return Detail::Uncovered(next.Size, reusable == Unknown ? 0 : reusable);
+}
+
+inline Bytes AdditionalShadowBytes(const Footprint& requested, const Footprint& resident)
+{
+    Bytes additional = 0;
+    for (const auto resource : {Resource::Sun, Resource::LocalShadows, Resource::ShadowBaseline,
+        Resource::SunVertices, Resource::LocalShadowVertices})
+        additional = Add(additional, AllocationGrowth(requested.Allocations[size_t(resource)],
+            resident.Allocations[size_t(resource)]));
+    return additional;
+}
+
 inline Bytes AdditionalBytes(const Footprint& requested, const Footprint& resident)
 {
     Bytes additional = 0, earlyAdditional = 0;
-    const auto growth = [](const Footprint::Allocation& next, const Footprint::Allocation& old, bool retired = false)
-    {
-        if (next.Size == Unknown) return Unknown;
-        const Bytes reusable = retired || next.Shape == old.Shape ? old.Size : old.RetiresBeforeReplacement;
-        return Detail::Uncovered(next.Size, reusable == Unknown ? 0 : reusable);
-    };
     for (size_t i = 0; i < requested.Allocations.size(); ++i)
     {
         const auto& next = requested.Allocations[i];
         const auto& old = resident.Allocations[i];
         // Grass buffers retain their capacity on shrink and allocate a replacement on growth.
         const bool grassGrows = i >= size_t(Resource::GrassRoots) && i <= size_t(Resource::GrassIndices) && next.Size > old.Size;
-        const Bytes bytes = grassGrows ? next.Size : growth(next, old);
+        const Bytes bytes = grassGrows ? next.Size : AllocationGrowth(next, old);
         additional = Add(additional, bytes);
         if (i <= size_t(Resource::PrepassNormals)) earlyAdditional = Add(earlyAdditional, bytes);
     }
@@ -766,11 +777,11 @@ inline Bytes AdditionalBytes(const Footprint& requested, const Footprint& reside
         // The reflection pass flushes and clears the old captures before rebuilding a changed topology.
         const bool clearsCaptures = requested.Probes.size() != resident.Probes.size();
         for (auto part : {&Footprint::Probe::Raw, &Footprint::Probe::BakedColor, &Footprint::Probe::BakedDepth})
-            additional = Add(additional, growth(next.*part, old.*part, clearsCaptures));
-        additional = Add(additional, growth(next.Transfer, old.Transfer));
+            additional = Add(additional, AllocationGrowth(next.*part, old.*part, clearsCaptures));
+        additional = Add(additional, AllocationGrowth(next.Transfer, old.Transfer));
     }
     for (size_t i = 0; i < requested.Canvases.size(); ++i)
-        additional = Add(additional, growth(requested.Canvases[i], resident.Canvases[i]));
+        additional = Add(additional, AllocationGrowth(requested.Canvases[i], resident.Canvases[i]));
     const auto changed = [&](Resource resource)
     {
         const auto i = size_t(resource);

@@ -858,7 +858,7 @@ class BistroApplication final : public App
 		    settings.Int(L"Render.Upscaler.Quality")))
 			return "TAA upscaling is unavailable in automatic Bistro search";
 		const auto admission = PredictSdkGrid(_memoryOutput, settings);
-		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid, true);
+		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid, true, !_benchmark.PerformanceSearch());
 		if (reason.empty())
 			Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = admission;
 		return reason;
@@ -951,7 +951,7 @@ class BistroApplication final : public App
 	}
 
 	std::string CheckMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {},
-	                        bool reportAdmission = false)
+	                        bool reportAdmission = false, bool shadowBudgetOnly = false)
 	{
 		if (!size.first || !size.second) return {};
 		if (const auto error = ReplicaPlacementError(patch); !error.empty()) return error;
@@ -988,15 +988,20 @@ class BistroApplication final : public App
 		const auto shared = WaterSharedResident(*console, patch);
 		if (const auto reason = BistroMemory::CheckWorkingMemory(*device, required, resident, shared, true); !reason.empty())
 			return reason;
-		const auto admission = BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
+		const auto admission = shadowBudgetOnly
+		    ? BistroMemory::Detail::Capacity(*device, BistroMemory::AdditionalShadowBytes(required, resident))
+		    : BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
 		if (reportAdmission && admission.Known && admission.Required != BistroMemory::Unknown)
-			Log::Info("Memory", device->GetDeviceFeatures().Name, " quality probe: additional ", admission.Required,
+			Log::Info("Memory", device->GetDeviceFeatures().Name,
+				shadowBudgetOnly ? " Quality probe: additional shadow memory " : " placement probe: additional ",
+				admission.Required,
 				" bytes, available ", admission.Available, " bytes");
 		if (!admission.Fits()) return device->GetDeviceFeatures().Name + " " + admission.Reason();
-		return CheckPeerMemory(size, patch, internal);
+		return CheckPeerMemory(size, patch, internal, shadowBudgetOnly);
 	}
 
-	std::string CheckPeerMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch, BistroMemory::Size internal = {})
+	std::string CheckPeerMemory(BistroPlacement::Size size, const ConsoleVariablePatch& patch,
+	    BistroMemory::Size internal = {}, bool shadowBudgetOnly = false)
 	{
 		if (_peerReplicaStatus.empty()) return {};
 		const auto console = Locator.GetModule<ConsoleModule>();
@@ -1024,7 +1029,9 @@ class BistroApplication final : public App
 			ObserveWaterRing(resident, shared);
 			if (const auto reason = BistroMemory::CheckWorkingMemory(peer, demand, resident, shared, false); !reason.empty())
 				return submit.AdapterLabel(id) + " " + reason;
-			const auto check = BistroMemory::Check(peer, demand, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
+			const auto check = shadowBudgetOnly
+			    ? BistroMemory::Detail::Capacity(peer, BistroMemory::AdditionalShadowBytes(demand, resident))
+			    : BistroMemory::Check(peer, demand, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
 			if (!check.Fits()) return submit.AdapterLabel(id) + " " + check.Reason();
 		}
 		return {};
