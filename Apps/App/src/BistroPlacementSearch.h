@@ -455,7 +455,7 @@ private:
         Size Render;
     };
     std::array<std::vector<PerformanceLoss>, 2> _performanceLosses;
-    std::set<size_t> _performanceEligibleFull;
+    std::set<size_t> _performanceEligibleWins;
     std::array<std::optional<Result>, 2> _performanceSingle;
     bool PerformancePasses(const Result& result) const;
     bool PerformanceBetter(const Result& a, const Result& b, const char** criterion = nullptr) const;
@@ -470,17 +470,21 @@ private:
     const Result* PerformanceControl(const Result& sample) const;
     std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr);
     double PerformanceTransferCost(const Config& config) const;
+    static bool BeatsPerformanceMargin(double fps, double reference) { return fps > reference + reference / 50.; }
+    static bool LosesPerformanceMargin(double fps, double reference) { return fps < reference - reference / 50.; }
     struct PerformanceWindowPair
     {
         const Result& Candidate;
         const Result& Control;
         bool Supplemental;
+        bool Wins() const { return BeatsPerformanceMargin(Candidate.Fps, Control.Fps); }
+        bool Loses() const { return LosesPerformanceMargin(Candidate.Fps, Control.Fps); }
         double Gain() const { return Candidate.Fps / Control.Fps - 1.; }
     };
     std::optional<PerformanceWindowPair> MatchPerformanceWindows(const Result& candidate, const Result& control,
         bool equalWorkload) const;
     const Result* BestPerformanceTransfer(bool anchorOnly = false) const;
-    bool EligiblePerformanceFinal(const Result& result, const Result* anchor) const;
+    bool EligiblePerformanceWin(const Result& result, const Result* anchor) const;
     const Result* PerformanceWinner(std::optional<bool> upscaled = {}) const;
     bool ComparablePerformance(const Result& a, const Result& b, bool windows, bool extra = false) const;
     bool SamePerformanceFreshness(const Config& a, const Config& b) const;
