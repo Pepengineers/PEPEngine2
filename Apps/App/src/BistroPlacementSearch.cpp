@@ -2952,21 +2952,11 @@ std::vector<std::pair<Size, Config>> Search::QualityImageModes(const Config& lay
 
 std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe)
 {
-    auto layout = native.Settings;
-    const auto* single = RemotePhase() ? BestReference(true) : nullptr;
-    if (single)
-    {
-        for (size_t i = 0; i < layout.Levels.size(); ++i)
-            if (single->Activity[i]) layout.Levels[i] = std::max(layout.Levels[i], single->Settings.Levels[i]);
-        if (single->Activity[ProbeQuality])
-            layout.ProbeFrequency = std::max(layout.ProbeFrequency, single->Settings.ProbeFrequency);
-    }
-    for (const auto& [render, config] : QualityImageModes(layout, ImageMode::Upscaled))
+    for (const auto& [render, config] : QualityImageModes(native.Settings, ImageMode::Upscaled))
     {
         if (canProbe)
             if (auto trial = QualityProbe(config, "measure Upscaled with Native layout and technique levels", &native)) return trial;
-        if (const auto* sample = QualityShort(config);
-            sample && QualityPreserves(*sample, native) && (!single || QualityPreserves(*sample, *single)))
+        if (const auto* sample = QualityShort(config); sample && QualityPreserves(*sample, native))
         {
             if (!base || Better(WithExtraWindows(*sample), WithExtraWindows(*base), false, true)) base = sample;
             if (QualityPasses(*sample))
@@ -3443,6 +3433,7 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
     state.RefiningBranch.reset();
     const bool canProbe = remaining >= fullCost + probeCost;
     const auto* native = ModeLeader(false);
+    const auto* single = RemotePhase() ? BestReference(Upscaled()) : nullptr;
     const bool preserveNativeMaximum = Upscaled() && !RemotePhase() && QualityMaximum(*native);
     const auto probeSlots = [&](double reserved) {
         return unsigned(std::clamp(std::floor((remaining - fullCost - reserved) / probeCost), 0., 3.));
@@ -3581,7 +3572,24 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
         for (size_t i = 0; i < state.Branches.size(); ++i)
         {
             const size_t branch = state.Branch++ % state.Branches.size();
-            if (auto trial = QualityRefine(state.Branches[branch], probeSlots(0.), false))
+            auto& refinement = state.Branches[branch];
+            const auto slots = probeSlots(0.);
+            if (Upscaled() && single && refinement.Base && slots && !QualityPreserves(*refinement.Base, *single))
+            {
+                // Find a viable placement before spending memory on the Single GPU quality floor.
+                auto config = refinement.Base->Settings;
+                for (size_t effect = 0; effect < config.Levels.size(); ++effect)
+                    if (single->Activity[effect])
+                        config.Levels[effect] = std::max(config.Levels[effect], single->Settings.Levels[effect]);
+                if (single->Activity[ProbeQuality])
+                    config.ProbeFrequency = std::max(config.ProbeFrequency, single->Settings.ProbeFrequency);
+                if (auto trial = QualityProbe(config, "measure placement at Single GPU technique levels", refinement.Base))
+                {
+                    state.RefiningBranch = branch;
+                    return trial;
+                }
+            }
+            if (auto trial = QualityRefine(refinement, slots, false))
             {
                 state.RefiningBranch = branch;
                 return trial;
@@ -3602,6 +3610,13 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
     routes.erase(std::remove_if(routes.begin(), routes.end(), [&](const Result* sample) {
         return FullRouteCovered(*sample) || (Upscaled() && !QualityPreserves(*sample, *native));
     }), routes.end());
+    if (single)
+    {
+        const auto firstBelowFloor = std::stable_partition(routes.begin(), routes.end(),
+            [&](const Result* sample) { return QualityPreserves(*sample, *single); });
+        if (firstBelowFloor != routes.begin() || !state.Full.empty())
+            routes.erase(firstBelowFloor, routes.end());
+    }
     if (const auto* best = BestQualityProbe(routes, !RemotePhase()))
     {
         if (!RemotePhase() && canRecheck)
@@ -3618,7 +3633,8 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
         }
         return Confirm(WithExtraWindows(*best));
     }
-    if (!state.ReportOnly || FullRouteCovered(*state.ReportOnly)) return {};
+    if (!state.ReportOnly || FullRouteCovered(*state.ReportOnly) ||
+        (single && !state.Full.empty() && !QualityPreserves(*state.ReportOnly, *single))) return {};
     auto trial = Confirm(WithExtraWindows(*state.ReportOnly));
     trial.Source = "confirm best non-qualifying Multi-GPU placement for report";
     return trial;
