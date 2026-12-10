@@ -3289,15 +3289,18 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
         return (gain(a, current(a)) < 0) < (gain(b, current(b)) < 0);
     });
     std::set<Config> seen, alternatives;
-    const auto schedule = [&](Config config) {
-        config.Sync.assign(config.Sync.size(), -1);
-        config.ProbeDelivery = 0;
+    const auto schedule = [&](Config config, bool inheritSync = false) {
+        if (!inheritSync)
+        {
+            config.Sync.assign(config.Sync.size(), -1);
+            config.ProbeDelivery = 0;
+        }
         config = Canonical(std::move(config));
         if (config.Levels != base.Levels || config.Owners == base.Owners || !UsesStagePeer(config) ||
             !seen.insert(config).second) return;
         const auto add = [&](Config candidate) {
             for (size_t role = 0; role < base.Owners.size(); ++role)
-                if (candidate.Owners[role] >= 0 && candidate.Owners[role] != base.Owners[role] &&
+                if (!inheritSync && candidate.Owners[role] >= 0 && candidate.Owners[role] != base.Owners[role] &&
                     !candidate.SingleRemoteSunCascade && gain(role, candidate.Sync[role]) < -.04) return;
             auto control = base;
             const auto owner = candidate.Owners[Post];
@@ -3330,6 +3333,7 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
             else if (alternatives.insert(candidate).second) _quality.Alternative.push_back(std::move(candidate));
         };
         add(config);
+        if (inheritSync) return;
         const auto addAlternatives = [&](const Config& layout) {
             for (size_t i = 0; i < layout.Owners.size(); ++i)
             {
@@ -3361,6 +3365,23 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
             addAlternatives(inherited);
         }
     };
+    if (RemoteUpscaled() && _quality.Incumbent && UsesStagePeer(base))
+    {
+        const auto& upscaled = _quality.Incumbent->Settings;
+        auto combined = base;
+        for (size_t role = 0; role < base.Owners.size(); ++role)
+        {
+            if (base.Owners[role] >= 0 || upscaled.Owners[role] < 0) continue;
+            combined.Owners[role] = upscaled.Owners[role];
+            combined.Sync[role] = upscaled.Sync[role];
+            if (role == AO) combined.RemoteAOFilter = upscaled.RemoteAOFilter;
+            if (role == SunShadow) combined.SingleRemoteSunCascade = upscaled.SingleRemoteSunCascade;
+        }
+        if (std::none_of(base.Owners.begin() + FirstProbe, base.Owners.begin() + _firstLocalShadow,
+            [](int owner) { return owner >= 0; }))
+            combined.ProbeDelivery = upscaled.ProbeDelivery;
+        schedule(std::move(combined), true);
+    }
     for (const auto role : roles)
     {
         if (base.Owners[role] == _stagePeer) continue;
