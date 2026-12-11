@@ -121,12 +121,16 @@ Schedule Compile(const Graph& g, bool singleDirect) {
             }
             // Imported texture states can be illegal on their first COMPUTE/COPY
             // user. A DIRECT release packet owns that transition and publishes a token.
-            if(!Legal(p.Target,state)) {
+            const bool copyTexture = queue == Queue::Copy && !r.Decays;
+            if(!Legal(p.Target,state) || (copyTexture && state != 0)) {
                 Packet release{Invalid,{}, {},{{a.Resource,state,0,false}}, {},1,false,Queue::Direct,
                                op.Name + " / queue handoff"};
                 Depend(release,prev);
                 const Id token=Id(out.Packets.size()); out.Packets.push_back(std::move(release)); Depend(p,token); state=0;
             }
+            // COPY promotes textures from COMMON and decays them at ExecuteCommandLists boundaries.
+            // Keep the declared access in the packet, but plan barriers and submission splits as COMMON.
+            if (copyTexture) a.Required = 0;
             const bool orderWrites = lastWrite[a.Resource] || a.Usage != Mode::Read;
             const bool useUavBarrier = r.Unordered && a.Required == UnorderedAccess;
             if (prev != Invalid && out.Packets[prev].Target == queue) {
@@ -154,11 +158,6 @@ Schedule Compile(const Graph& g, bool singleDirect) {
         remap[next]=Id(out.Packets.size()); out.Packets.push_back(std::move(p));
         for(auto a:op.Accesses) {
             last[a.Resource]=remap[next];
-            // COPY texture accesses also decay. Release explicitly for ordinary
-            // textures so subsequent queues always observe a known COMMON boundary.
-            if(queue==Queue::Copy && !g.Resources[a.Resource].Decays && g.Resources[a.Resource].Memory==Heap::Default && states[a.Resource]!=0) {
-                out.Packets.back().After.push_back({a.Resource,states[a.Resource],0,false}); states[a.Resource]=0;
-            }
             if(g.Resources[a.Resource].Decays) states[a.Resource]=0;
         }
     }
