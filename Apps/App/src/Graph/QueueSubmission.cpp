@@ -613,8 +613,8 @@ const QueueSubmission::Timeline& QueueSubmission::Resolve(CompletionToken token)
     return t;
 }
 ID3D12Fence* QueueSubmission::CompletionFence(CompletionToken token) const {
-    const auto& timeline=Resolve(token);
-    return (timeline.Shared ? timeline.Shared : timeline.Queue->GetFence()).Get();
+    // RDP disconnect can invalidate cross-adapter fences while the owning queue remains healthy.
+    return Resolve(token).Queue->GetFence().Get();
 }
 void QueueSubmission::NotifyOnCompletion(CompletionToken token, HANDLE event) const {
     if(!event) throw std::invalid_argument("missing completion event");
