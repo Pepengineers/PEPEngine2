@@ -326,7 +326,8 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         if (!first)
             pipeline.RetireBenchmarkSunAtlases(_placementSearch.QualityValue(BistroPlacement::SunShadowQuality,
                 _trial.Settings.Levels[BistroPlacement::SunShadowQuality]), _trial.Settings.Owners[BistroPlacement::SunShadow],
-                _trial.Settings.Sync[BistroPlacement::SunShadow] == int(ShadowCrossSync::Latest));
+                _trial.Settings.Sync[BistroPlacement::SunShadow] == int(ShadowCrossSync::Latest),
+                _placementProfile == BistroPlacement::Quality && _placementPhase == SearchPhase::RemoteUpscaled);
         if (_trial.Comparison)
         {
             TrialField("ReconstructionComparison", std::to_string(_trial.Comparison));

@@ -69,7 +69,7 @@ class SceneLighting
 	}
 	const auto& BenchmarkProbeFrame() const { return _reflections->Frame(); }
 	void ResetBenchmarkProbeCaptures() { _reflections->Reset(); }
-	bool RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution, Id owner, bool latest);
+	bool RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution, Id owner, bool latest, bool retireOnGrowth);
 	void DrainLightGrid();
 	void AppendGpuLightGrid(Graph&, std::vector<ID3D12Resource*>&);
 	void SubmitLightGrid(const Schedule&, std::vector<PacketWait>&);

@@ -330,7 +330,7 @@ LocalShadowTileCopy& SceneLighting::MainShadowTileCopy()
 	return *_localShadowTileCopy;
 }
 
-bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution, Id owner, bool latest)
+bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedResolution, Id owner, bool latest, bool retireOnGrowth)
 {
 	if (SunShadowNearCount.GetValue() >= _resources.ShadowSettings.CascadeCount) owner = 0;
 	const auto staleLane = [&](const auto& entry) {
@@ -341,8 +341,9 @@ bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedR
 	const auto stalePublication = [&](const std::shared_ptr<ShadowPublication>& p) {
 		return p && p->Sun && (!latest || p->Owner != owner || p->SunResolution != requestedResolution);
 	};
-	const auto largeAtlas = [&](SceneSunShadows::Slot& slot) {
-		return slot.Atlas.IsInitialized() && slot.Resolution > requestedResolution;
+	const auto staleAtlas = [&](SceneSunShadows::Slot& slot) {
+		return slot.Atlas.IsInitialized() && slot.Resolution &&
+		    (slot.Resolution > requestedResolution || (retireOnGrowth && slot.Resolution < requestedResolution));
 	};
 	const bool stale = std::any_of(_frames.begin(), _frames.end(), [&](const Frame& frame) {
 		return std::any_of(frame.ShadowOwners.begin(), frame.ShadowOwners.end(), [&](const auto& entry) {
@@ -350,7 +351,7 @@ bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedR
 			    entry.second->Publications.end(), stalePublication));
 		}) || std::any_of(frame.ShadowReads.begin(), frame.ShadowReads.end(), stalePublication);
 	}) || std::any_of(_latestSunShadows.begin(), _latestSunShadows.end(), stalePublication);
-	if (!stale && std::none_of(_sunShadows->_slots.begin(), _sunShadows->_slots.end(), largeAtlas)) return false;
+	if (!stale && std::none_of(_sunShadows->_slots.begin(), _sunShadows->_slots.end(), staleAtlas)) return false;
 
 	// A Latest producer may still be running after the primary frame completed.
 	primary.Submissions()->Drain();
@@ -379,7 +380,7 @@ bool SceneLighting::RetireBenchmarkSunAtlases(Executor& primary, UINT requestedR
 		auto& slot = _sunShadows->_slots[i];
 		// A rejected candidate resumes the old owner and regenerates its far cascades on the next frame.
 		slot.Rendered = false;
-		if (largeAtlas(slot)) _sunShadows->PrepareAtlas(slot, 0);
+		if (staleAtlas(slot)) _sunShadows->PrepareAtlas(slot, 0);
 	}
 	return true;
 }
