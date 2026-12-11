@@ -633,9 +633,11 @@ void SceneTransparency::AppendRemote(SceneGeometry& geometry, UINT slot, Frame& 
 	auto* pipeline = r.Compose._compositionPSO.Get();
 	const auto accumSrv = accum->GetSRV()->GPUHandle, revealSrv = reveal->GetSRV()->GPUHandle;
 	const auto target = output->GetRTV()->CPUHandle;
+	auto* layerResource = native(output);
 	std::vector<Access> composition{{id(native(accum)), Mode::Read, read}, {id(native(reveal)), Mode::Read, read},
-		{id(native(output)), Mode::Write, D3D12_RESOURCE_STATE_RENDER_TARGET}};
+		{id(layerResource), Mode::Write, D3D12_RESOURCE_STATE_RENDER_TARGET}};
 	r.OwnerResolve = work.Add(plan, "WBOIT owner premultiplied RGB and transmittance resolve", std::move(composition), [=](auto* cmd){
+		cmd->DiscardResource(layerResource, nullptr);
 		cmd->SetDescriptorHeaps(1, &mesh.Heap);
 		cmd->SetGraphicsRootSignature(root->GetRootSignature().Get());
 		cmd->SetPipelineState(pipeline);
@@ -685,6 +687,7 @@ GDX12Texture* SceneTransparency::ApplyRemote(Graph& primary, std::vector<ID3D12R
 	const auto primaryPipeline = apply._compositionPSO.Get();
 	const auto displayHeap = _resources.SRV_UAV_Heap->GetHeap().Get();
 	const auto primaryTarget = apply.OUT_Result->GetRTV()->CPUHandle;
+	auto* outputResource = native(apply.OUT_Result.get());
 	const auto camera = scene.Camera;
 	const auto sky = constants.SkyCB->GetElementAddress(0);
 	const std::array primaryViews{hdr->GetSRV()->GPUHandle, frame.ImportedLayer.GetSRV()->GPUHandle,
@@ -693,8 +696,9 @@ GDX12Texture* SceneTransparency::ApplyRemote(Graph& primary, std::vector<ID3D12R
 	const auto viewport = hdr->GetViewport();
 	const auto scissor = hdr->GetScissorRect();
 	std::vector<Access> display{{primaryId(native(hdr)), Mode::Read, read}, {primaryId(native(&frame.ImportedLayer)), Mode::Read, read},
-		{primaryId(native(apply.OUT_Result.get())), Mode::Write, D3D12_RESOURCE_STATE_RENDER_TARGET}};
-	if (!_opaqueContinuation)
+		{primaryId(outputResource), Mode::Write, D3D12_RESOURCE_STATE_RENDER_TARGET}};
+	const bool applyAerial = !_opaqueContinuation;
+	if (applyAerial)
 	{
 		environment.AddAerialReads(primary, primaryBindings, display);
 		display.push_back({primaryId(native(depth)), Mode::Read, read});
@@ -702,13 +706,19 @@ GDX12Texture* SceneTransparency::ApplyRemote(Graph& primary, std::vector<ID3D12R
 		display.push_back({primaryId(constants.SkyCB->GetResource().D3DResource.Get()), Mode::Read, D3D12_RESOURCE_STATE_GENERIC_READ});
 	}
 	r.Apply = _work.Add(primary, "GPU0 apply transparent layer to local HDR", std::move(display), [=](auto* cmd){
+		cmd->DiscardResource(outputResource, nullptr);
 		cmd->SetDescriptorHeaps(1, &displayHeap);
 		cmd->SetGraphicsRootSignature(primaryRoot->GetRootSignature().Get());
 		cmd->SetPipelineState(primaryPipeline);
-		cmd->SetGraphicsRootConstantBufferView(primaryRoot->GetBRootParamIndex(0), camera);
-		cmd->SetGraphicsRootConstantBufferView(primaryRoot->GetBRootParamIndex(1), sky);
-		for (UINT i = 0; i < primaryViews.size(); ++i)
-			cmd->SetGraphicsRootDescriptorTable(primaryRoot->GetTRootParamIndex(i), primaryViews[i]);
+		cmd->SetGraphicsRootDescriptorTable(primaryRoot->GetTRootParamIndex(0), primaryViews[0]);
+		cmd->SetGraphicsRootDescriptorTable(primaryRoot->GetTRootParamIndex(1), primaryViews[1]);
+		if (applyAerial)
+		{
+			cmd->SetGraphicsRootConstantBufferView(primaryRoot->GetBRootParamIndex(0), camera);
+			cmd->SetGraphicsRootConstantBufferView(primaryRoot->GetBRootParamIndex(1), sky);
+			for (UINT i = 3; i < primaryViews.size(); ++i)
+				cmd->SetGraphicsRootDescriptorTable(primaryRoot->GetTRootParamIndex(i), primaryViews[i]);
+		}
 		cmd->RSSetViewports(1, &viewport);
 		cmd->RSSetScissorRects(1, &scissor);
 		cmd->OMSetRenderTargets(1, &primaryTarget, FALSE, nullptr);

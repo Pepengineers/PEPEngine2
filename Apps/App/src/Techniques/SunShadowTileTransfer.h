@@ -125,7 +125,7 @@ class SunShadowTileTransfer
 		const Id depth = NativeWork::ResourceFor(graph, bindings, atlas.GetResource()->D3DResource.Get(), "GPU0 sun atlas");
 		const auto dsv = atlas.GetDSV()->CPUHandle;
 		work.Add(graph, "publish dirty remote CSM tiles on GPU0",
-		         {{packed, Mode::Read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
+		         {{packed, Mode::Read, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE},
 		          {depth, Mode::Write, D3D12_RESOURCE_STATE_DEPTH_WRITE}}, [this, dsv, mask](auto* cmd)
 		{
 			auto* heap = _primaryHeap.GetHeap().Get();
