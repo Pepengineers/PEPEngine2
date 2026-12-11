@@ -259,9 +259,23 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
             if (!equalQuality.empty()) html << "<span>" << Escape(equalQuality) << "</span>";
             html << "</p>";
         }
-        ComparisonTable(html, single, "Result", multi, result.Winner);
-        for (const auto& [label, a, b] : result.Rows(run.Target()))
-            ComparisonRow(html, {{}, label, a, b, Change::None}, true);
+        const auto rows = run.PlacementRows(candidate);
+        html << "<div class=\"scroll\" tabindex=\"0\"><table class=\"placement-results\"><thead><tr>";
+        for (size_t i = 0; i < rows.front().size(); ++i)
+        {
+            const char* color = i == 1 ? "single" : i + 1 == rows.front().size() ? "multi" : i ? "upscaled" : "";
+            html << "<th scope=\"col\" class=\"" << color << "\">" << Escape(rows.front()[i]) << "</th>";
+        }
+        html << "</tr></thead><tbody>";
+        for (size_t i = 1; i < rows.size(); ++i)
+        {
+            const auto& row = rows[i];
+            html << "<tr><th scope=\"row\" colspan=\"" << (row.size() == 1 ? rows.front().size() : 1)
+                 << "\">" << Escape(row.front()) << "</th>";
+            for (size_t col = 1; col < row.size(); ++col)
+                html << "<td>" << (row[col].empty() ? "\xE2\x80\x94" : Escape(row[col])) << "</td>";
+            html << "</tr>";
+        }
         html << EndTable;
         for (const auto& [index, fields] : run.PlacementStages)
         {

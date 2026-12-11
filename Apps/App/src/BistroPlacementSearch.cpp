@@ -126,7 +126,7 @@ const char* ReasonText(TrialFailure reason)
     case TrialFailure::MeasurementBudget: return "phase budget exhausted";
     case TrialFailure::FullRouteReserve: return "time reserved for full route";
     case TrialFailure::SubmissionMissing: return "reconstruction submission missing";
-    case TrialFailure::EstimatedTooSlow: return u8"Р С—РЎР‚Р С•Р С—РЎС“РЎвЂ°Р ВµР Р… Р С—Р С• Р С•РЎвЂ Р ВµР Р…Р С”Р Вµ";
+    case TrialFailure::EstimatedTooSlow: return u8"Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР В РЎвЂ”Р РЋРЎвЂњР РЋРІР‚В°Р В Р’ВµР В Р вЂ¦ Р В РЎвЂ”Р В РЎвЂў Р В РЎвЂўР РЋРІР‚В Р В Р’ВµР В Р вЂ¦Р В РЎвЂќР В Р’Вµ";
     }
     return "";
 }
@@ -1991,7 +1991,9 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 QualityPreserves(result, *source);
             const auto* floorRejection = reproduced && RemotePhase() ? QualityStageFloorRejection(result) : nullptr;
             if (floorRejection) journal.TrialField(trial.Id, "ComparisonEligibility", floorRejection);
-            if (reproduced && !floorRejection)
+            const auto* native = RemoteUpscaled() ? ModeLeader(false) : nullptr;
+            const bool inheritedReport = native && native->Remote && QualityPreserves(result, *native);
+            if (reproduced && (!floorRejection || inheritedReport))
             {
                 _confirmed.push_back(result);
                 _quality.Full.push_back(result.Id);
@@ -2000,13 +2002,14 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 const bool reportOnly = _quality.ReportOnly && _quality.ReportOnly->Id == source->Id;
                 const auto* single = RemotePhase() ? BestReference(Upscaled()) : nullptr;
                 const auto* placementRejection = single ? QualityPlacementRejection(result, *single) : nullptr;
-                if (!placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
+                if (!floorRejection && !placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
                 if (placementRejection) journal.TrialField(trial.Id, "ComparisonEligibility", placementRejection);
                 _referencesChanged = true;
-                _quality.Finished = !placementRejection && result.Fps >= Threshold[Quality] &&
+                _quality.Finished = !floorRejection && !placementRejection && result.Fps >= Threshold[Quality] &&
                     (reportOnly || !_quality.Incumbent || QualityWins(result, *_quality.Incumbent));
             }
-            journal.TrialField(trial.Id, "QualityConfirmation", floorRejection ? "full route lost protected technique quality" :
+            journal.TrialField(trial.Id, "QualityConfirmation", floorRejection ? (inheritedReport ? "measured for comparison; below protected Upscaled quality" :
+                "full route lost protected technique quality") :
                 !reproduced ? "full route did not reproduce the probe" :
                 result.Fps >= Threshold[Quality] ? "confirmed" : "reserve below minimum FPS");
         }
@@ -2014,6 +2017,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
             (!_quality.RefiningBranch || (source && QualityPreserves(result, *source))))
         {
             const auto& measured = _short.emplace(result.Settings, result)->second;
+            if (RemotePhase() && !Upscaled()) _qualityNativeLayouts.insert(result.Settings.PlacementKey());
             if (HasSupplementalPlacementWindows(measured))
                 _rechecks.emplace(measured.Id, PlacementSampleWithEightWindows(measured));
             if (_quality.RefiningBranch && QualityPasses(measured))
@@ -2895,8 +2899,10 @@ std::optional<Trial> Search::QualityProbe(const Config& config, std::string sour
                 if (floor->Activity[i] && settings.Levels[i] < floor->Settings.Levels[i]) return false;
             return !floor->Activity[ProbeQuality] || settings.ProbeFrequency >= floor->Settings.ProbeFrequency;
         };
-        if (!preservesLevels(parent) || !preservesLevels(single) ||
-            !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr) ||
+        const auto* native = RemoteUpscaled() ? ModeLeader(false) : nullptr;
+        const bool inherited = native && native->Remote && _profile == Quality;
+        if (!preservesLevels(parent) || (!inherited && (!preservesLevels(single) ||
+            !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr))) ||
             (Upscaled() && !preservesLevels(ModeLeader(false)))) return {};
         if (_profile == Quality)
         {
@@ -2996,7 +3002,7 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
 {
     auto layout = native.Settings;
     const auto* single = RemotePhase() ? BestReference(true) : nullptr;
-    if (RemotePhase())
+    if (RemotePhase() && !native.Remote)
     {
         const Result* incumbent = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
         for (const auto* floor : {single, incumbent})
@@ -3082,6 +3088,12 @@ bool Search::QualityMaximum(const Result& result) const
 
 std::optional<Trial> Search::QualityRaise(const Result*& base, Level limit, bool canProbe)
 {
+    if (auto trial = QualityRaiseGroup(base, limit, canProbe, false)) return trial;
+    return RemoteUpscaled() ? QualityRaiseGroup(base, limit, canProbe, true) : std::nullopt;
+}
+
+std::optional<Trial> Search::QualityRaiseGroup(const Result*& base, Level limit, bool canProbe, bool shadows)
+{
     while (base && QualityPasses(*base))
     {
         const auto& anchor = *base;
@@ -3137,6 +3149,8 @@ std::optional<Trial> Search::QualityRaise(const Result*& base, Level limit, bool
         std::vector<std::pair<double, size_t>> upgrades;
         for (const auto technique : techniques)
         {
+            const bool shadow = technique == TechniqueId::SunShadows || technique == TechniqueId::LocalShadows;
+            if (RemoteUpscaled() && shadow != shadows) continue;
             const auto i = size_t(technique);
             auto config = raised(anchor.Settings, i);
             if (config == anchor.Settings) continue;
@@ -3161,7 +3175,7 @@ std::optional<Trial> Search::QualityRaise(const Result*& base, Level limit, bool
         }
         base = best;
         if (base != &anchor) continue;
-        if (limit == Epic && anchor.Activity[ProbeQuality])
+        if (!shadows && limit == Epic && anchor.Activity[ProbeQuality])
             for (int cadence = int(anchor.Settings.ProbeFrequency) + 1; cadence <= int(Frequency::Epic); ++cadence)
             {
                 auto config = anchor.Settings;
@@ -3315,7 +3329,8 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
     std::set<Config> seen, alternatives;
     const auto schedule = [&](Config config, bool inheritSync = false) {
         config = Canonical(std::move(config));
-        if (config.Levels != base.Levels || config.Owners == base.Owners || !UsesStagePeer(config) ||
+        if ((inheritSync && _qualityNativeLayouts.count(config.PlacementKey())) || config.Levels != base.Levels ||
+            config.Owners == base.Owners || (!RemoteUpscaled() && !UsesStagePeer(config)) ||
             !seen.insert(config).second) return;
         const auto add = [&](Config candidate) {
             for (size_t role = 0; role < base.Owners.size(); ++role)
@@ -3389,6 +3404,8 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
         for (size_t role = 0; role < base.Owners.size(); ++role)
         {
             if (base.Owners[role] >= 0 || upscaled.Owners[role] < 0) continue;
+            const auto prior = _qualityGpu2Transfers[false].find({role, upscaled.Sync[role]});
+            if (prior != _qualityGpu2Transfers[false].end() && prior->second < 0) continue;
             combined.Owners[role] = upscaled.Owners[role];
             combined.Sync[role] = upscaled.Sync[role];
             if (role == AO) combined.RemoteAOFilter = upscaled.RemoteAOFilter;
@@ -3398,6 +3415,25 @@ void Search::SeedQualityTransfers(const Config& base, Size baseRender)
             [](int owner) { return owner >= 0; }))
             combined.ProbeDelivery = upscaled.ProbeDelivery;
         schedule(std::move(combined), true);
+    }
+    const auto* native = RemoteUpscaled() ? ModeLeader(false) : nullptr;
+    if (native && native->Remote)
+    {
+        for (const auto& [key, improvement] : _qualityGpu2Transfers[false])
+        {
+            const auto [role, sync] = key;
+            if (improvement <= 0 || !canMove(role)) continue;
+            for (const int peer : _adapters)
+            {
+                auto config = base;
+                config.Owners[role] = peer;
+                config.Sync[role] = sync;
+                if (role == AO) config.RemoteAOFilter = true;
+                schedule(std::move(config), true);
+                if (peer == _stagePeer) break;
+            }
+        }
+        return;
     }
     for (const auto role : roles)
     {
@@ -3567,8 +3603,22 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
         {
             if (auto trial = QualityNativeBase(state.Base)) return trial;
         }
-        if (RemotePhase() && state.Base) SeedQualityTransfers(state.Base->Settings, state.Base->Render);
         state.Seeded = true;
+    }
+    if (!state.TransfersSeeded && RemotePhase() && state.Base)
+    {
+        if (RemoteUpscaled() && native->Remote && state.Base->Remote)
+        {
+            auto& inherited = state.Branches.front();
+            if (inherited.Candidates.empty()) inherited.Candidates.push_back(state.Base);
+            if (auto trial = QualityRaise(state.Base, Epic, remaining >= fullCost + recheckCost + probeCost))
+            {
+                state.RefiningBranch = 0;
+                return trial;
+            }
+        }
+        SeedQualityTransfers(state.Base->Settings, state.Base->Render);
+        state.TransfersSeeded = true;
     }
     const bool canRecheck = !preserveNativeMaximum && remaining >= fullCost + recheckCost;
     while (!state.Ranked)

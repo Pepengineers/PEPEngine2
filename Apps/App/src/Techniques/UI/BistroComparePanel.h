@@ -75,8 +75,6 @@ class BistroComparePanel
         const PlacementResult& Multi;
         std::string SingleStatus, MultiStatus, Winner;
         std::optional<double> EqualQualityGain;
-        std::optional<double> MeasuredGain;
-        std::vector<std::array<std::string, 3>> Rows(double targetFps) const;
         std::string EqualQualityConclusion() const;
     };
     struct ReconstructionComparison
@@ -115,6 +113,7 @@ class BistroComparePanel
         std::map<std::string, BistroBenchmarkData::TrialTiming> ReconstructionTimes;
         double Target() const { return TargetFps.value_or(0.); }
         const char* TargetStatus(FrameTiming timing, const Winner* winner) const;
+        std::vector<std::vector<std::string>> PlacementRows(const Winner& winner) const;
         PlacementComparison ComparePlacement(const Winner& winner) const;
         std::vector<std::string> SearchPhaseDetails() const;
         Values FinalQueueSettings() const;

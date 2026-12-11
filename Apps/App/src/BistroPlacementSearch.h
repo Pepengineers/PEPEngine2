@@ -182,6 +182,7 @@ struct Config
     bool RemoteAOFilter = false;
     bool LocalProjectedWind = false;
     bool SingleRemoteSunCascade = false;
+    auto PlacementKey() const { return std::make_tuple(Owners, Sync, ProbeDelivery, RemoteAOFilter, SingleRemoteSunCascade); }
     void WriteCacheKey(std::ostream& key) const;
 
     bool operator<(const Config& rhs) const
@@ -430,7 +431,7 @@ private:
         std::vector<Config> Current, Alternative;
         std::map<Config, Config> TransferControls;
         size_t Branch = 0;
-        bool Seeded = false, Selected = false, Ranked = false, Finished = false;
+        bool Seeded = false, TransfersSeeded = false, Selected = false, Ranked = false, Finished = false;
         bool HadContender = false, AlternativeOpened = false;
     };
     struct PerformancePhase
@@ -500,6 +501,7 @@ private:
     void EndPerformancePhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix);
     std::deque<Config> _qualityWarmup;
     std::map<std::tuple<int, int, int>, Size> _qualityModes;
+    std::set<decltype(Config{}.PlacementKey())> _qualityNativeLayouts;
     std::array<std::map<std::pair<size_t, int>, double>, 2> _qualityGpu2Transfers;
     QualityStage _quality;
     std::optional<Trial> QualityProbe(const Config& config, std::string source, const Result* parent = nullptr);
@@ -507,6 +509,7 @@ private:
     std::vector<std::pair<Size, Config>> QualityImageModes(const Config& layout, ImageMode mode) const;
     std::optional<Trial> QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe);
     std::optional<Trial> QualityLowerTier(const Result*& base, bool canProbe);
+    std::optional<Trial> QualityRaiseGroup(const Result*& base, Level limit, bool canProbe, bool shadows);
     std::optional<Trial> QualityRaise(const Result*& base, Level limit, bool canProbe);
     std::optional<Trial> QualityRefine(QualityBranch& branch, unsigned probesAvailable, bool brief);
     std::optional<Trial> QualityCompareProviders(const Result*& base, const Result*& comparisonAnchor,

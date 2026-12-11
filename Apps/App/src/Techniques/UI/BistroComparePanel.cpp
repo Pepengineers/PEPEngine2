@@ -2031,7 +2031,7 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     const bool hasSingle = single.Confirmed();
     const bool hasMulti = multi.Confirmed();
     PlacementComparison result{single, multi, Value(single.Fields, "Status"), Value(multi.Fields, "Status"),
-        hasSingle && hasMulti ? recordedWinner : std::string{}, {}, {}};
+        hasSingle && hasMulti ? recordedWinner : std::string{}, {}};
     if (!hasSingle)
     {
         result.SingleStatus = Value(winner.Fields, "Reason");
@@ -2052,19 +2052,46 @@ BistroComparePanel::PlacementComparison BistroComparePanel::Run::ComparePlacemen
     const auto& baseline = Value(winner.Fields, "SameImageBaselinePassId");
     if (hasSingle && hasMulti && !baseline.empty() && baseline == Value(single.Fields, "PassId"))
         result.EqualQualityGain = Number(Value(winner.Fields, "SameImageFpsGainPct"));
-    if (hasSingle && hasMulti && !result.EqualQualityGain)
-        result.MeasuredGain = Number(Value(winner.Fields, "MeasuredFpsGainPct"));
     return result;
 }
 
-std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison::Rows(double targetFps) const
+std::vector<std::vector<std::string>> BistroComparePanel::Run::PlacementRows(const Winner& winner) const
 {
-    const auto timing = [](const PlacementResult& result, const char* key) -> std::string {
-        const auto value = Number(Value(result.Fields, key));
-        if (!value) return {};
-        char text[32];
-        std::snprintf(text, sizeof(text), "%.2f", *value);
-        return text;
+    const bool upscaled = &winner == &Winners[1];
+    const auto native = ComparePlacement(Winners[0]);
+    const auto mode = ComparePlacement(winner);
+    std::vector<const PlacementResult*> columns{&native.Single};
+    std::vector<std::vector<std::string>> rows{{"Result", "Single GPU Native"}};
+    std::vector<std::string> status{"Status", native.SingleStatus};
+    if (upscaled)
+    {
+        columns.push_back(&mode.Single);
+        rows.front().push_back("Single GPU Upscaled");
+        status.push_back(mode.SingleStatus);
+    }
+    columns.push_back(&mode.Multi);
+    rows.front().push_back(upscaled ? "Multi-GPU Upscaled" : "Multi-GPU Native");
+    status.push_back(mode.MultiStatus);
+    rows.push_back(std::move(status));
+    const auto add = [&](std::string label, const auto& cell) {
+        std::vector<std::string> row{std::move(label)};
+        bool recorded = false;
+        for (const auto* result : columns)
+        {
+            auto value = cell(*result);
+            recorded |= !value.empty();
+            row.push_back(std::move(value));
+        }
+        if (recorded) rows.push_back(std::move(row));
+    };
+    const auto timing = [&](const char* label, const char* key) {
+        add(label, [&](const PlacementResult& result) -> std::string {
+            const auto value = Number(Value(result.Fields, key));
+            if (!value) return {};
+            char text[32];
+            std::snprintf(text, sizeof(text), "%.2f", *value);
+            return text;
+        });
     };
     const auto reconstruction = [](const PlacementResult& result) {
         const auto& provider = Value(result.Fields, "Provider");
@@ -2075,30 +2102,60 @@ std::vector<std::array<std::string, 3>> BistroComparePanel::PlacementComparison:
             value += " / " + DisplayValue("Render.Upscaler.EffectiveQuality", preset);
         return value;
     };
-    std::vector<std::array<std::string, 3>> rows{
-        {"Status", SingleStatus, MultiStatus},
-        {"Average FPS", timing(Single, "FPS"), timing(Multi, "FPS")},
-        {"p95 frame interval (ms)", timing(Single, "P95ms"), timing(Multi, "P95ms")},
-        {"Output resolution", Value(Single.Fields, "Output"), Value(Multi.Fields, "Output")},
-        {"Internal render resolution", Value(Single.Fields, "Render"), Value(Multi.Fields, "Render")},
-        {"Reconstruction", reconstruction(Single), reconstruction(Multi)}
+    timing("Average FPS", "FPS");
+    const auto gains = [&](const char* label, const PlacementResult& baseline) {
+        const auto fps = Number(Value(baseline.Fields, "FPS"));
+        if (!baseline.Confirmed() || !fps || *fps <= 0) return;
+        add(label, [&](const PlacementResult& result) -> std::string {
+            if (&result == &baseline) return "Baseline";
+            if (&result == &native.Single || !result.Confirmed()) return {};
+            const auto measured = Number(Value(result.Fields, "FPS"));
+            if (!measured || *measured <= 0) return {};
+            char text[32];
+            std::snprintf(text, sizeof(text), "%+.1f%%", 100. * (*measured / *fps - 1.));
+            return text;
+        });
     };
-    for (const auto& [key, label] : {std::pair{"CPU.People", "People"}, {"CPU.Foxes", "Foxes"},
-        {"CPU.PhysicsCategory", "Physics category"}, {"CPU.DynamicBodies", "Dynamic props"}})
-        if (!Value(Single.Fields, key).empty() || !Value(Multi.Fields, key).empty())
-            rows.push_back({label, Value(Single.Fields, key), Value(Multi.Fields, key)});
-    if (targetFps > 0 && (!Value(Single.Fields, "OverTargetPct").empty() || !Value(Multi.Fields, "OverTargetPct").empty()))
+    gains("FPS change vs Single GPU Native", native.Single);
+    if (upscaled) gains("FPS change vs Single GPU Upscaled", mode.Single);
+    timing("P95 frame interval (ms)", "P95ms");
+    if (Target() > 0)
     {
         char label[64];
-        std::snprintf(label, sizeof(label), "Frames over %.2f ms (%%)", 1000. / targetFps);
-        rows.insert(rows.begin() + 3, {label, timing(Single, "OverTargetPct"), timing(Multi, "OverTargetPct")});
+        std::snprintf(label, sizeof(label), "Frames over %.2f ms (%%)", 1000. / Target());
+        timing(label, "OverTargetPct");
     }
-    if (MeasuredGain)
-    {
-        char text[32];
-        std::snprintf(text, sizeof(text), "%+.1f%%", *MeasuredGain);
-        rows.insert(rows.begin() + 2, {"Change in measured FPS", "Baseline", text});
-    }
+    for (const auto& [key, label] : {std::pair{"Output", "Output resolution"}, {"Render", "Internal render resolution"},
+        {"CPU.People", "People"}, {"CPU.Foxes", "Foxes"}, {"CPU.PhysicsCategory", "Physics category"},
+        {"CPU.DynamicBodies", "Dynamic props"}})
+        add(label, [&](const PlacementResult& r) { return Value(r.Fields, key); });
+    add("Reconstruction", reconstruction);
+    const auto differences = [&](const char* section, Values PlacementResult::*fields, FieldKind kind) {
+        std::set<std::string> keys;
+        for (const auto* result : columns)
+            for (const auto& [key, value] : result->*fields) keys.insert(key);
+        bool heading = false;
+        for (const auto& key : keys)
+        {
+            std::set<std::string> distinct;
+            std::vector<std::string> row;
+            for (const auto* result : columns)
+            {
+                const auto& values = result->*fields;
+                const auto& value = Value(values, key);
+                auto cell = CompareField(key, value, value, kind, !values.empty());
+                if (row.empty()) row.push_back(cell.Label);
+                if (!cell.After.empty()) distinct.insert(cell.After);
+                row.push_back(std::move(cell.After));
+            }
+            if (distinct.size() < 2) continue;
+            if (!heading) rows.push_back({section});
+            heading = true;
+            rows.push_back(std::move(row));
+        }
+    };
+    differences("Technique quality", &PlacementResult::Techniques, FieldKind::Technique);
+    differences("GPU placement", &PlacementResult::GpuSettings, FieldKind::Placement);
     return rows;
 }
 
@@ -2226,9 +2283,31 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
         if (!result.Winner.empty()) BistroPlot::ContinueRowIfFits(ImGui::CalcTextSize(delta.c_str()).x);
         ImGui::TextUnformatted(delta.c_str());
     }
-    if (BeginComparisonTable("Placement results", left, "Result", right, true))
+    const auto rows = run.PlacementRows(winner);
+    if (ImGui::BeginTable("Placement results", int(rows.front().size()),
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp))
     {
-        for (const auto& [label, single, multi] : result.Rows(run.Target())) ComparisonRow(label, single, multi);
+        for (size_t i = 0; i < rows.front().size(); ++i)
+            ImGui::TableSetupColumn(rows.front()[i].c_str(), ImGuiTableColumnFlags_WidthStretch,
+                i == 0 ? 0.31f : 0.69f / float(rows.front().size() - 1));
+        ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+        for (size_t i = 0; i < rows.front().size(); ++i)
+        {
+            ImGui::TableSetColumnIndex(int(i));
+            if (i) ImGui::PushStyleColor(ImGuiCol_Text, i == 1 ? ComparisonColors[0] :
+                i + 1 == rows.front().size() ? ComparisonColors[1] : IM_COL32(167, 206, 240, 255));
+            ImGui::TableHeader(rows.front()[i].c_str());
+            if (i) ImGui::PopStyleColor();
+        }
+        for (size_t i = 1; i < rows.size(); ++i)
+        {
+            ImGui::TableNextRow(rows[i].size() == 1 ? ImGuiTableRowFlags_Headers : ImGuiTableRowFlags_None);
+            for (const auto& cell : rows[i])
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextWrapped("%s", cell.empty() ? "\xE2\x80\x94" : cell.c_str());
+            }
+        }
         ImGui::EndTable();
     }
     const auto* mode = &winner == &run.Winners[0] ? "Native" : "Upscaled";

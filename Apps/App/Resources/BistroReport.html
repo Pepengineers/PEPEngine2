@@ -57,6 +57,12 @@ table { border-collapse:collapse; width:100%; font-size:.92rem }
 th, td { text-align:left; vertical-align:top; padding:.48em 1em; border-top:1px solid var(--border); overflow-wrap:anywhere }
 th { font-weight:500 }
 thead { color:var(--muted); background:#16251f }
+.placement-results { table-layout:fixed }
+.placement-results th:first-child { width:31% }
+.placement-results .single { color:var(--mint) }
+.placement-results .multi { color:var(--amber) }
+.placement-results .upscaled { color:#a7cef0 }
+.placement-results th[colspan]:not([colspan="1"]) { background:#32473b }
 .settings-table.compared { table-layout:fixed }
 .settings-table.compared :is(thead th:nth-child(2), tbody th) { text-align:center; background:#243931 }
 .settings-table.compared .single:not(.winner) { color:var(--mint) }
