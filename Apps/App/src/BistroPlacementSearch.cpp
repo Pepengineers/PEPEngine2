@@ -1991,9 +1991,7 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 QualityPreserves(result, *source);
             const auto* floorRejection = reproduced && RemotePhase() ? QualityStageFloorRejection(result) : nullptr;
             if (floorRejection) journal.TrialField(trial.Id, "ComparisonEligibility", floorRejection);
-            const auto* native = RemoteUpscaled() ? ModeLeader(false) : nullptr;
-            const bool inheritedReport = native && native->Remote && QualityPreserves(result, *native);
-            if (reproduced && (!floorRejection || inheritedReport))
+            if (reproduced && !floorRejection)
             {
                 _confirmed.push_back(result);
                 _quality.Full.push_back(result.Id);
@@ -2002,14 +2000,13 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 const bool reportOnly = _quality.ReportOnly && _quality.ReportOnly->Id == source->Id;
                 const auto* single = RemotePhase() ? BestReference(Upscaled()) : nullptr;
                 const auto* placementRejection = single ? QualityPlacementRejection(result, *single) : nullptr;
-                if (!floorRejection && !placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
+                if (!placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
                 if (placementRejection) journal.TrialField(trial.Id, "ComparisonEligibility", placementRejection);
                 _referencesChanged = true;
-                _quality.Finished = !floorRejection && !placementRejection && result.Fps >= Threshold[Quality] &&
+                _quality.Finished = !placementRejection && result.Fps >= Threshold[Quality] &&
                     (reportOnly || !_quality.Incumbent || QualityWins(result, *_quality.Incumbent));
             }
-            journal.TrialField(trial.Id, "QualityConfirmation", floorRejection ? (inheritedReport ? "measured for comparison; below protected Upscaled quality" :
-                "full route lost protected technique quality") :
+            journal.TrialField(trial.Id, "QualityConfirmation", floorRejection ? "full route lost protected technique quality" :
                 !reproduced ? "full route did not reproduce the probe" :
                 result.Fps >= Threshold[Quality] ? "confirmed" : "reserve below minimum FPS");
         }
@@ -2899,10 +2896,8 @@ std::optional<Trial> Search::QualityProbe(const Config& config, std::string sour
                 if (floor->Activity[i] && settings.Levels[i] < floor->Settings.Levels[i]) return false;
             return !floor->Activity[ProbeQuality] || settings.ProbeFrequency >= floor->Settings.ProbeFrequency;
         };
-        const auto* native = RemoteUpscaled() ? ModeLeader(false) : nullptr;
-        const bool inherited = native && native->Remote && _profile == Quality;
-        if (!preservesLevels(parent) || (!inherited && (!preservesLevels(single) ||
-            !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr))) ||
+        if (!preservesLevels(parent) || !preservesLevels(single) ||
+            !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr) ||
             (Upscaled() && !preservesLevels(ModeLeader(false)))) return {};
         if (_profile == Quality)
         {
@@ -3002,7 +2997,7 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
 {
     auto layout = native.Settings;
     const auto* single = RemotePhase() ? BestReference(true) : nullptr;
-    if (RemotePhase() && !native.Remote)
+    if (RemotePhase())
     {
         const Result* incumbent = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
         for (const auto* floor : {single, incumbent})
@@ -3028,7 +3023,7 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
     {
         if (canProbe)
             if (auto trial = QualityProbe(config, single ?
-                "measure Single GPU Upscaled settings with the confirmed Native layout" :
+                "measure Native layout at the maximum technique levels of Native and confirmed Upscaled stages" :
                 "measure Upscaled with Native layout and technique levels", &native)) return trial;
         if (const auto* sample = QualityShort(config); sample && QualityPreserves(*sample, native))
         {
@@ -3608,15 +3603,7 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
     if (!state.TransfersSeeded && RemotePhase() && state.Base)
     {
         if (RemoteUpscaled() && native->Remote && state.Base->Remote)
-        {
-            auto& inherited = state.Branches.front();
-            if (inherited.Candidates.empty()) inherited.Candidates.push_back(state.Base);
-            if (auto trial = QualityRaise(state.Base, Epic, remaining >= fullCost + recheckCost + probeCost))
-            {
-                state.RefiningBranch = 0;
-                return trial;
-            }
-        }
+            state.Branches.front().Candidates.push_back(state.Base);
         SeedQualityTransfers(state.Base->Settings, state.Base->Render);
         state.TransfersSeeded = true;
     }
