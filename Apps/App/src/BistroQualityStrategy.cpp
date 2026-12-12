@@ -873,7 +873,10 @@ void QualityStrategy::RecordQualityTransferEvidence()
     for (const auto* queue : {&state.Current, &state.Alternative})
         for (const auto* sample : QualityTransfers(*queue))
         {
-            if (!QualityTransferPasses(*sample) && (!_recheckAttempts.count(sample->Id) || _rechecks.count(sample->Id)))
+            // A finalist that passed the common windows gets a full-route chance before report-only transfers.
+            if (!state.HadContender && _recheckAttempts.count(sample->Id) && _rechecks.count(sample->Id))
+                state.Branches.front().Candidates.push_back(sample);
+            else if (!QualityTransferPasses(*sample) && (!_recheckAttempts.count(sample->Id) || _rechecks.count(sample->Id)))
             {
                 const auto& measured = WithExtraWindows(*sample);
                 const auto rank = [](const Result& result) { return std::pair{result.Fps, -result.P95}; };

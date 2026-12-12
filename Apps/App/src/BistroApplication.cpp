@@ -988,9 +988,18 @@ class BistroApplication final : public App
 		const auto shared = WaterSharedResident(*console, patch);
 		if (const auto reason = BistroMemory::CheckWorkingMemory(*device, required, resident, shared, true); !reason.empty())
 			return reason;
-		const auto admission = shadowBudgetOnly
+		auto admission = shadowBudgetOnly
 		    ? BistroMemory::Detail::Capacity(*device, BistroMemory::AdditionalShadowBytes(required, resident))
 		    : BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.UsesAvailableMemory());
+		const auto local = size_t(BistroMemory::Resource::LocalShadows);
+		if (shadowBudgetOnly && !admission.Fits() && admission.Known && admission.Required != BistroMemory::Unknown &&
+		    resident.Allocations[local].Size && required.Allocations[local].Size > resident.Allocations[local].Size)
+		{
+			// Remote tile transfers still occupy DXGI budget until the previous layout retires.
+			_bistroPipeline->RetireLocalShadows();
+			ReadAllocatedShadows(resident, 0);
+			admission = BistroMemory::Detail::Capacity(*device, BistroMemory::AdditionalShadowBytes(required, resident));
+		}
 		if (reportAdmission && admission.Known && admission.Required != BistroMemory::Unknown)
 			Log::Info("Memory", device->GetDeviceFeatures().Name,
 				shadowBudgetOnly ? " Quality probe: additional shadow memory " : " placement probe: additional ",
