@@ -2027,6 +2027,21 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         else
         {
             ++_rejected[Upscaled()];
+            if (RemoteUpscaled() && !_quality.Seeded && !_quality.ResizeAttempted &&
+                rejection == TrialFailure::MemoryBudget && !result.PassId)
+            {
+                const auto* native = ModeLeader(false);
+                if (native && native->Id == trial.SourceTrial && trial.Settings.Owners == native->Settings.Owners &&
+                    trial.Settings.Levels[SunShadowQuality] > native->Settings.Levels[SunShadowQuality] &&
+                    trial.ExpectedRender.first < native->Render.first && trial.ExpectedRender.second < native->Render.second)
+                {
+                    // Release Native-sized frame targets before checking the larger sun atlases again.
+                    _quality.ResizeBeforeRetry = native->Settings;
+                    _quality.ResizeBeforeRetry->Provider = trial.Settings.Provider;
+                    _quality.ResizeBeforeRetry->Preset = trial.Settings.Preset;
+                    _dispatched.erase(trial.Settings);
+                }
+            }
             if (result.Valid) journal.TrialField(trial.Id, "ComparisonEligibility", "requested layout or technique activity was not reproduced");
         }
         return;
@@ -2897,7 +2912,7 @@ std::optional<Trial> Search::QualityProbe(const Config& config, std::string sour
             return !floor->Activity[ProbeQuality] || settings.ProbeFrequency >= floor->Settings.ProbeFrequency;
         };
         if (!preservesLevels(parent) || !preservesLevels(single) ||
-            !preservesLevels(_quality.Incumbent ? &*_quality.Incumbent : nullptr) ||
+            (!Upscaled() && _quality.Incumbent && !preservesLevels(&*_quality.Incumbent)) ||
             (Upscaled() && !preservesLevels(ModeLeader(false)))) return {};
         if (_profile == Quality)
         {
@@ -2997,17 +3012,12 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
 {
     auto layout = native.Settings;
     const auto* single = RemotePhase() ? BestReference(true) : nullptr;
-    if (RemotePhase())
+    if (single)
     {
-        const Result* incumbent = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
-        for (const auto* floor : {single, incumbent})
-        {
-            if (!floor) continue;
-            for (size_t i = 0; i < floor->Activity.size(); ++i)
-                if (floor->Activity[i]) layout.Levels[i] = std::max(layout.Levels[i], floor->Settings.Levels[i]);
-            if (floor->Activity[ProbeQuality])
-                layout.ProbeFrequency = std::max(layout.ProbeFrequency, floor->Settings.ProbeFrequency);
-        }
+        for (size_t i = 0; i < single->Activity.size(); ++i)
+            if (single->Activity[i]) layout.Levels[i] = std::max(layout.Levels[i], single->Settings.Levels[i]);
+        if (single->Activity[ProbeQuality])
+            layout.ProbeFrequency = std::max(layout.ProbeFrequency, single->Settings.ProbeFrequency);
     }
     auto modes = QualityImageModes(layout, ImageMode::Upscaled);
     if (single)
@@ -3023,12 +3033,12 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
     {
         if (canProbe)
             if (auto trial = QualityProbe(config, single ?
-                "measure Native layout at the maximum technique levels of Native and confirmed Upscaled stages" :
+                "measure Native layout at the maximum technique levels of Native and Single GPU Upscaled" :
                 "measure Upscaled with Native layout and technique levels", &native)) return trial;
         if (const auto* sample = QualityShort(config); sample && QualityPreserves(*sample, native))
         {
             if (!base || Better(WithExtraWindows(*sample), WithExtraWindows(*base), false, true)) base = sample;
-            if (QualityPasses(*sample))
+            if (RemoteUpscaled() || QualityPasses(*sample))
             {
                 base = sample;
                 break;
@@ -3578,6 +3588,13 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
         return unsigned(std::clamp(std::floor((remaining - fullCost - reserved) / probeCost), 0., 3.));
     };
     if (state.Finished) return {};
+    if (canProbe && state.ResizeBeforeRetry && !state.ResizeAttempted)
+    {
+        state.ResizeAttempted = true;
+        auto trial = Make(*state.ResizeBeforeRetry, "prepare Upscaled frame targets before retrying the Native layout", false);
+        trial.RequireLive = trial.InspectImage = true;
+        return trial;
+    }
     if (!state.Seeded)
     {
         if (Upscaled())

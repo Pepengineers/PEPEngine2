@@ -421,6 +421,8 @@ private:
     struct QualityStage
     {
         std::optional<Result> Incumbent;
+        std::optional<Config> ResizeBeforeRetry;
+        bool ResizeAttempted = false;
         const Result* Base = nullptr;
         std::array<QualityBranch, 2> Branches{};
         std::vector<const Result*> Finalists;
