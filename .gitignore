@@ -67,6 +67,17 @@ Engine/Engine.RendererDX12/Shaders/PDBs/
 
 *.pdb
 
+# Local profiling captures and crash dumps.
+*.wpix
+*.rdc
+*.ngfx-capture
+*.ngfx-gputrace
+*.etl
+*.dmp
+*.nv-gpudmp
+/Logs/
+/BenchmarkResults/
+
 # Local clangd/Serena index; retain the portable project settings.
 /compile_commands.json
 /compile_commands.json.tmp
