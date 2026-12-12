@@ -6,7 +6,7 @@ namespace BistroPlacement
 {
 namespace
 {
-constexpr double QualityTransferMargin = .02;
+constexpr double QualityTransferMargin = .005;
 constexpr TechniqueId QualityTechniqueOrder[]{
     TechniqueId::Water, TechniqueId::SunShadows, TechniqueId::LocalShadows, TechniqueId::VolumetricClouds,
     TechniqueId::ReflectionProbes, TechniqueId::Particles, TechniqueId::Atmosphere, TechniqueId::ScreenSpaceReflections,
@@ -293,7 +293,7 @@ const char* QualityStrategy::QualityPlacementRejection(const Result& candidate, 
     if (!QualityPreserves(candidate, single)) return "reduces technique quality compared with Single GPU";
     if (QualityPreserves(single, candidate) && candidate.Render == single.Render &&
         candidate.Fps < single.Fps * (1. + QualityTransferMargin))
-        return "less than 2% FPS gain at the same technique levels and internal resolution";
+        return "less than 0.5% FPS gain at the same technique levels and internal resolution";
     return nullptr;
 }
 
@@ -1147,7 +1147,7 @@ void QualityStrategy::EndPhase(BistroBenchmarkData::RunJournal& journal, const s
     {
         ReportTransfer(journal, prefix, transfer, true);
         journal.Config(prefix + ".ComparisonStatus", !_quality.Base ? "no measured common-window anchor" :
-            !_quality.HadContender ? "no matched transfer reached 28 FPS with at least 2% gain" :
+            !_quality.HadContender ? "no matched transfer reached 28 FPS with at least 0.5% gain" :
             "at least one qualifying transfer measured on common windows");
     }
     journal.Config(prefix + ".FinalStatus", !confirmed ? "no new full route confirmed" :
