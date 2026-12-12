@@ -407,7 +407,7 @@ class BistroApplication final : public App
 		_map->Bounds->UpdateEmitters(world);
 		BistroParticles::Update(world);
 		App::Update(timer);
-		if (_benchmark.Active() && _benchmark.PerformanceSearch())
+		if (_benchmark.Active() && _benchmark.ReplaysDensity())
 			_benchmark.RecordCpuUpdate(std::chrono::duration<double>(std::chrono::steady_clock::now() - cpuUpdate).count());
 		_map->Reflections.DrawBounds(world, *render);
 		if (_mapMode != MapMode::Debug && !_loadingScreen)
@@ -858,7 +858,7 @@ class BistroApplication final : public App
 		    settings.Int(L"Render.Upscaler.Quality")))
 			return "TAA upscaling is unavailable in automatic Bistro search";
 		const auto admission = PredictSdkGrid(_memoryOutput, settings);
-		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid, true, !_benchmark.PerformanceSearch());
+		const auto reason = CheckMemory(_memoryOutput, patch, admission.Grid, true, !_benchmark.UsesAvailableMemory());
 		if (reason.empty())
 			Locator.GetModule<RenderModule>()->GetRenderPipelineCommonData()->AdmittedReconstructionGrid = admission;
 		return reason;
@@ -990,7 +990,7 @@ class BistroApplication final : public App
 			return reason;
 		const auto admission = shadowBudgetOnly
 		    ? BistroMemory::Detail::Capacity(*device, BistroMemory::AdditionalShadowBytes(required, resident))
-		    : BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
+		    : BistroMemory::Check(*device, required, resident, _benchmark.Active() && _benchmark.UsesAvailableMemory());
 		if (reportAdmission && admission.Known && admission.Required != BistroMemory::Unknown)
 			Log::Info("Memory", device->GetDeviceFeatures().Name,
 				shadowBudgetOnly ? " Quality probe: additional shadow memory " : " placement probe: additional ",
@@ -1031,7 +1031,7 @@ class BistroApplication final : public App
 				return submit.AdapterLabel(id) + " " + reason;
 			const auto check = shadowBudgetOnly
 			    ? BistroMemory::Detail::Capacity(peer, BistroMemory::AdditionalShadowBytes(demand, resident))
-			    : BistroMemory::Check(peer, demand, resident, _benchmark.Active() && _benchmark.PerformanceSearch());
+			    : BistroMemory::Check(peer, demand, resident, _benchmark.Active() && _benchmark.UsesAvailableMemory());
 			if (!check.Fits()) return submit.AdapterLabel(id) + " " + check.Reason();
 		}
 		return {};
@@ -1056,7 +1056,7 @@ class BistroApplication final : public App
 	BistroMemory::Scene DescribeMemoryScene(const BistroRun::Map& map, const WorldLoader::ObjAssetFootprint& assets, bool loadCharacters)
 	{
 		const auto* launch = _benchmark.PendingLaunch();
-		const bool fullPopulation = launch && launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
+		const bool fullPopulation = launch && launch->Kind == BistroRun::Mode::Profile && BistroPlacement::DefinitionFor(launch->Profile).ReplayDensity;
 		const auto actors = BistroCharacters::DescribeGeometry(loadCharacters, fullPopulation);
 		const auto revision = _memoryScene.Revision + (_memoryScenePath != map.Scene);
 		_memoryScenePath = map.Scene;
@@ -1086,14 +1086,14 @@ class BistroApplication final : public App
 				found->second = std::move(value);
 				return size_t(std::distance(patch.begin(), found));
 			};
-			const bool performance = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Performance;
-			const bool quality = launch->Kind == BistroRun::Mode::Profile && launch->Profile == BistroPlacement::Quality;
+			const auto* search = launch->Kind == BistroRun::Mode::Profile ? &BistroPlacement::DefinitionFor(launch->Profile) : nullptr;
+			const bool medium = search && search->InitialLevel == BistroPlacement::Medium;
 			const auto unsupported = BistroPlacement::QueryUnsupportedTechniques(
 			    *Locator.GetModule<RenderModule>()->GetPrimaryDevice());
-			if (performance)
+			if ((search && search->ForceNativeStart))
 				set(L"Render.FrameGeneration.Provider", "0");
 			const BistroMemory::Detail::Settings settings{*console, patch};
-			if (performance || !BistroPlacement::AllowsAutomaticReconstruction(settings.Int(L"Render.Upscaler.Provider"),
+			if ((search && search->ForceNativeStart) || !BistroPlacement::AllowsAutomaticReconstruction(settings.Int(L"Render.Upscaler.Provider"),
 			    settings.Int(L"Render.Upscaler.Quality")))
 			{
 				set(L"Render.Upscaler.Provider", std::to_string(int(GDX12UpscalerProvider::TAA)));
@@ -1137,11 +1137,11 @@ class BistroApplication final : public App
 				if (technique.Id == BistroPlacement::TechniqueId::ReflectionProbes)
 					set(L"Render.ReflectionProbes.UseQualityPreset", "true");
 				int initial = choices.back();
-				if (performance || quality)
+				if (search)
 				{
-					if (technique.Id == BistroPlacement::TechniqueId::SunShadows) initial = performance ? 1024 : 2048;
+					if (technique.Id == BistroPlacement::TechniqueId::SunShadows) initial = medium ? 1024 : 2048;
 					else if (technique.Id == BistroPlacement::TechniqueId::LocalShadows)
-						initial = GetLocalShadowProfile(performance ? GDX12LocalShadowLevel::Medium : GDX12LocalShadowLevel::High).Face;
+						initial = GetLocalShadowProfile(medium ? GDX12LocalShadowLevel::Medium : GDX12LocalShadowLevel::High).Face;
 					else
 					{
 						initial = variable.GetInt();
@@ -1149,7 +1149,7 @@ class BistroApplication final : public App
 						{
 							const auto name = variable.GetEnumValueName(level);
 							if (name == "High") initial = level;
-							if (performance && (name == "Mid" || name == "Medium")) { initial = level; break; }
+							if (medium && (name == "Mid" || name == "Medium")) { initial = level; break; }
 						}
 					}
 				}
@@ -1159,7 +1159,7 @@ class BistroApplication final : public App
 			if (!CheckMemory(_memoryOutput, patch).empty())
 			{
 				for (const auto& [index, choices] : levels) patch[index].second = std::to_string(choices.front());
-				if (performance && launch->AllowUpscalers && !CheckMemory(_memoryOutput, patch).empty())
+				if (search && search->AllowUpscaledMemoryFallback && launch->AllowUpscalers && !CheckMemory(_memoryOutput, patch).empty())
 				{
 					set(L"Render.Upscaler.Provider", std::to_string(int(GDX12UpscalerProvider::NIS)));
 					set(L"Render.Upscaler.Quality", std::to_string(int(GDX12UpscalerQuality::Performance)));
@@ -1174,7 +1174,7 @@ class BistroApplication final : public App
 						if (CheckMemory(_memoryOutput, patch).empty()) break;
 					}
 				}
-				if (!performance && !quality && CheckMemory(_memoryOutput, patch).empty())
+				if (!search && CheckMemory(_memoryOutput, patch).empty())
 					for (const auto& [index, choices] : levels)
 						for (auto it = choices.rbegin(); it != choices.rend(); ++it)
 						{

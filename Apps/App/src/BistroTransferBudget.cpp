@@ -102,7 +102,7 @@ auto SampleFor(const Samples& sorted, uint64_t bytes)
 }
 }
 
-void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Clock::time_point deadline)
+void SearchStrategy::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Clock::time_point deadline)
 {
     if (_transferSubmissions) return;
     auto& journal = *_transferJournal;
@@ -298,7 +298,7 @@ void Search::CalibrateTransfers(BistroRender::QueueSubmission& submissions, Cloc
     journal.Config("TransferCalibration.Status", _transferPaths.empty() && _nativeTransferPaths.empty() && _jointTransfers.empty() ? "unavailable" : "see paths and samples");
 }
 
-void Search::ObserveTransferLayout(const Config& config, Size render, int presentOwner)
+void SearchStrategy::ObserveTransferLayout(const Config& config, Size render, int presentOwner)
 {
     if (!_transferSubmissions || render.first == 0 || render.second == 0) return;
     const PostMode mode{config.Owners[Post], config.Provider, config.Preset};
@@ -311,12 +311,12 @@ void Search::ObserveTransferLayout(const Config& config, Size render, int presen
     observe(_transferRenderSizes, mode, render);
 }
 
-bool Search::ShouldObserveTransferScene(const Trial& trial) const
+bool SearchStrategy::ShouldObserveTransferScene(const Trial& trial) const
 {
-    return trial.IsCalibration || (trial.Full && !RemotePhase() && !_transferSceneSource);
+    return trial.Full && !RemotePhase() && !_transferSceneSource;
 }
 
-void Search::FinishTransferScene(const Trial& trial, const Result& result)
+void SearchStrategy::FinishTransferScene(const Trial& trial, const Result& result)
 {
     if (!_transferSceneFrames || !ShouldObserveTransferScene(trial)) return;
     if (result.Valid && !result.MixedOwners && !result.Remote && trial.Settings == result.Settings)
@@ -344,7 +344,7 @@ void Search::FinishTransferScene(const Trial& trial, const Result& result)
     _particleDepthMayTransfer = false;
 }
 
-void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
+void SearchStrategy::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
     const std::array<std::array<bool, 2>, 2>& transparency, const std::array<std::array<bool, 2>, 2>& invariantTransparency,
     const std::array<std::array<bool, 2>, 2>& possibleTransparency,
     const std::array<std::array<uint64_t, 4>, 2>& wind, bool wboitAlwaysOwnsParticles, bool wboitMayOwnParticles,
@@ -373,7 +373,7 @@ void Search::ObserveTransferScene(unsigned lights, uint64_t waterPayload,
     ++_transferSceneFrames;
 }
 
-void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
+void SearchStrategy::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array<uint64_t, 4>, 3>& snapshots,
     uint64_t interaction, bool depth, unsigned population)
 {
     _particleDepthMayTransfer |= depth;
@@ -394,7 +394,7 @@ void Search::ObserveParticleTransfer(bool ownerDraw, const std::array<std::array
     }
 }
 
-struct Search::TransferTraffic
+struct SearchStrategy::TransferTraffic
 {
     struct Stream
     {
@@ -437,7 +437,7 @@ struct Search::TransferTraffic
     bool ProbeScheduleDeficit = false;
 };
 
-Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size render, std::optional<int> present) const
+SearchStrategy::TransferTraffic SearchStrategy::DescribeTraffic(const Config& config, Size render, std::optional<int> present) const
 {
     using namespace BistroRender;
     using Engine::UI::OffscreenFormat;
@@ -842,12 +842,12 @@ Search::TransferTraffic Search::DescribeTraffic(const Config& config, Size rende
     return traffic;
 }
 
-double Search::PerformanceTransferCost(const Config& config) const
+double SearchStrategy::TransferCost(const Config& config) const
 {
     if (!_transferSubmissions) return 0.;
     const int post = config.Owners[Post];
-    const auto mode = _qualityModes.find({post, config.Provider, config.Preset});
-    const auto render = mode == _qualityModes.end() ? _output : mode->second;
+    const auto mode = _imageModes.find({post, config.Provider, config.Preset});
+    const auto render = mode == _imageModes.end() ? _output : mode->second;
     const auto traffic = DescribeTraffic(config, render, post);
     double cost = 0.;
     for (const auto& [path, flow] : traffic.Flows)
@@ -862,12 +862,12 @@ double Search::PerformanceTransferCost(const Config& config) const
     return cost;
 }
 
-void Search::EstimateTransfers(Trial& trial)
+void SearchStrategy::EstimateTransfers(Trial& trial)
 {
     if (_transferAsyncQueues) EstimateTransfers(trial, _transferAsyncQueues->GetBool());
 }
 
-void Search::EstimateTransfers(Trial& trial, bool asyncQueues)
+void SearchStrategy::EstimateTransfers(Trial& trial, bool asyncQueues)
 {
     if (!_transferAnchor || !_transferJournal) return;
     trial.HasTransferEstimate = true;

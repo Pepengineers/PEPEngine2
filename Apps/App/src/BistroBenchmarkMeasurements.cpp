@@ -7,7 +7,7 @@
 std::string BistroBenchmark::RequestedWindowKey(const Window& window) const
 {
     std::ostringstream key;
-    if (PerformanceSearch()) key << "density-replay-v1 ";
+    if (ReplaysDensity()) key << "density-replay-v1 ";
     key << std::setprecision(17) << window.Id << ' ' << window.Begin << ' ' << window.End << ' ';
     _trial.Settings.WriteCacheKey(key);
     return key.str();
@@ -29,7 +29,7 @@ void BistroBenchmark::PreparePlacementWindow(const Window& window)
     }
     for (const auto& [name, value] : changes)
         _measurementChanges.emplace_back(std::filesystem::path(name).u8string(), value);
-    if (_calibrating || _trial.RequireLive) return;
+    if (_trial.RequireLive) return;
     auto windows = _store.LoadWindows(_measurementConditions, _measurementRequest);
     for (auto& record : windows)
         if (auto observed = UnpackWindowObservation(record.Key))
@@ -225,7 +225,7 @@ bool BistroBenchmark::CompatibleRemotePaths(const TrialMeasurements& saved) cons
     // Reuse only if every remote consumer seen in the source window is visible
     // after preparation. A different route phase or fallback requires live work.
     if (saved.Publications != _legMeasurements.Publications) return false;
-    const auto& placements = _placementSearch.Candidates();
+    const auto& placements = _placementSearch->Candidates();
     for (size_t i = 0; i < placements.size(); ++i)
     {
         const int requested = _trial.Settings.Owners[i];
@@ -262,7 +262,7 @@ void BistroBenchmark::AccumulatePlacementWindow(bool primary)
         windows.push_back(1000 * w.Seconds / w.Frames);
         intervals.insert(intervals.end(), w.PrimaryIntervals.begin(), w.PrimaryIntervals.end());
         auto& sample = evidence.emplace_back(BistroPlacement::Result::WindowEvidence{_window.Id, w.Activity});
-        const auto& placements = _placementSearch.Candidates();
+        const auto& placements = _placementSearch->Candidates();
         sample.Roles.resize(placements.size());
         for (size_t i = 0; i < placements.size(); ++i)
         {

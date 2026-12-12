@@ -19,6 +19,9 @@
     <ClInclude Include="src\BistroBenchmarkStorage.h" />
     <ClInclude Include="src\BistroBenchmarkModel.h" />
     <ClCompile Include="src\BistroPlacementSearch.cpp" />
+    <ClCompile Include="src\BistroQualityStrategy.cpp" />
+    <ClCompile Include="src\BistroPerformanceStrategy.cpp" />
+    <ClInclude Include="src\BistroSearchShared.h" />
     <ClCompile Include="src\Graph\RenderGraphCompiler.cpp" />
     <ClCompile Include="src\Graph\RenderGraphExecutor.cpp" />
     <ClCompile Include="src\Graph\QueueSubmission.cpp" />

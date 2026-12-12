@@ -89,7 +89,6 @@ class BistroBenchmark
         L"Render.AO.AsyncCompute", L"Render.Sky.AsyncCompute", L"Render.LightGrid.AsyncCompute", L"Render.Particles.AsyncCompute",
         L"Render.Water.AsyncCompute", L"Render.CloudPicture.AsyncCompute"};
     static constexpr double FinishReserve = 4;
-    static constexpr unsigned PlacementFullLimit = 2;
     static constexpr unsigned Cases = 1u << Techniques.size();
     inline static AutoConsoleVariable<float> FlightSeconds{L"App.Benchmark.FlightSeconds", 100.f,
         L"Flight duration excluding warmup, including the painting stops.",
@@ -211,7 +210,9 @@ public:
     void Initialize(World& world, BistroCharacters::Scene& characters, BistroRenderPipeline& pipeline,
         JobSystem& jobs, std::function<void(float)> replayPhysics);
     void RecordCpuUpdate(double seconds) { _cpuUpdateMs = seconds * 1000.; }
-    bool PerformanceSearch() const { return _stage == Stage::Placement && !_manualPlacement && _placementProfile == BistroPlacement::Performance; }
+    const BistroPlacement::SearchDefinition& SearchSettings() const { return BistroPlacement::DefinitionFor(_placementProfile); }
+    bool ReplaysDensity() const { return _stage == Stage::Placement && !_manualPlacement && SearchSettings().ReplayDensity; }
+    bool UsesAvailableMemory() const { return _stage == Stage::Placement && !_manualPlacement && SearchSettings().UseAvailableMemory; }
     void ReleaseScene();
     uint64_t LegNumber() const { return _legNumber; }
     void RequestCancel()
@@ -267,8 +268,7 @@ private:
     void CheckPlacementReconstruction(const BistroRenderPipeline&, GDX12UpscalerProvider);
     void ObservePlacementImage(RenderModule& render, BistroRenderPipeline& pipeline);
     void BeginPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        BistroPlacement::Trial trial, bool first = false);
-    void CapturePlacementWindows(World& world, BistroRenderPipeline& pipeline);
+        BistroPlacement::Trial trial);
     Window PlacementWindow(size_t index) const;
     void BeginPlacementLeg(World& world, BistroRenderPipeline& pipeline);
 
@@ -291,57 +291,22 @@ private:
     void ReportPlacementEvidence(BistroRenderPipeline& pipeline);
     void CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void WritePlacementTrialReport(BistroRenderPipeline& pipeline, std::string_view status);
-    bool UsesPostOwnerBudget() const
-    {
-        return _placementProfile != BistroPlacement::Quality && _placementSearch.RemoteUpscaled() &&
-            (_trial.InspectImage || _trial.PostComparison);
-    }
-    void AccountPostOwnerTrial(Clock::time_point now);
-    void SettlePlacementComparison(bool interrupted = false);
-    void ReleaseComparisonBudget(int owner);
-    double AvailablePlacementExtra() const;
-    bool TryUsePlacementExtra(Clock::time_point now, double required, const BistroPlacement::Config* inFlight = nullptr);
     BistroBenchmarkData::TrialWindow PlacementLegTiming(Clock::time_point now) const;
     void RecordTransferRetirement(Clock::time_point now, bool retired);
     void TrialField(std::string_view name, std::string_view value) { _journal.TrialField(_trial.Id, name, value); }
     void WritePlacementBudget();
-    double PlacementFullCost() const { return _warmup + Duration() + _placementSetupReserve; }
     double PlacementPhaseBudget() const
     {
         return BistroPlacement::IsUpscaled(_placementPhase) ? _comparisonBudgetPerGpu : _stageBaseSeconds;
     }
-    double PlacementFullReserve() const { return PlacementFullCost() + FinishReserve; }
-    double PlacementProbeCost() const { return _placementWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
-    double PlacementSupplementalCost() const { return _extraWindows.size() * (_warmup + 1 + _maxProbeSeconds) + 3 + _placementSetupReserve; }
-    double PerformanceWindowCost(bool extra) const
-    {
-        const auto& windows = extra ? _extraWindows : _windows;
-        double seconds = 0;
-        for (const auto& window : windows) seconds += _warmup + 1 + window.End - window.Begin + _performanceSetup;
-        return seconds;
-    }
-    double _performanceSetup = .5;
-    double PlacementProbeAndFullReserve() const { return PlacementProbeCost() + PlacementFullReserve(); }
-    double PlacementStageMinimum(bool hasControl) const
-    {
-        return PlacementProbeAndFullReserve() + (hasControl ? 0 : PlacementProbeCost());
-    }
-    static constexpr double SdkCheckCost = 2.;
-
     bool CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now);
-    void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        bool firstProbe = false);
+    void BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline);
     void ClosePlacementPhase();
     void AdvancePlacementPhase();
     void BeginPlacementStage();
-    bool IsLivePlacementLeader(bool upscaled) const;
     std::string PlacementPhasePrefix(size_t stage) const;
-    void ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        const BistroPlacement::Result& finalist);
     void NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
         Clock::time_point now = Clock::now());
-    void NextPlacementSearchTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-        Clock::time_point now);
 
     void Start(World& world, ConsoleModule& console, RenderModule& render, BistroRenderPipeline& pipeline,
         ::Window& window, Action action);
@@ -457,43 +422,22 @@ private:
     float _paintingHold = 5;
     bool _multiGPU = false;
     bool _inspectorWasVisible = false;
-    bool _manualPlacement = false, _manualGpuTimings = false, _calibrating = false, _placementWaitsOpen = false;
+    bool _manualPlacement = false, _manualGpuTimings = false, _placementWaitsOpen = false;
     bool _placementInitialProbesReady = false;
     std::optional<Clock::time_point> _transferRetirementStarted;
     BistroRender::CompletionToken _placementPreparationFence;
     SearchPhase _placementPhase = SearchPhase::LocalNative;
     size_t _placementWindowIndex = 0, _trialWindowCount = 0;
-    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _phaseDeadline, _comparisonDeadline,
-        _phaseStarted, _phaseExtraStart, _trialExtraStart;
+    Clock::time_point _trialStarted, _placementLegStarted, _placementDeadline, _phaseDeadline, _phaseStarted;
     std::vector<int> _placementStages;
     size_t _placementStage = 0;
-    double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0, _phaseComparisonSeconds = 0;
-    bool _qualityWarmingUp = false;
-    double _remoteModeBudget = 0, _remoteBudget = 0;
+    double _stageBaseSeconds = 0, _stageCarry = 0, _stageSpent = 0;
+    bool _placementWarmingUp = false;
     unsigned _fullRouteAttempts = 0;
-    bool _finalizingPlacement = false, _finalistsPrepared = false;
-    std::optional<BistroPlacement::Config> _livePlacement;
-    double _releasedComparisonSeconds = 0, _extraPlacementSpent = 0;
-    double _nativeStageExtraBudget = 0;
     double _comparisonBudgetPerGpu = 0, _maxProbeSeconds = 0;
-    struct ComparisonBudget
-    {
-        Clock::time_point Started{};
-        double Spent = 0;
-        bool Released = false;
-    };
-    std::map<int, ComparisonBudget> _comparisonBudgets;
-    bool _imageOwnerActive = false;
     BistroRender::Id _trialPostDevice = 0;
     std::string _trialPostLabel;
-    double _placementSetupReserve = 2;
-    double _primaryPostReserveSeconds = 0;
-    struct PlacementCheckpoint
-    {
-        Window Range;
-        std::function<void()> Restore;
-    };
-    std::array<PlacementCheckpoint, 8> _placementWindows;
+    std::array<Window, 8> _placementWindows;
     void PreparePerformanceCheckpoints(World& world, BistroRenderPipeline& pipeline);
     void SetPerformanceDensity(World& world, BistroRenderPipeline& pipeline, BistroPlacement::Level density);
     void RestorePerformanceWindow();
@@ -514,7 +458,7 @@ private:
     std::function<void()> _replayScene;
     size_t _startupBodies = 0;
     uint64_t _startupLayout = 14695981039346656037ull;
-    BistroPlacement::Search _placementSearch;
+    std::unique_ptr<BistroPlacement::SearchStrategy> _placementSearch;
     BistroPlacement::Trial _trial;
     BistroPlacement::Result _trialResult;
     std::array<bool, std::size(BistroPlacement::Techniques)> _placementSeenOnRoute{};

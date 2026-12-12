@@ -19,34 +19,34 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
     _placementStages = {-1};
     if (_multiGPU) _placementStages.insert(_placementStages.end(), adapters.begin(), adapters.end());
     _placementStage = 0;
-    _stageCarry = _stageSpent = _phaseComparisonSeconds = 0;
-    _remoteBudget = _remoteModeBudget = 0;
+    _stageCarry = _stageSpent = 0;
     _fullRouteAttempts = 0;
-    _finalizingPlacement = _finalistsPrepared = false;
-    _livePlacement.reset();
-    _releasedComparisonSeconds = _extraPlacementSpent = 0;
-    _phaseStarted = _phaseExtraStart = _trialExtraStart = {};
-    _calibrating = false;
-    const bool phased = !manual;
-    _qualityWarmingUp = phased;
+    _phaseStarted = {};
+    _placementWarmingUp = !manual;
     _placementSeenOnRoute = {};
     _transferRetirementStarted.reset();
     _reportedMeasuredPeers.clear();
-    _placementSearch = BistroPlacement::Search(_placementProfile, _launch.Level->Techniques);
-    _placementSetupReserve = 2;
-    _performanceSetup = .5;
-    _primaryPostReserveSeconds = 0;
-    _comparisonBudgets.clear();
-    _imageOwnerActive = false;
-    _comparisonDeadline = {};
     _trial = {};
     _placementWaitsOpen = false;
     if (!manual)
     {
+        _placementSearch = SearchSettings().Create(_launch.Level->Techniques);
+        BistroPlacement::RouteTiming timing{};
+        timing.Warmup = _warmup;
+        timing.Duration = Duration();
+        timing.FinishReserve = FinishReserve;
+        timing.LongestWindow = _maxProbeSeconds;
+        static_assert(std::tuple_size_v<Windows> == std::tuple_size_v<decltype(timing.Primary)>);
+        for (size_t i = 0; i < _windows.size(); ++i)
+        {
+            timing.Primary[i] = {_windows[i].Begin, _windows[i].End};
+            timing.Supplemental[i] = {_extraWindows[i].Begin, _extraWindows[i].End};
+        }
+        _placementSearch->SetRouteTiming(timing);
         _journal.Config("Profile", BistroPlacement::ProfileName[_placementProfile]);
         Report("TargetFps", BistroPlacement::TargetFps[_placementProfile]);
         _journal.Config("MinimumFps", RunJournal::Number(BistroPlacement::Threshold[_placementProfile]));
-        if (PerformanceSearch()) _journal.Config("MaximumP95ms", "20");
+        if (const auto limit = SearchSettings().MaximumP95) _journal.Config("MaximumP95ms", std::to_string(limit));
     }
     _initialScene = CaptureScene(world, pipeline);
     ConsoleVariablePatch patch{{L"Render.Sky.SunCycle.Enabled", "false"}};
@@ -87,7 +87,6 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
                 if (index >= 0) preferredProviders.emplace(index, vendorProvider(index + 1));
             for (const auto& [owner, provider] : preferredProviders)
             {
-                if (!phased) _comparisonBudgets.try_emplace(owner);
                 const auto prefix = "ReconstructionOwner." + std::to_string(owner) + ".";
                 _journal.Config(prefix + "Device", submissions.AdapterLabel(owner < 0 ? 0 : owner + 1));
                 _journal.Config(prefix + "PreferredProvider", std::to_string(provider));
@@ -134,12 +133,12 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
                     _journal.Config(key, status + std::filesystem::path(error.ToString()).u8string());
                 }
             }
-        _placementSearch.Start(console, _launch.Output, adapters, _multiGPU, fixedWaterSubsteps,
+        _placementSearch->Start(console, _launch.Output, adapters, _multiGPU, fixedWaterSubsteps,
             render.UsesSkinningPoseRatePreset(), shadowNames, _journal, _launch.AllowUpscalers, std::move(preferredProviders),
             std::move(support));
         const auto local = LocalAdapters(console);
         patch.insert(patch.end(), local.begin(), local.end());
-        const auto controlled = _placementSearch.ControlledSettings();
+        const auto controlled = _placementSearch->ControlledSettings();
         wchar_t executable[32768]{};
         const auto exeLength = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
         if (!exeLength || exeLength == std::size(executable))
@@ -167,10 +166,10 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
         }
         for (size_t technique = 0; technique < std::size(BistroPlacement::Techniques); ++technique)
             for (auto level : {BistroPlacement::Off, BistroPlacement::Low, BistroPlacement::Medium, BistroPlacement::High, BistroPlacement::Epic})
-                conditions << ' ' << _placementSearch.QualityValue(technique, level);
+                conditions << ' ' << _placementSearch->QualityValue(technique, level);
         conditions << "\nparticle quality populations";
         for (auto level : {BistroPlacement::Off, BistroPlacement::Low, BistroPlacement::Medium, BistroPlacement::High, BistroPlacement::Epic})
-            conditions << ' ' << _placementSearch.ParticlePopulation(level);
+            conditions << ' ' << _placementSearch->ParticlePopulation(level);
         auto renderConditions = RenderConfig(console);
         std::sort(renderConditions.begin(), renderConditions.end());
         _measurementDefaults.clear();
@@ -187,22 +186,19 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
                 conditions << '\n' << std::quoted(std::filesystem::path(name).u8string()) << ' ' << std::quoted(value);
         conditions << "\nstartup-scene probe windows";
         _measurementConditions = conditions.str();
-        if (PerformanceSearch()) PreparePerformanceCheckpoints(world, pipeline);
-        _trial = _placementSearch.InitialTrial(_memoryCheck);
-        _calibrating = _trial.IsCalibration;
-        for (const auto& [name, value] : _placementSearch.Patch(_trial.Settings))
+        if (ReplaysDensity()) PreparePerformanceCheckpoints(world, pipeline);
+        _trial = _placementSearch->InitialTrial(_memoryCheck);
+        for (const auto& [name, value] : _placementSearch->Patch(_trial.Settings))
         {
             const auto existing = std::find_if(patch.begin(), patch.end(), [&](const auto& entry) { return entry.first == name; });
             // Save all search controls for restoration. The search admits its first probe like every later candidate.
             if (existing == patch.end())
-                patch.emplace_back(name, _calibrating ? value : console.FindConsoleVariable(name).GetString());
-            else if (_calibrating) existing->second = value;
+                patch.emplace_back(name, console.FindConsoleVariable(name).GetString());
         }
         _stageBaseSeconds = PlacementBudgetSeconds.GetValue();
         _comparisonBudgetPerGpu = ComparisonBudgetSeconds.GetValue();
         const double total = _stageBaseSeconds * _placementStages.size() + (_launch.AllowUpscalers ? _comparisonBudgetPerGpu * _placementStages.size() : 0.);
         _placementDeadline = _started + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(total - FinishReserve));
-        if (!phased) _phaseStarted = _started;
         _phaseDeadline = std::min(_placementDeadline, _started + std::chrono::ceil<Clock::duration>(
             std::chrono::duration<double>(_stageBaseSeconds - FinishReserve)));
         WritePlacementBudget();
@@ -218,35 +214,12 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             _stageBaseSeconds + (_launch.AllowUpscalers ? _comparisonBudgetPerGpu : 0.)));
         _journal.Config("SkinningOwnerRestriction", "Remote skinning selection is startup-only; search uses scene GPU");
         _journal.Config("SceneOwnerRestriction", "The scene adapter is fixed at application startup");
-        if (_calibrating && Seconds(Clock::now(), _phaseDeadline) < PlacementFullCost())
-        {
-            const auto* reason = "stage budget cannot fit Native calibration and full-route confirmation";
-            _journal.Config("PlacementStage.0.NativeStatus", reason);
-            Stop(world, console, pipeline, "insufficient time", reason);
-            return;
-        }
-        if (_calibrating && _memoryCheck)
-            if (const auto reason = _memoryCheck(patch); !reason.empty())
-            {
-                _journal.Config("PlacementStage.0.NativeStatus", reason);
-                Stop(world, console, pipeline, "memory budget", reason);
-                return;
-            }
         if (const auto result = console.ApplyPatch(patch, &_previous); !result.Error.empty())
             throw std::runtime_error(result.Error);
-        const auto transferDeadline = (std::min)(_phaseDeadline - std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(PlacementFullCost())), Clock::now() + std::chrono::seconds(2));
-        if (_multiGPU) _placementSearch.SetTransferLindenResponses(pipeline.BenchmarkLindenResponsePayloads());
-        _placementSearch.CalibrateTransfers(submissions, phased ? Clock::now() + std::chrono::seconds(2) : transferDeadline);
+        if (_multiGPU) _placementSearch->SetTransferLindenResponses(pipeline.BenchmarkLindenResponsePayloads());
+        _placementSearch->CalibrateTransfers(submissions, Clock::now() + std::chrono::seconds(2));
         if (!submissions.TransferCalibrationRetired()) _transferRetirementStarted = Clock::now();
         else if (_multiGPU) _journal.Config("TransferCalibration.RetirementSeconds", "0");
-        if (_calibrating && Seconds(Clock::now(), _phaseDeadline) < PlacementFullCost())
-        {
-            const auto* reason = "stage budget cannot fit Native route after transfer calibration";
-            _journal.Config("PlacementStage.0.NativeStatus", reason);
-            Stop(world, console, pipeline, "insufficient time", reason);
-            return;
-        }
     }
     else
     {
@@ -254,28 +227,18 @@ void BistroBenchmark::StartPlacement(World& world, ConsoleModule& console, const
             throw std::runtime_error(result.Error);
         _trial = {1, {}, "current settings", true};
     }
-    if (phased)
+    if (!manual)
         NextPlacementTrial(world, console, pipeline);
-    else if (!manual && !_calibrating)
-        BeginNextPlacementPhase(world, console, pipeline, true);
     else
-        BeginPlacementTrial(world, console, pipeline, _trial, true);
+        BeginPlacementTrial(world, console, pipeline, _trial);
 }
 
 void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-    BistroPlacement::Trial trial, bool first)
+    BistroPlacement::Trial trial)
 {
     _trial = std::move(trial);
-    if (!_manualPlacement && _trial.Full && !_trial.IsCalibration) _finalizingPlacement = true;
     _placementAdmissionRejected = false;
     _trialStarted = Clock::now();
-    if (_placementSearch.SingleStageConfirmation() && _placementSearch.ExtraPlacementActive() && !_trial.PrimaryPostControl)
-        _trial.ExpectedPresentOwner = _placementSearch.ExtraPresentOwner(_trial.Settings);
-    if (UsesPostOwnerBudget())
-    {
-        _comparisonBudgets.at(_trial.Settings.Owners[BistroPlacement::Post]).Started = _trialStarted;
-        TrialField("BudgetSource", "Post adapter upscaler reserve");
-    }
     _trialPostDevice = 0;
     _trialResult = {};
     _trialResult.Id = _trial.Id;
@@ -286,7 +249,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     _trialMeasurements = {};
     _extraPlacementsSeen.assign(_trial.Settings.Owners.size(), false);
     _scheduleEvidence.clear();
-    _trialWindowCount = (_trial.ExtendedWindows || _trial.PlacementRecheck) ? _placementWindows.size() : _windows.size();
+    _trialWindowCount = _trial.PlacementRecheck ? _placementWindows.size() : _windows.size();
     _trialConfig.clear();
     _trialParticlePopulation = 0;
     _trialCpuMs = 0;
@@ -299,7 +262,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     _trialCompletedPasses = 0;
     _trialPending = true;
     TrialField("Purpose", BistroPlacement::PurposeName(_trial.Purpose()));
-    if (_qualityWarmingUp) TrialField("BudgetSource", "preliminary warmup");
+    if (_placementWarmingUp) TrialField("BudgetSource", "preliminary warmup");
     TrialField("CandidateClass", BistroPlacement::CandidateClassName(_trial.Candidate));
     TrialField("Phase", std::to_string(unsigned(_placementPhase)));
     if (!_manualPlacement)
@@ -310,7 +273,6 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         if (peer >= 0)
             TrialField("AddedAdapter", pipeline.BenchmarkSubmissions().AdapterLabel(peer + 1));
     }
-    _trialExtraStart = _phaseDeadline > _phaseExtraStart ? _phaseExtraStart : Clock::time_point{};
     if (_trial.SourceTrial) TrialField("SourceTrial", std::to_string(_trial.SourceTrial));
     if (_trial.SourcePass) TrialField("SourcePassId", std::to_string(_trial.SourcePass));
     if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", "probe started");
@@ -319,30 +281,22 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
         _trial.PlacementRecheck ? "additional common windows" : "common windows");
     TrialField("PacketTimingRequested", ManualGpuTimings() ? "true" : "false");
     const auto shadowCeiling = _manualPlacement ? console.FindConsoleVariable(L"Render.Shadows.Local.Resolution").GetInt() :
-        _placementSearch.QualityValue(BistroPlacement::LocalShadowQuality, _trial.Settings.Levels[BistroPlacement::LocalShadowQuality]);
+        _placementSearch->QualityValue(BistroPlacement::LocalShadowQuality, _trial.Settings.Levels[BistroPlacement::LocalShadowQuality]);
     TrialField("RequestedLocalShadowCeiling", std::to_string(shadowCeiling));
     if (!_manualPlacement)
     {
-        if (!first)
-            pipeline.RetireBenchmarkSunAtlases(_placementSearch.QualityValue(BistroPlacement::SunShadowQuality,
-                _trial.Settings.Levels[BistroPlacement::SunShadowQuality]), _trial.Settings.Owners[BistroPlacement::SunShadow],
-                _trial.Settings.Sync[BistroPlacement::SunShadow] == int(ShadowCrossSync::Latest),
-                _placementProfile == BistroPlacement::Quality && _placementPhase == SearchPhase::RemoteUpscaled);
-        if (_trial.Comparison)
-        {
-            TrialField("ReconstructionComparison", std::to_string(_trial.Comparison));
-            TrialField("ComparisonRole", _trial.Reference ? "reference" : _trial.Full ? "challenger final" : "challenger probe");
-        }
+        pipeline.RetireBenchmarkSunAtlases(_placementSearch->QualityValue(BistroPlacement::SunShadowQuality,
+            _trial.Settings.Levels[BistroPlacement::SunShadowQuality]), _trial.Settings.Owners[BistroPlacement::SunShadow],
+            _trial.Settings.Sync[BistroPlacement::SunShadow] == int(ShadowCrossSync::Latest),
+            _placementSearch->RetryShadowResize());
         const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
         _trialPostLabel = pipeline.BenchmarkSubmissions().AdapterLabel(owner < 0 ? 0 : owner + 1);
         TrialField("RequestedPostDevice", _trialPostLabel);
-        if (!first)
         {
-            const auto patch = _placementSearch.Patch(_trial.Settings);
+            const auto patch = _placementSearch->Patch(_trial.Settings);
             const auto reason = _memoryCheck ? _memoryCheck(patch) : std::string{};
             if (!reason.empty())
             {
-                AccountPostOwnerTrial(Clock::now());
                 _trialResult.Valid = false;
                 _trialPending = _frameConfigPending = _legOpen = _legDone = false;
                 _frames.clear();
@@ -354,20 +308,13 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
                 TrialField("FailureCode", std::to_string(int(_trialFailure)));
                 TrialField("Status", ReasonText(_trialFailure));
                 if (_trial.HasTransferEstimate) TrialField("TransferBudget.Outcome", ReasonText(_trialFailure));
-                if (_trial.InspectImage)
-                {
-                    if (!_qualityWarmingUp && _placementProfile == BistroPlacement::Quality)
-                        _placementSearch.RecordImageMode(_trial, std::nullopt, _journal);
-                }
-                else
-                    _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure,
-                        _trialExtraStart != Clock::time_point{});
+                if (!_trial.InspectImage)
+                    _placementSearch->Record(_trial, _trialResult, _journal, _trialFailure);
                 _store.Publish(_journal);
                 _placementAdmissionRejected = true;
                 return;
             }
             Apply(console, patch);
-            _livePlacement.reset();
         }
         if (_trial.InspectImage)
         {
@@ -379,7 +326,7 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
             _store.SetMeasuring(true);
             return;
         }
-        if (PerformanceSearch())
+        if (ReplaysDensity())
         {
             SetPerformanceDensity(world, pipeline, _trial.Settings.Density);
             const auto [people, foxes] = _characters->Population();
@@ -392,14 +339,14 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
             TrialField("CPU.PhysicsCategory", std::to_string(int(_trial.Settings.Density)));
         }
         pipeline.ResetBenchmarkProbeCaptures();
-        const auto [width, height] = _placementSearch.Output();
-        if (!_placementSearch.RemotePhase())
+        const auto [width, height] = _placementSearch->Output();
+        if (!_placementSearch->RemotePhase())
             Log::Info("BistroBenchmark", "SingleGPU ", BistroPlacement::ProfileName[_placementProfile], " trial ", _trial.Id, "; ", _trial.Source,
                 "; requested output=", width, "x", height, "; provider=", _trial.Settings.Provider,
                 "; preset=", _trial.Settings.Preset);
     }
     _trialRequested = RenderConfig(console);
-    if (!_manualPlacement && _trial.Full && !_trial.IsCalibration)
+    if (!_manualPlacement && _trial.Full)
         _journal.Config(PlacementPhasePrefix(_placementStage) + ".FullRouteAttempts",
             std::to_string(++_fullRouteAttempts));
     for (const auto& [name, value] : _trialRequested)
@@ -411,19 +358,9 @@ void BistroBenchmark::BeginPlacementTrial(World& world, ConsoleModule& console, 
     BeginPlacementLeg(world, pipeline);
 }
 
-void BistroBenchmark::CapturePlacementWindows(World& world, BistroRenderPipeline& pipeline)
-{
-    for (auto& window : _placementWindows)
-    {
-        const double snapshot = std::max(0., window.Range.Begin - _warmup - 1.);
-        if (window.Restore || _routeTime < snapshot) continue;
-        window.Restore = snapshot == 0 ? _replayScene : CaptureScene(world, pipeline);
-    }
-}
-
 BistroBenchmark::Window BistroBenchmark::PlacementWindow(size_t index) const
 {
-    return _placementWindows.at(index).Range;
+    return _placementWindows.at(index);
 }
 
 void BistroBenchmark::BeginPlacementLeg(World& world, BistroRenderPipeline& pipeline)
@@ -588,7 +525,7 @@ void BistroBenchmark::ObservePlacement(BistroRenderPipeline& pipeline)
     for (size_t i = 0; i < activity.size(); ++i)
     {
         measurements.Activity[i] |= effectiveActivity[i] && (_manualPlacement || _trial.Settings.Levels[i] != BistroPlacement::Off);
-        if (!_manualPlacement && !_placementSearch.RemotePhase()) _placementSeenOnRoute[i] |= measurements.Activity[i];
+        if (!_manualPlacement && !_placementSearch->RemotePhase()) _placementSeenOnRoute[i] |= measurements.Activity[i];
     }
 }
 
@@ -642,7 +579,7 @@ void BistroBenchmark::ObservePlacementImage(RenderModule& render, BistroRenderPi
         }
         if (_trialFailure == TrialFailure::None)
         {
-            if (_trialParticlePopulation != _placementSearch.ParticlePopulation(
+            if (_trialParticlePopulation != _placementSearch->ParticlePopulation(
                 _trial.Settings.Levels[size_t(BistroPlacement::TechniqueId::Particles)]))
                 _trialFailure = TrialFailure::RenderSettingsChanged;
             else if (_trial.ExpectedRender.first && _trialResult.Render != _trial.ExpectedRender)
@@ -673,7 +610,7 @@ void BistroBenchmark::CheckPlacementReconstruction(const BistroRenderPipeline& p
 
 bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPipeline& pipeline, Clock::time_point now)
 {
-    if (_legDone && !_calibrating) return false;
+    if (_legDone) return false;
     if (!_legConfigured)
     {
         _legConfigured = true;
@@ -684,7 +621,7 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
         }
         else if (_trialFailure == TrialFailure::None && _trialConfig != EffectiveConfig(render))
             _trialFailure = TrialFailure::DisplayChanged;
-        if (_trialFailure != TrialFailure::None && !_calibrating)
+        if (_trialFailure != TrialFailure::None)
         {
             _elapsed = Seconds(_legStarted, now);
             _legDone = true;
@@ -707,25 +644,25 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
     if (_trialFailure == TrialFailure::None && particlePopulation != _trialParticlePopulation)
         _trialFailure = TrialFailure::RenderSettingsChanged;
     CheckPlacementReconstruction(pipeline, provider);
-    if (_trialFailure != TrialFailure::None && !_calibrating)
+    if (_trialFailure != TrialFailure::None)
     {
         _legDone = true;
         return false;
     }
     ObservePlacement(pipeline);
-    if (_multiGPU && !_manualPlacement && _placementSearch.ShouldObserveTransferScene(_trial))
+    if (_multiGPU && !_manualPlacement && _placementSearch->ShouldObserveTransferScene(_trial))
     {
         for (const bool ownerDraw : {false, true})
         {
             const auto [snapshots, interaction, depth] = pipeline.BenchmarkParticleTransfer(ownerDraw);
-            _placementSearch.ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth, particlePopulation);
+            _placementSearch->ObserveParticleTransfer(ownerDraw, snapshots, interaction, depth, particlePopulation);
         }
         const auto [lights, waterPayload, transparency, wind, atmosphere, sun] = pipeline.BenchmarkTransferScene();
-        _placementSearch.ObserveTransferScene(lights, waterPayload, transparency.Observed, transparency.Invariant,
+        _placementSearch->ObserveTransferScene(lights, waterPayload, transparency.Observed, transparency.Invariant,
             transparency.Possible, wind, transparency.AlwaysOwnsParticles, transparency.MayOwnParticles, atmosphere, sun);
-        if (!_placementSearch.HasTransferAtmosphere())
+        if (!_placementSearch->HasTransferAtmosphere())
             if (const auto payloads = pipeline.BenchmarkAtmospherePayloads())
-                _placementSearch.SetTransferAtmosphere(*payloads);
+                _placementSearch->SetTransferAtmosphere(*payloads);
     }
     if (!_manualPlacement)
     {
@@ -739,18 +676,15 @@ bool BistroBenchmark::RecordPlacementFrame(RenderModule& render, BistroRenderPip
                 return false;
             }
         }
-        if (PerformanceSearch() && _frames.empty())
+        if (_frames.empty())
         {
-            const double preparation = std::max(0., Seconds(_placementLegStarted, _legStarted));
-            _performanceSetup = std::max(.25, _performanceSetup * .75 + preparation * .25);
-            if (_trial.Full) _placementSetupReserve = std::max(2., preparation);
+            const double setup = std::max(0., Seconds(_placementLegStarted, _legStarted));
+            if (const auto duration = _placementSearch->ObservePreparation(_trial.Full, _placementWindowIndex,
+                setup, Seconds(_trialStarted, now)))
+                _preparationSeconds = duration;
         }
-        if (!PerformanceSearch() && _placementSearch.RemotePhase() && _placementWindowIndex == 0 && _frames.empty())
-            _placementSetupReserve = std::max(_placementSetupReserve, Seconds(_trialStarted, now) - _warmup);
-        if (_placementSearch.HighFirst() && _placementWindowIndex == 0 && _frames.empty())
-            _preparationSeconds = Seconds(_trialStarted, now);
         _legMeasurements.Freshness.Observe(pipeline.BenchmarkProbeFrame(), now);
-        if (PerformanceSearch()) _trialCpuMs += _cpuUpdateMs;
+        if (ReplaysDensity()) _trialCpuMs += _cpuUpdateMs;
         const auto bytes = pipeline.BenchmarkTransferBytes();
         for (size_t i = 0; i < bytes.size(); ++i) _legMeasurements.TransferBytes[i] += bytes[i];
     }
@@ -764,16 +698,15 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
     _store.SetMeasuring(false);
     if (_trial.InspectImage)
     {
-        AccountPostOwnerTrial(Clock::now());
         const auto available = _trialFailure == TrialFailure::SdkBudget ? std::nullopt : std::optional{_trialSdkFrameVerified};
         if (available.value_or(false))
         {
-            _placementSearch.ObserveTransferLayout(_trial.Settings, _trialResult.Render, _trialResult.PresentOwner);
+            _placementSearch->ObserveTransferLayout(_trial.Settings, _trialResult.Render, _trialResult.PresentOwner);
         }
-        if (_qualityWarmingUp)
-            _placementSearch.RecordQualityWarmup(_trial, available.value_or(false) ? std::optional{_trialResult.Render} : std::nullopt);
+        if (_placementWarmingUp)
+            _placementSearch->RecordWarmup(_trial, available.value_or(false) ? std::optional{_trialResult.Render} : std::nullopt);
         else
-            _placementSearch.RecordImageMode(_trial, available, _journal);
+            _placementSearch->RecordImageMode(_trial, available, _journal);
         if (!_trialConfig.empty())
         {
             const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
@@ -856,17 +789,12 @@ void BistroBenchmark::CompletePlacementLeg(World& world, ConsoleModule& console,
         if (!_manualPlacement)
             _trialResult.CommonPlacementsConsumed = PlacementPublicationsConsumed();
         const double fps = measurements.Frames / measurements.Seconds;
-        const auto threshold = BistroPlacement::Threshold[_placementProfile];
-        bool missing = _placementSearch.RemotePhase() && !_trialResult.CommonPlacementsConsumed;
+        bool missing = _placementSearch->RemotePhase() && !_trialResult.CommonPlacementsConsumed;
         for (size_t i = 0; i < _placementSeenOnRoute.size(); ++i)
             missing |= _placementSeenOnRoute[i] && _trial.Settings.Levels[i] != BistroPlacement::Off &&
                 !_trialResult.Activity[i];
         const auto p95 = BistroBenchmarkData::MeasureP95(measurements.PrimaryIntervals);
-        const bool borderlineTail = PerformanceSearch() && p95 >= 19.2 && p95 <= 20.8;
-        const bool fits = !PerformanceSearch() || Seconds(Clock::now(), _phaseDeadline) >=
-            _placementSearch.PerformanceRouteReserve(PlacementFullReserve()) + PerformanceWindowCost(true);
-        const bool borderlineFps = PerformanceSearch() ? fps >= 57.6 && fps <= 62.4 : std::abs(fps - threshold) <= threshold * .04;
-        if (fits && (missing || borderlineTail || borderlineFps))
+        if (_placementSearch->ExtendProbe(fps, p95, missing, _placementSearch->Budget(Seconds(Clock::now(), _phaseDeadline))))
             _trialWindowCount = _placementWindows.size();
     }
     if (_trialFailure == TrialFailure::None && !_trial.Full && _placementWindowIndex < _trialWindowCount)
@@ -891,7 +819,7 @@ bool BistroBenchmark::PlacementPublicationConsumed(const TrialMeasurements& meas
 {
     const auto peer = _trial.Settings.Owners[role];
     if (peer < 0) return true;
-    const auto& name = _placementSearch.Candidates()[role].Owner;
+    const auto& name = _placementSearch->Candidates()[role].Owner;
     const auto active = measurements.ActiveOwners.find(name);
     const auto useful = measurements.UsefulOwners.find(name);
     const auto device = BistroRender::Id(peer + 1);
@@ -932,7 +860,6 @@ void BistroBenchmark::ReportPlacementEvidence(BistroRenderPipeline& pipeline)
 
 void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
-    AccountPostOwnerTrial(Clock::now());
     auto& measurements = _trialMeasurements;
     _trialResult.Remote = std::any_of(measurements.UsefulOwners.begin(), measurements.UsefulOwners.end(), [](const auto& entry) {
             return std::any_of(entry.second.begin(), entry.second.end(), [](auto owner) { return owner != 0; });
@@ -944,12 +871,12 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
         _trialResult.ShadowTexels = double(std::accumulate(texels.begin(), texels.end(), uint64_t{0})) / totalSamples;
     for (size_t i = 0; i < samples.size(); ++i)
         if (samples[i]) _trialResult.SectionShadowTexels[i] = double(texels[i]) / samples[i];
-    const bool remote = _placementSearch.RemotePhase();
+    const bool remote = !_manualPlacement && _placementSearch->RemotePhase();
     if (!_manualPlacement && !remote && _trialResult.Remote && _trialFailure == TrialFailure::None)
         _trialFailure = TrialFailure::UnexpectedCrossGpuWork;
     if (!_manualPlacement)
     {
-        const auto& placements = _placementSearch.Candidates();
+        const auto& placements = _placementSearch->Candidates();
         for (size_t i = 0; i < placements.size(); ++i)
         {
             const auto& placement = placements[i];
@@ -991,7 +918,7 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
                     evidence->second.size() > 1 ? "mixed owners" : "confirmed");
             }
         }
-        _trialResult.Settings = _placementSearch.EffectiveConfig(std::move(_trialResult.Settings));
+        _trialResult.Settings = _placementSearch->EffectiveConfig(std::move(_trialResult.Settings));
     }
     if (_trial.PlacementRecheck) _trialResult.CommonPlacementsConsumed = PlacementPublicationsConsumed();
     _trialResult.ExtraPlacementsConsumed = !_trialResult.ExtraWindowFrameMs.empty() &&
@@ -1009,7 +936,7 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
         _trialResult.OverTargetPct = 100. * slowFrames / measurements.PrimaryIntervals.size();
     }
     if (_trialFailure == TrialFailure::None && _trialResult.Fps <= 0) _trialFailure = TrialFailure::NoRenderedSamples;
-    if (PerformanceSearch())
+    if (ReplaysDensity())
     {
         if (measurements.Frames) _trialResult.CpuMs = _trialCpuMs / measurements.Frames;
         _trialResult.ReflectionAgeSamples = measurements.Freshness.AgeSamples;
@@ -1017,12 +944,9 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
             _trialResult.ReflectionAgeMs = measurements.Freshness.MeanAgeSumMs / measurements.Freshness.AgeSamples;
         TrialField("CPU.MeanUpdateMs", RunJournal::Number(_trialResult.CpuMs));
     }
-    if (_trialFailure == TrialFailure::None && !_manualPlacement && !PerformanceSearch() && measurements.Freshness.Missed[_placementProfile])
+    if (_trialFailure == TrialFailure::None && !_manualPlacement && _placementSearch->RejectMissedDeadline() && measurements.Freshness.Missed[_placementProfile])
         _trialFailure = TrialFailure::ReflectionDeadlineMissed;
     if (!_manualPlacement) ReportPlacementEvidence(pipeline);
-    if (_trial.Comparison && _trialFailure == TrialFailure::None &&
-        (_trial.Settings.Owners != _trialResult.Settings.Owners || _trial.Settings.Sync != _trialResult.Settings.Sync))
-        TrialField("ComparisonEligibility", "effective placement differs from requested layout");
     _trialResult.Valid = _trialFailure == TrialFailure::None;
     if (!_manualPlacement || _trialResult.Valid)
     {
@@ -1034,7 +958,7 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
             TrialField("OverTargetPct", RunJournal::Number(*_trialResult.OverTargetPct));
     }
     WritePlacementTrialReport(pipeline, _trialResult.Valid ? "measured" : ReasonText(_trialFailure));
-    if (!_manualPlacement && !_placementSearch.RemotePhase())
+    if (!_manualPlacement && !_placementSearch->RemotePhase())
         Log::Info("BistroBenchmark", "SingleGPU ", BistroPlacement::ProfileName[_placementProfile], " trial ", _trial.Id,
             "; effective output=", _trialResult.Output.first, "x", _trialResult.Output.second,
             "; render=", _trialResult.Render.first, "x", _trialResult.Render.second,
@@ -1046,25 +970,12 @@ void BistroBenchmark::CompletePlacementTrial(World& world, ConsoleModule& consol
         return;
     }
     _trialResult.PassId = _trialLastPass;
-    if (_trialResult.Valid && !_trialResult.Reused && !_trialResult.MixedOwners && !_trial.InspectImage && _trialLastPass)
-        _livePlacement = _trialResult.Settings;
     if (_trialResult.Valid && !_trialResult.Reused)
-        _placementSearch.ObserveTransferLayout(_trialResult.Settings, _trialResult.Render, _trialResult.PresentOwner);
-    _placementSearch.Record(_trial, _trialResult, _journal, _trialFailure, _trialExtraStart != Clock::time_point{});
-    if (auto references = _placementSearch.TakeReferenceUpdate())
+        _placementSearch->ObserveTransferLayout(_trialResult.Settings, _trialResult.Render, _trialResult.PresentOwner);
+    _placementSearch->Record(_trial, _trialResult, _journal, _trialFailure);
+    if (auto references = _placementSearch->TakeReferenceUpdate())
         _store.SaveReferences(_measurementConditions, _placementProfile, std::move(*references));
     _store.Publish(_journal);
-    if (_calibrating)
-    {
-        _calibrating = false;
-        if (std::any_of(_placementWindows.begin(), _placementWindows.end(), [](const auto& window) { return !window.Restore; }))
-        {
-            Finish(world, console, pipeline, "incomplete route checkpoints", {}, 0, Outcome::Failed);
-            return;
-        }
-        BeginNextPlacementPhase(world, console, pipeline);
-        return;
-    }
     NextPlacementTrial(world, console, pipeline);
 }
 
@@ -1091,7 +1002,7 @@ std::vector<BistroBenchmarkData::Field> BistroBenchmark::PlacementObservations(c
                 });
                 if (found != _trialRequested.end()) level = found->second;
             }
-            else level = std::to_string(_placementSearch.QualityValue(i, _trialResult.Settings.Levels[i]));
+            else level = std::to_string(_placementSearch->QualityValue(i, _trialResult.Settings.Levels[i]));
         }
         fields.push_back({"ActiveTechnique", technique.Pass});
         fields.push_back({"ActiveTechniqueLevel", std::string(technique.Pass) + "=" + level});
@@ -1107,8 +1018,6 @@ void BistroBenchmark::WritePlacementTrialReport(BistroRenderPipeline& pipeline, 
 {
     const auto finishedAt = Clock::now();
     TrialField("WallSeconds", RunJournal::Number(Seconds(_trialStarted, finishedAt)));
-    if (_trialExtraStart != Clock::time_point{} && finishedAt > _trialExtraStart)
-        TrialField("BudgetSource", "released upscaler reserve");
     auto& measurements = _trialMeasurements;
     const auto& submissions = pipeline.BenchmarkSubmissions();
     if (!_trialConfig.empty())
@@ -1171,7 +1080,7 @@ void BistroBenchmark::RecordTransferRetirement(Clock::time_point now, bool retir
 bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, Clock::time_point now)
 {
     if (_stage != Stage::Placement || _manualPlacement) return false;
-    if (!_qualityWarmingUp && now >= _placementDeadline)
+    if (!_placementWarmingUp && now >= _placementDeadline)
     {
         Finish(world, console, pipeline, "placement budget exhausted");
         return true;
@@ -1182,7 +1091,7 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
             pipeline.BenchmarkSubmissions().Complete(_placementPreparationFence);
         _legDone = _trialSdkFrameVerified || _trialFailure != TrialFailure::None;
     }
-    if (_qualityWarmingUp)
+    if (_placementWarmingUp)
     {
         if (!_legDone && Seconds(_trialStarted, now) < 8.) return false;
         if (!_legDone) _trialFailure = TrialFailure::MeasurementBudget;
@@ -1190,70 +1099,12 @@ bool BistroBenchmark::CheckPlacementDeadline(World& world, ConsoleModule& consol
         return true;
     }
 
-    const bool postOwnerBudget = UsesPostOwnerBudget();
-    const bool comparing = _trial.Comparison && !_trial.Reference;
-    auto deadline = comparing ? _comparisonDeadline : _phaseDeadline;
-    if (postOwnerBudget)
-    {
-        const auto& budget = _comparisonBudgets.at(_trial.Settings.Owners[BistroPlacement::Post]);
-        const auto ownerEnd = budget.Started + std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(_comparisonBudgetPerGpu - budget.Spent));
-        const auto reserved = _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve : PlacementFullReserve();
-        deadline = std::min(ownerEnd, _placementDeadline - std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(reserved + _primaryPostReserveSeconds)));
-    }
-    const bool stalled = !_trial.InspectImage && _placementSearch.RemotePhase() &&
-        !_placementInitialProbesReady && Seconds(_placementLegStarted, now) >= PlacementProbeCost();
-    // Budget the handoff from discovery to the FPS probe, or from the FPS probe to the full route.
-    const double reserve = postOwnerBudget ? 0 : _trial.InspectImage ? PlacementProbeAndFullReserve() + FinishReserve :
-        _trial.Full ? 0 : PlacementFullReserve();
-    const auto placementReserve = reserve + (postOwnerBudget ? 0. : _primaryPostReserveSeconds);
-    if (!stalled && Seconds(now, deadline) > placementReserve) return false;
-    if (PerformanceSearch())
-    {
-        _trialFailure = stalled ? TrialFailure::RemotePublicationStalled :
-            _trial.Full ? TrialFailure::MeasurementBudget : TrialFailure::FullRouteReserve;
-        CompletePlacementLeg(world, console, pipeline);
-        return true;
-    }
-
-    if (!stalled && !postOwnerBudget && !_calibrating && !_trial.InspectImage && !_trial.Comparison && !_imageOwnerActive &&
-        _trialFailure == TrialFailure::None)
-    {
-        std::optional<int> present;
-        if (_placementSearch.SingleStageConfirmation())
-            present = _trial.PrimaryPostControl ? -1 : _placementSearch.ExtraPresentOwner(_trial.Settings);
-        if ((!present || _trialConfig.empty() || _trialResult.PresentOwner == *present) &&
-            TryUsePlacementExtra(now, placementReserve, &_trial.Settings))
-        {
-            if (present) _trial.ExpectedPresentOwner = present;
-            return false;
-        }
-    }
-
-    if (_trial.InspectImage && _legDone)
-    {
-        CompletePlacementLeg(world, console, pipeline);
-        return true;
-    }
-
-    _trialFailure = stalled ? TrialFailure::RemotePublicationStalled : _trial.InspectImage ? TrialFailure::SdkBudget :
-        (_trial.Full || postOwnerBudget) ? TrialFailure::MeasurementBudget : TrialFailure::FullRouteReserve;
-    if (_calibrating)
-    {
-        const auto* reason = "Native calibration exhausted its budget before the reserved full-route confirmation";
-        _journal.Config("PlacementStage.0.NativeStatus", reason);
-        Finish(world, console, pipeline, reason, {}, 0, Outcome::Failed);
-        return true;
-    }
+    const bool stalled = !_trial.InspectImage && _placementSearch->RemotePhase() &&
+        !_placementInitialProbesReady && Seconds(_placementLegStarted, now) >= _placementSearch->ProbeTimeout();
+    if (!stalled && Seconds(now, _phaseDeadline) > _placementSearch->DeadlineReserve(_trial)) return false;
+    if (!_trial.InspectImage || !_legDone) _trialFailure = _placementSearch->Timeout(_trial, stalled);
     CompletePlacementLeg(world, console, pipeline);
     return true;
-}
-
-bool BistroBenchmark::IsLivePlacementLeader(bool upscaled) const
-{
-    const auto* leader = _placementSearch.ModeLeader(upscaled);
-    return leader && _livePlacement && *_livePlacement == leader->Settings;
 }
 
 void BistroBenchmark::BeginPlacementStage()
@@ -1279,169 +1130,58 @@ void BistroBenchmark::ClosePlacementPhase()
     if (_phaseStarted == Clock::time_point{}) return;
     const auto now = Clock::now();
     const double wall = Seconds(_phaseStarted, now);
-    const double extra = _phaseExtraStart == Clock::time_point{} ? 0. : std::max(0., Seconds(_phaseExtraStart, now));
-    const double spent = std::max(0., wall - _phaseComparisonSeconds - extra);
+    const double spent = std::max(0., wall);
     const auto prefix = PlacementPhasePrefix(_placementStage);
     _journal.Config(prefix + ".SpentSeconds", RunJournal::Number(spent));
-    _journal.Config(prefix + "ComparisonSeconds", RunJournal::Number(_phaseComparisonSeconds));
-    if (_phaseExtraStart != Clock::time_point{})
-    {
-        _extraPlacementSpent += extra;
-        _journal.Config(prefix + ".ExtraPlacementSpentSeconds", RunJournal::Number(extra));
-        _journal.Config("ExtraPlacementSpentSeconds", RunJournal::Number(_extraPlacementSpent));
-    }
+    _journal.Config(prefix + "ComparisonSeconds", RunJournal::Number(0.));
     _stageSpent += spent;
-    _phaseComparisonSeconds = 0;
-    _phaseStarted = _phaseExtraStart = {};
+    _phaseStarted = {};
 }
 
 void BistroBenchmark::AdvancePlacementPhase()
 {
     const auto prefix = PlacementPhasePrefix(_placementStage);
-    const bool phased = !_manualPlacement;
-    const bool reuseControl = !phased && _placementSearch.CanReuseStageControl();
-    const bool canProbe = !phased && _placementSearch.CanProbePlacements();
-    const bool lost = !phased && !_placementSearch.StageWon() && _placementSearch.StageHasMeasuredFinal();
     ClosePlacementPhase();
-    _placementSearch.EndPhase(_journal, prefix);
+    _placementSearch->EndPhase(_journal, prefix);
     const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
-    if (upscaled && !phased) ReleaseComparisonBudget(_placementStages[_placementStage]);
-    if (phased)
-    {
-        _stageCarry = std::max(0., PlacementPhaseBudget() + _stageCarry - _stageSpent);
-        _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(_stageCarry));
-        _stageSpent = 0;
-        if (_launch.AllowUpscalers && !upscaled)
-        {
-            _placementPhase = _placementStage == 0 ? SearchPhase::LocalUpscaled : SearchPhase::RemoteUpscaled;
-            return;
-        }
-        ++_placementStage;
-        if (_placementStage < _placementStages.size())
-        {
-            _placementPhase = SearchPhase::RemoteNative;
-            BeginPlacementStage();
-        }
-        return;
-    }
-    if (_placementPhase == SearchPhase::RemoteUpscaled)
-    {
-        for (size_t stage = _placementStage + 1; stage < _placementStages.size(); ++stage)
-            ReleaseComparisonBudget(_placementStages[stage]);
-        _placementStage = _placementStages.size();
-        return;
-    }
-    if (_placementStage == 0)
-    {
-        if (_launch.AllowUpscalers && !upscaled)
-        {
-            _placementPhase = SearchPhase::LocalUpscaled;
-            return;
-        }
-        _stageCarry = std::max(0., _stageBaseSeconds - _stageSpent);
-        ++_placementStage;
-        _journal.Config("PlacementStage.0.CarryOutSeconds", RunJournal::Number(
-            _placementStage < _placementStages.size() ? _stageCarry : 0.));
-        if (_placementStage >= _placementStages.size())
-        {
-            _journal.Config("PlacementStage.0.UnusedSeconds", RunJournal::Number(_stageCarry));
-            return;
-        }
-        _remoteBudget = _stageBaseSeconds * (_placementStages.size() - 1) + _stageCarry;
-        _remoteModeBudget = _remoteBudget / (_launch.AllowUpscalers ? 2. : 1.);
-        if (upscaled && !_placementSearch.HasUpscaledReference())
-            for (size_t stage = 1; stage < _placementStages.size(); ++stage)
-            {
-                const auto owner = _placementStages[stage];
-                _journal.Config("ReconstructionOwner." + std::to_string(owner) + ".Status",
-                    "comparison skipped without a confirmed Single GPU Upscaled reference");
-                ReleaseComparisonBudget(owner);
-            }
-        _stageSpent = 0;
-        _placementPhase = SearchPhase::RemoteNative;
-        BeginPlacementStage();
-        return;
-    }
-
-    const auto remaining = std::max(0., std::min(_remoteModeBudget - _stageSpent,
-        Seconds(Clock::now(), _placementDeadline)));
-    _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(remaining));
-    const auto nextStageReserve = PlacementStageMinimum(reuseControl);
-    const bool hasNextStage = canProbe && !lost && _placementStage + 1 < _placementStages.size();
-    const auto withExtra = std::min(remaining + AvailablePlacementExtra(), Seconds(Clock::now(), _placementDeadline));
-    if (hasNextStage && withExtra >= nextStageReserve)
-    {
-        ++_placementStage;
-        BeginPlacementStage();
-        return;
-    }
-    for (size_t stage = _placementStage + 1; stage < _placementStages.size(); ++stage)
-    {
-        const auto skipped = PlacementPhasePrefix(stage);
-        _journal.Config(skipped + ".Status", lost ? "skipped: faster adapter lost the full-route comparison" :
-            !canProbe ? "skipped: no comparable control for the confirmed layout" :
-            "skipped: insufficient time for a probe and full-route confirmation");
-        _journal.Config(skipped + ".RemainingSeconds", RunJournal::Number(remaining));
-    }
+    _stageCarry = std::max(0., PlacementPhaseBudget() + _stageCarry - _stageSpent);
+    _journal.Config(prefix + ".RemainingSeconds", RunJournal::Number(_stageCarry));
+    _stageSpent = 0;
     if (_launch.AllowUpscalers && !upscaled)
     {
-        _remoteModeBudget = std::max(0., _remoteBudget - _stageSpent);
-        _stageSpent = 0;
-        _placementPhase = SearchPhase::RemoteUpscaled;
-        _placementStage = 1;
+        _placementPhase = _placementStage == 0 ? SearchPhase::LocalUpscaled : SearchPhase::RemoteUpscaled;
+        return;
+    }
+    ++_placementStage;
+    if (_placementStage < _placementStages.size())
+    {
+        _placementPhase = SearchPhase::RemoteNative;
         BeginPlacementStage();
     }
-    else _placementStage = _placementStages.size();
 }
 
-void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-    bool firstProbe)
+void BistroBenchmark::BeginNextPlacementPhase(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline)
 {
     while (_placementStage < _placementStages.size() && Clock::now() < _placementDeadline)
     {
         const auto now = Clock::now();
-        const bool upscaled = BistroPlacement::IsUpscaled(_placementPhase);
-        const bool phased = !_manualPlacement;
         if (_phaseStarted == Clock::time_point{}) _phaseStarted = now;
-        const bool remote = _placementStage != 0;
         const auto peer = _placementStages[_placementStage];
-        const bool reuseControl = !remote || !phased || IsLivePlacementLeader(upscaled);
         _fullRouteAttempts = 0;
-        _finalizingPlacement = _finalistsPrepared = false;
-        const bool active = _placementSearch.BeginPhase(_placementPhase, peer, _journal, reuseControl);
-        const auto available = remote ? _remoteModeBudget : _stageBaseSeconds;
-        auto budget = std::max(0., remote || upscaled ? available - _stageSpent :
-            available / (_launch.AllowUpscalers ? 2. : 1.));
-        if (phased)
-            budget = PlacementPhaseBudget() + _stageCarry;
-        else if (_placementPhase == SearchPhase::RemoteNative)
-        {
-            const auto minimum = PlacementStageMinimum(_placementSearch.HasStageControl());
-            const auto remainingStages = _placementStages.size() - _placementStage;
-            budget = std::min(budget, std::max(minimum, budget / remainingStages));
-            const auto extra = AvailablePlacementExtra();
-            _nativeStageExtraBudget = std::min(extra, std::max(minimum - budget, extra / remainingStages));
-        }
-        if (!phased && _placementPhase == SearchPhase::LocalNative)
-            budget = std::min(available, std::max(budget, Seconds(_phaseStarted, now) +
-                (firstProbe ? PlacementProbeAndFullReserve() : PlacementFullReserve())));
+        const bool active = _placementSearch->BeginPhase(_placementPhase, peer);
+        const auto budget = PlacementPhaseBudget() + _stageCarry;
         _phaseDeadline = std::min(_placementDeadline, _phaseStarted +
             std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(budget)));
         const auto prefix = PlacementPhasePrefix(_placementStage);
-        _journal.Config(prefix + (phased ? ".BudgetSeconds" : "BudgetSeconds"), RunJournal::Number(budget));
-        if (!phased) _journal.Config(prefix + ".FullRouteLimit", std::to_string(PlacementFullLimit));
+        _journal.Config(prefix + ".BudgetSeconds", RunJournal::Number(budget));
         if (!active)
         {
-            _journal.Config(prefix + ".Status", PerformanceSearch() && _placementSearch.PerformanceChainStopped()
+            _journal.Config(prefix + ".Status", _placementSearch->ChainStopped()
                 ? "skipped after confirmed comparable loss on previous GPU" : "skipped without a confirmed anchor for this image mode");
             AdvancePlacementPhase();
             continue;
         }
-        _imageOwnerActive = !phased && upscaled && !remote && _placementSearch.BeginImageSearch(peer);
-        if (firstProbe && _placementPhase == SearchPhase::LocalNative)
-            BeginPlacementTrial(world, console, pipeline, _trial);
-        else
-            NextPlacementTrial(world, console, pipeline, now);
+        NextPlacementTrial(world, console, pipeline, now);
         return;
     }
     Finish(world, console, pipeline, "placement search finished");
@@ -1451,299 +1191,37 @@ void BistroBenchmark::WritePlacementBudget()
 {
     const auto base = _stageBaseSeconds * _placementStages.size();
     _journal.Config("BaseBudgetSeconds", RunJournal::Number(base));
-    const bool phased = !_manualPlacement;
-    const auto extra = _comparisonBudgetPerGpu * (phased && _launch.AllowUpscalers ? _placementStages.size() : _comparisonBudgets.size());
+    const auto extra = _launch.AllowUpscalers ? _comparisonBudgetPerGpu * _placementStages.size() : 0.;
     _journal.Config("ReconstructionBudgetPerGpuSeconds", RunJournal::Number(_comparisonBudgetPerGpu));
     _journal.Config("ReconstructionBudgetSeconds", RunJournal::Number(extra));
     _journal.Config("BudgetSeconds", RunJournal::Number(base + extra));
-    for (const auto& [owner, entry] : _comparisonBudgets)
-        _journal.Config("ReconstructionOwner." + std::to_string(owner) + ".AllocatedSeconds", RunJournal::Number(_comparisonBudgetPerGpu));
-}
-
-void BistroBenchmark::ReleaseComparisonBudget(int owner)
-{
-    auto& entry = _comparisonBudgets.at(owner);
-    if (std::exchange(entry.Released, true)) return;
-    const auto prefix = "ReconstructionOwner." + std::to_string(owner) + ".";
-    const double remaining = std::clamp(_comparisonBudgetPerGpu - entry.Spent, 0., _comparisonBudgetPerGpu);
-    _releasedComparisonSeconds += remaining;
-    _journal.Config(prefix + "SpentSeconds", RunJournal::Number(entry.Spent));
-    _journal.Config(prefix + "UnusedSeconds", RunJournal::Number(remaining));
-    _journal.Config(prefix + "ReleasedSeconds", RunJournal::Number(remaining));
-}
-
-double BistroBenchmark::AvailablePlacementExtra() const
-{
-    return std::max(0., _releasedComparisonSeconds - _extraPlacementSpent);
-}
-
-bool BistroBenchmark::TryUsePlacementExtra(Clock::time_point now, double required,
-    const BistroPlacement::Config* inFlight)
-{
-    if (!_manualPlacement) return false;
-    const auto baseEnd = _phaseExtraStart == Clock::time_point{} ? _phaseDeadline : _phaseExtraStart;
-    if (inFlight && !_placementSearch.CanContinueWithExtra(*inFlight)) return false;
-
-    const auto nextProbeReserve = PlacementProbeAndFullReserve() + _primaryPostReserveSeconds;
-    if (_placementPhase == SearchPhase::RemoteUpscaled && Seconds(now, baseEnd) < nextProbeReserve)
-    {
-        // The Upscaled base can no longer pay for a probe. Release unused SDK time for placement.
-        for (size_t stage = _placementStage; stage < _placementStages.size(); ++stage)
-            ReleaseComparisonBudget(_placementStages[stage]);
-    }
-    auto extra = AvailablePlacementExtra();
-    if (_placementPhase == SearchPhase::RemoteNative)
-        extra = std::min(extra, _nativeStageExtraBudget);
-    const auto extraEnd = std::min(_placementDeadline, baseEnd + std::chrono::ceil<Clock::duration>(
-        std::chrono::duration<double>(extra)));
-    if (extraEnd <= baseEnd || extraEnd <= _phaseDeadline || Seconds(now, extraEnd) < required) return false;
-
-    _phaseExtraStart = baseEnd;
-    _phaseDeadline = extraEnd;
-    if (inFlight) _trialExtraStart = baseEnd;
-    else if (!_placementSearch.ExtraPlacementActive()) _placementSearch.BeginExtraPlacement(_journal);
-    _journal.Config(PlacementPhasePrefix(_placementStage) + ".ExtraPlacementBudgetSeconds",
-        RunJournal::Number(Seconds(baseEnd, extraEnd)));
-    return true;
-}
-
-void BistroBenchmark::SettlePlacementComparison(bool interrupted)
-{
-    if (_comparisonDeadline != Clock::time_point{})
-    {
-        const auto now = Clock::now();
-        const auto owner = _placementSearch.ImageOwner();
-        auto& entry = _comparisonBudgets.at(owner);
-        entry.Spent = Seconds(entry.Started, now);
-        _phaseComparisonSeconds += entry.Spent;
-        _phaseDeadline = std::min(_placementDeadline, _phaseDeadline + (now - entry.Started));
-        _comparisonDeadline = {};
-        if (!interrupted) ReleaseComparisonBudget(owner);
-    }
-    if (!interrupted) return;
-    if (_trialPending || _placementSearch.Comparing()) _placementSearch.InterruptComparison(_journal, _trial);
-    for (const auto& [owner, entry] : _comparisonBudgets)
-        if (!entry.Released)
-        {
-            const auto prefix = "ReconstructionOwner." + std::to_string(owner) + ".";
-            _journal.Config(prefix + "SpentSeconds", RunJournal::Number(entry.Spent));
-            _journal.Config(prefix + "UnusedSeconds", RunJournal::Number((std::max)(0., _comparisonBudgetPerGpu - entry.Spent)));
-        }
-}
-
-void BistroBenchmark::AccountPostOwnerTrial(Clock::time_point now)
-{
-    if (!UsesPostOwnerBudget()) return;
-    const auto owner = _trial.Settings.Owners[BistroPlacement::Post];
-    auto& budget = _comparisonBudgets.at(owner);
-    const auto started = std::exchange(budget.Started, Clock::time_point{});
-    if (started == Clock::time_point{}) return;
-    const auto elapsed = now - started;
-    budget.Spent += Seconds(started, now);
-    _phaseComparisonSeconds += Seconds(started, now);
-    _phaseDeadline = std::min(_placementDeadline, _phaseDeadline + elapsed);
-    if (!_manualPlacement && _phaseExtraStart != Clock::time_point{})
-        _phaseExtraStart = std::min(_phaseDeadline, _phaseExtraStart + elapsed);
-}
-
-void BistroBenchmark::ConfirmPlacementFinalist(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-    const BistroPlacement::Result& finalist)
-{
-    _primaryPostReserveSeconds = 0;
-    if (_placementSearch.NeedsPrimaryPostControl(finalist))
-    {
-        const auto now = Clock::now();
-        const auto probeAndFull = PlacementProbeAndFullReserve();
-        const bool canProbe = Seconds(now, _phaseDeadline) >= probeAndFull ||
-            (_placementSearch.CanContinueWithExtra(finalist.ConfirmationSettings) && TryUsePlacementExtra(now, probeAndFull));
-        const auto primaryGrid = [&](int provider, int preset) {
-            return QuerySdkRenderSize(pipeline.BenchmarkSubmissions().Device(0),
-                GDX12UpscalerProvider(provider), GDX12UpscalerQuality(preset), finalist.Output.first, finalist.Output.second);
-        };
-        if (auto trial = _placementSearch.NextPrimaryPostControl(finalist, primaryGrid, _journal, canProbe))
-        {
-            BeginPlacementTrial(world, console, pipeline, std::move(*trial));
-            return;
-        }
-        if (!canProbe && _placementSearch.NeedsPrimaryPostControl(finalist))
-            _journal.TrialField(finalist.Id, "PrimaryPostControl", "insufficient time for the control and full route");
-    }
-    const auto now = Clock::now();
-    const auto fullCost = PlacementFullCost();
-    const auto& settings = finalist.ConfirmationSettings;
-    if (Seconds(now, _phaseDeadline) >= fullCost || TryUsePlacementExtra(now, fullCost, &settings))
-    {
-        BeginPlacementTrial(world, console, pipeline, _placementSearch.Confirm(finalist));
-        return;
-    }
-    _journal.Config(PlacementPhasePrefix(_placementStage) + ".FinalStatus", "final confirmation skipped by budget");
-    AdvancePlacementPhase();
-    BeginNextPlacementPhase(world, console, pipeline);
-}
-
-void BistroBenchmark::NextPlacementSearchTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
-    Clock::time_point now)
-{
-    const auto prefix = PlacementPhasePrefix(_placementStage);
-    const auto start = [&](BistroPlacement::Trial trial)
-    {
-        BeginPlacementTrial(world, console, pipeline, std::move(trial));
-    };
-    const double fullReserve = PlacementFullReserve();
-    const double supplementalCost = PlacementSupplementalCost();
-    if (!_finalistsPrepared)
-    {
-        constexpr size_t maxFinalists = 4;
-        const auto availableFinalists = std::min(maxFinalists, _placementSearch.PlacementFinalistCount());
-        const double comparisonReserve = availableFinalists >= 2 ? availableFinalists * supplementalCost : 0.;
-        const double probeAndFull = PlacementProbeAndFullReserve();
-        const bool remote = _placementSearch.RemotePhase();
-        if (remote && availableFinalists < 2 && Seconds(now, _phaseDeadline) < probeAndFull)
-            TryUsePlacementExtra(now, probeAndFull);
-        const double remaining = Seconds(now, _phaseDeadline);
-        if (remaining < probeAndFull + comparisonReserve)
-            _placementSearch.ReportProbeBudget(_journal);
-        else if (!remote || _placementSearch.CanProbePlacements())
-        {
-            std::optional<BistroPlacement::Trial> probe;
-            const bool canInspect = remaining >= probeAndFull + comparisonReserve + SdkCheckCost + FinishReserve;
-            if (remote)
-            {
-                const auto affordable = [&](const BistroPlacement::Trial& trial)
-                {
-                    if (!trial.PostComparison && !trial.InspectImage) return true;
-                    const auto& budget = _comparisonBudgets.at(trial.Settings.Owners[BistroPlacement::Post]);
-                    return !budget.Released && _comparisonBudgetPerGpu - budget.Spent >=
-                        (trial.InspectImage ? SdkCheckCost : PlacementProbeCost());
-                };
-                if (!probe)
-                    if (const auto* promoted = _placementSearch.PendingWinningTransferProbe();
-                        promoted && promoted->PairedTransfer && affordable(*promoted))
-                        probe = _placementSearch.NextWinningTransferProbe();
-                if (!probe && _placementSearch.PendingNativeHybrid()) probe = _placementSearch.NextNativeHybridProbe(_journal);
-                if (!probe)
-                    if (const auto* promoted = _placementSearch.PendingWinningTransferProbe(); promoted && affordable(*promoted))
-                        probe = _placementSearch.NextWinningTransferProbe();
-                while (!probe)
-                {
-                    auto next = _placementSearch.NextFinalStageProbe(_journal, canInspect, true, true);
-                    if (!next) break;
-                    if (affordable(*next)) probe = std::move(next);
-                    else
-                    {
-                        _journal.TrialField(next->Id, "Source", next->Source);
-                        _journal.TrialField(next->Id, "Status", "SDK probe skipped by adapter budget");
-                        if (next->InspectImage) _placementSearch.RecordImageMode(*next, std::nullopt, _journal);
-                    }
-                }
-            }
-            else if (_placementPhase == SearchPhase::LocalNative)
-            {
-                probe = _placementSearch.InspectNative(canInspect, _journal);
-                if (!probe)
-                    probe = _placementSearch.NextPerformanceProbe(_journal);
-            }
-            else if (_imageOwnerActive) probe = _placementSearch.NextImageTrial(_journal, canInspect, true);
-            if (probe)
-            {
-                start(std::move(*probe));
-                return;
-            }
-        }
-        const auto count = size_t(std::clamp(std::floor((remaining - fullReserve) / supplementalCost), 0.,
-            double(availableFinalists)));
-        _placementSearch.PreparePlacementFinalists(count, _placementSearch.ExtraPlacementActive());
-        _finalistsPrepared = true;
-        _journal.Config(prefix + ".FinalistComparison", count >= 2 ?
-            "up to " + std::to_string(count) + " finalists on four additional windows" : "ranked by common windows");
-    }
-
-    now = Clock::now();
-    if (!_finalizingPlacement && Seconds(now, _phaseDeadline) >= supplementalCost + fullReserve)
-        if (auto recheck = _placementSearch.NextFinalistRecheck(_journal))
-        {
-            start(std::move(*recheck));
-            return;
-        }
-
-    if (!_placementSearch.StageFullConfirmed() && _fullRouteAttempts < PlacementFullLimit)
-    {
-        if (const auto* finalist = _placementSearch.PlacementFinalist())
-        {
-            ConfirmPlacementFinalist(world, console, pipeline, *finalist);
-            return;
-        }
-    }
-    _journal.Config(prefix + ".ConfirmationStatus", _placementSearch.StageFullConfirmed() ? "confirmed" :
-        _fullRouteAttempts >= PlacementFullLimit ? "no confirmed candidate after two full routes" : "no eligible measured finalist");
-    AdvancePlacementPhase();
-    BeginNextPlacementPhase(world, console, pipeline);
 }
 
 void BistroBenchmark::NextPlacementTrial(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline,
     Clock::time_point now)
 {
-    if (!_manualPlacement)
+    if (_placementWarmingUp)
     {
-        if (_qualityWarmingUp)
-        {
-            if (auto trial = _placementSearch.NextQualityWarmup())
-            {
-                BeginPlacementTrial(world, console, pipeline, std::move(*trial));
-                return;
-            }
-            _qualityWarmingUp = false;
-            const double secondsPerGpu = _stageBaseSeconds + (_launch.AllowUpscalers ? _comparisonBudgetPerGpu : 0.);
-            _placementDeadline = now + std::chrono::ceil<Clock::duration>(
-                std::chrono::duration<double>(secondsPerGpu * _placementStages.size()));
-            _phaseStarted = now;
-            _journal.Config("PreliminaryWarmupSeconds", RunJournal::Number(Seconds(_started, now)));
-            BeginNextPlacementPhase(world, console, pipeline);
-            return;
-        }
-        const auto remaining = Seconds(now, _phaseDeadline);
-        const bool performance = PerformanceSearch();
-        auto trial = performance
-            ? _placementSearch.NextPerformanceTrial(_journal, remaining, PerformanceWindowCost(false),
-                PerformanceWindowCost(true), PlacementFullReserve())
-            : _placementSearch.NextQualityTrial(_journal, remaining, PlacementProbeCost(),
-                PlacementSupplementalCost(), PlacementFullReserve());
-        if (trial)
+        if (auto trial = _placementSearch->NextWarmup())
         {
             BeginPlacementTrial(world, console, pipeline, std::move(*trial));
             return;
         }
-        AdvancePlacementPhase();
+        _placementWarmingUp = false;
+        const double secondsPerGpu = _stageBaseSeconds + (_launch.AllowUpscalers ? _comparisonBudgetPerGpu : 0.);
+        _placementDeadline = now + std::chrono::ceil<Clock::duration>(
+            std::chrono::duration<double>(secondsPerGpu * _placementStages.size()));
+        _phaseStarted = now;
+        _journal.Config("PreliminaryWarmupSeconds", RunJournal::Number(Seconds(_started, now)));
         BeginNextPlacementPhase(world, console, pipeline);
         return;
     }
-    _primaryPostReserveSeconds = 0;
-    const bool inBase = !_placementSearch.ExtraPlacementActive();
-    if (inBase && _phaseExtraStart != Clock::time_point{})
+    auto trial = _placementSearch->NextTrial(_journal, _placementSearch->Budget(Seconds(now, _phaseDeadline)));
+    if (trial)
     {
-        // Extending one trial does not switch the queue to the rules for extra time.
-        _phaseDeadline = _phaseExtraStart;
-        if (now <= _phaseDeadline) _phaseExtraStart = {};
-    }
-    const double probeAndFull = PlacementProbeAndFullReserve();
-    const auto start = [&](BistroPlacement::Trial trial)
-    {
-        BeginPlacementTrial(world, console, pipeline, std::move(trial));
-    };
-    const auto advance = [&] {
-        AdvancePlacementPhase();
-        BeginNextPlacementPhase(world, console, pipeline);
-    };
-    if (_placementSearch.RemotePhase() && !_placementSearch.CanProbePlacements())
-    {
-        const double reserve = probeAndFull;
-        if (_placementSearch.StageControlPending() && Seconds(now, _phaseDeadline) < reserve)
-            TryUsePlacementExtra(now, reserve);
-        if (auto control = _placementSearch.NextStageControl(_journal, Seconds(now, _phaseDeadline) >= reserve))
-            start(std::move(*control));
-        else
-            advance();
+        BeginPlacementTrial(world, console, pipeline, std::move(*trial));
         return;
     }
-    NextPlacementSearchTrial(world, console, pipeline, now);
+    AdvancePlacementPhase();
+    BeginNextPlacementPhase(world, console, pipeline);
 }
