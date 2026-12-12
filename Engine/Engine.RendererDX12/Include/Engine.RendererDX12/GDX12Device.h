@@ -44,7 +44,7 @@ public:
 	const bool IsInitialized();
 
 private:
-	void CollectDeviceFeatures();
+	void CollectDeviceFeatures(const DXGI_ADAPTER_DESC1& adapterDesc);
 
 	ComPtr<IDXGIAdapter4> _adapter;
 	LUID _adapterLuid{};

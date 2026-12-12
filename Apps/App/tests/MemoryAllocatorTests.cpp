@@ -83,7 +83,7 @@ static void TestBuffers(GDX12Device& device)
     ThrowIfFailed(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
     for (UINT i = 0; i < 65536; ++i) mapped[i] = static_cast<BYTE>(i * 17);
     upload->Unmap(0, nullptr);
-    auto gpu = device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto gpu = device.CreateResource(D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COMMON);
     auto readback = device.CreateResource(D3D12_HEAP_TYPE_READBACK, desc, D3D12_RESOURCE_STATE_COPY_DEST);
     auto* queue = device.GetCommandQueue();
     auto* commands = queue->GetCommandList();

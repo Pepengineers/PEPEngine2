@@ -54,7 +54,9 @@ HRESULT GDX12Device::Initialize(ComPtr<IDXGIAdapter4> adapter)
     }
     if (FAILED(hr)) { OutputDebugStringA("ERROR: FAILED TO CREATE DX12DEVICE\n"); return hr; }
 
-    CollectDeviceFeatures();
+    DXGI_ADAPTER_DESC1 adapterDesc;
+    ThrowIfFailed(_adapter->GetDesc1(&adapterDesc));
+    CollectDeviceFeatures(adapterDesc);
     if (_specs.Features.HighestShaderModel() < D3D_SHADER_MODEL_6_0)
     {
         Log::Error("Renderer", "GPU adapter ", _specs.Name, " requires Shader Model 6.0 or newer; reported ",
@@ -68,6 +70,8 @@ HRESULT GDX12Device::Initialize(ComPtr<IDXGIAdapter4> adapter)
     D3D12MA::ALLOCATOR_DESC allocatorDesc = {};
     allocatorDesc.pDevice = _device.Get();
     allocatorDesc.pAdapter = _adapter.Get();
+    // Smaller blocks limit VRAM stranded by long-lived resources across quality and resolution changes.
+    if (adapterDesc.VendorId == 0x10de) allocatorDesc.PreferredBlockSize = 16ull << 20;
     ThrowIfFailed(D3D12MA::CreateAllocator(&allocatorDesc, &_allocator));
 
     _commandQueue = std::make_unique<GDX12CommandQueue>(this);
@@ -77,16 +81,13 @@ HRESULT GDX12Device::Initialize(ComPtr<IDXGIAdapter4> adapter)
     return hr;
 }
 
-void GDX12Device::CollectDeviceFeatures()
+void GDX12Device::CollectDeviceFeatures(const DXGI_ADAPTER_DESC1& adapterDesc)
 {
     _rtvDescriptorSize = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     _dsvDescriptorSize = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     _cbvSrvUavDescriptorSize = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     ThrowIfFailed(_specs.Features.Init(_device.Get()));
-
-    DXGI_ADAPTER_DESC1 adapterDesc;
-    ThrowIfFailed(_adapter->GetDesc1(&adapterDesc));
 
     _adapterLuid = adapterDesc.AdapterLuid;
     _specs.Name = WStringToString(adapterDesc.Description);
