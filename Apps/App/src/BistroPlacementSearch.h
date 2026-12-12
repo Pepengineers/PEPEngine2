@@ -421,6 +421,7 @@ private:
     struct QualityStage
     {
         std::optional<Result> Incumbent;
+        size_t BaseRouteTrial = 0;
         std::optional<Config> ResizeBeforeRetry;
         bool ResizeAttempted = false;
         const Result* Base = nullptr;

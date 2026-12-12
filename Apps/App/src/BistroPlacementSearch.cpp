@@ -1981,14 +1981,37 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         }
     if (_profile == Quality)
     {
-        const auto* source = PlacementSample(trial.SourceTrial);
+        const bool baseRoute = trial.Full && trial.Id == _quality.BaseRouteTrial;
+        const auto* source = baseRoute ? ModeLeader(false) : PlacementSample(trial.SourceTrial);
         const bool valid = result.Valid && !result.Reused && !result.MixedOwners && trial.Settings == result.Settings;
+        if (RemoteUpscaled() && !_quality.Seeded && !_quality.ResizeAttempted &&
+            rejection == TrialFailure::MemoryBudget && !result.PassId)
+        {
+            const auto* native = ModeLeader(false);
+            if (native && native->Id == trial.SourceTrial && trial.Settings.Owners == native->Settings.Owners &&
+                trial.Settings.Levels[SunShadowQuality] > native->Settings.Levels[SunShadowQuality] &&
+                trial.ExpectedRender.first < native->Render.first && trial.ExpectedRender.second < native->Render.second)
+            {
+                // Release Native-sized frame targets before checking the larger sun atlases again.
+                _quality.ResizeBeforeRetry = native->Settings;
+                _quality.ResizeBeforeRetry->Provider = trial.Settings.Provider;
+                _quality.ResizeBeforeRetry->Preset = trial.Settings.Preset;
+                _dispatched.erase(trial.Settings);
+                if (baseRoute) _quality.BaseRouteTrial = 0;
+                ++_rejected[Upscaled()];
+                return;
+            }
+        }
         if (trial.Full)
         {
             _failedFullRoutes.insert({trial.Settings, trial.ExpectedRender, trial.ExpectedPresentOwner.value_or(result.PresentOwner)});
             if (RemotePhase() && rejection == TrialFailure::MemoryBudget && !result.PassId) ++_fullMemorySkips[Upscaled()];
-            const bool reproduced = valid && source && SameMeasuredRoute(result, *source) &&
-                QualityPreserves(result, *source);
+            const bool reproduced = valid && source && QualityPreserves(result, *source) &&
+                (baseRoute ? source->Id == trial.SourceTrial && result.Output == source->Output &&
+                    result.Render == trial.ExpectedRender && result.PresentOwner == source->PresentOwner &&
+                    result.Remote == source->Remote : SameMeasuredRoute(result, *source));
+            // Transfers still need a control measured on the same short windows.
+            if (baseRoute && reproduced) _dispatched.erase(trial.Settings);
             const auto* floorRejection = reproduced && RemotePhase() ? QualityStageFloorRejection(result) : nullptr;
             if (floorRejection) journal.TrialField(trial.Id, "ComparisonEligibility", floorRejection);
             if (reproduced && !floorRejection)
@@ -1997,17 +2020,17 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
                 _quality.Full.push_back(result.Id);
                 const bool betterReserve = _quality.Incumbent && _quality.Incumbent->Fps < Threshold[Quality] &&
                     result.Fps < Threshold[Quality] && result.Fps > _quality.Incumbent->Fps;
-                const bool reportOnly = _quality.ReportOnly && _quality.ReportOnly->Id == source->Id;
+                const bool reportOnly = _quality.ReportOnly && _quality.ReportOnly->Id == trial.SourceTrial;
                 const auto* single = RemotePhase() ? BestReference(Upscaled()) : nullptr;
                 const auto* placementRejection = single ? QualityPlacementRejection(result, *single) : nullptr;
                 if (!placementRejection && (!reportOnly || betterReserve)) _quality.EligibleFull.insert(result.Id);
                 if (placementRejection) journal.TrialField(trial.Id, "ComparisonEligibility", placementRejection);
                 _referencesChanged = true;
-                _quality.Finished = !placementRejection && result.Fps >= Threshold[Quality] &&
+                _quality.Finished = !baseRoute && !placementRejection && result.Fps >= Threshold[Quality] &&
                     (reportOnly || !_quality.Incumbent || QualityWins(result, *_quality.Incumbent));
             }
             journal.TrialField(trial.Id, "QualityConfirmation", floorRejection ? "full route lost protected technique quality" :
-                !reproduced ? "full route did not reproduce the probe" :
+                !reproduced ? (baseRoute ? "full route did not reproduce the Native layout" : "full route did not reproduce the probe") :
                 result.Fps >= Threshold[Quality] ? "confirmed" : "reserve below minimum FPS");
         }
         else if (valid && HasMeasuredPlacementWindows(result) &&
@@ -2027,21 +2050,6 @@ void Search::Record(const Trial& trial, const Result& result, BistroBenchmarkDat
         else
         {
             ++_rejected[Upscaled()];
-            if (RemoteUpscaled() && !_quality.Seeded && !_quality.ResizeAttempted &&
-                rejection == TrialFailure::MemoryBudget && !result.PassId)
-            {
-                const auto* native = ModeLeader(false);
-                if (native && native->Id == trial.SourceTrial && trial.Settings.Owners == native->Settings.Owners &&
-                    trial.Settings.Levels[SunShadowQuality] > native->Settings.Levels[SunShadowQuality] &&
-                    trial.ExpectedRender.first < native->Render.first && trial.ExpectedRender.second < native->Render.second)
-                {
-                    // Release Native-sized frame targets before checking the larger sun atlases again.
-                    _quality.ResizeBeforeRetry = native->Settings;
-                    _quality.ResizeBeforeRetry->Provider = trial.Settings.Provider;
-                    _quality.ResizeBeforeRetry->Preset = trial.Settings.Preset;
-                    _dispatched.erase(trial.Settings);
-                }
-            }
             if (result.Valid) journal.TrialField(trial.Id, "ComparisonEligibility", "requested layout or technique activity was not reproduced");
         }
         return;
@@ -3031,6 +3039,14 @@ std::optional<Trial> Search::QualityUpscaledBase(const Result& native, const Res
     }
     for (const auto& [render, config] : modes)
     {
+        if (single && native.Remote && !_quality.BaseRouteTrial)
+            if (auto trial = QualityProbe(config, "full route with Native placement and maximum Native and Single GPU Upscaled quality", &native))
+            {
+                trial->Full = true;
+                trial->ExpectedPresentOwner = native.PresentOwner;
+                _quality.BaseRouteTrial = trial->Id;
+                return trial;
+            }
         if (canProbe)
             if (auto trial = QualityProbe(config, single ?
                 "measure Native layout at the maximum technique levels of Native and Single GPU Upscaled" :
@@ -3587,8 +3603,8 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
     const auto probeSlots = [&](double reserved) {
         return unsigned(std::clamp(std::floor((remaining - fullCost - reserved) / probeCost), 0., 3.));
     };
-    if (state.Finished) return {};
-    if (canProbe && state.ResizeBeforeRetry && !state.ResizeAttempted)
+    if (state.Finished || remaining < fullCost) return {};
+    if (state.ResizeBeforeRetry && !state.ResizeAttempted)
     {
         state.ResizeAttempted = true;
         auto trial = Make(*state.ResizeBeforeRetry, "prepare Upscaled frame targets before retrying the Native layout", false);
@@ -3747,7 +3763,6 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
                 return trial;
             }
         }
-    if (remaining < fullCost) return {};
     std::vector<const Result*> routes;
     if (RemotePhase())
     {
@@ -3786,6 +3801,7 @@ std::optional<Trial> Search::NextQualityTrial(BistroBenchmarkData::RunJournal& j
 
 void Search::EndQualityPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix)
 {
+    if (_quality.BaseRouteTrial) journal.Config(prefix + ".BaseRouteTrial", std::to_string(_quality.BaseRouteTrial));
     const Result* leader = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
     const Result* confirmed = nullptr;
     const Result* transfer = nullptr;
