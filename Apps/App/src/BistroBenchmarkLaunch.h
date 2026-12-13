@@ -23,7 +23,7 @@ enum class Mode { Manual, Profile, Automatic };
 struct Launch
 {
     const Map* Level = &Maps[0];
-    BistroPlacement::Size Output{1280, 800};
+    BistroPlacement::Size Output{1920, 1080};
     Mode Kind = Mode::Manual;
     BistroPlacement::Profile Profile = BistroPlacement::Performance;
     bool AllowUpscalers = false;

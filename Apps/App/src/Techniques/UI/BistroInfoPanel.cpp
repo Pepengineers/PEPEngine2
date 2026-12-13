@@ -376,15 +376,9 @@ void BistroInfoPanel::DrawLaunchControls(BistroBenchmark& benchmark)
     ImGui::EndDisabled();
 }
 
-void BistroInfoPanel::DrawSettings(RenderModule& render, BistroBenchmark& benchmark)
+void BistroInfoPanel::DrawSettings(BistroBenchmark& benchmark)
 {
     if (!ImGui::GetCurrentContext()) return;
-    if (!_initializedSize)
-    {
-        if (const auto* common = render.GetRenderPipelineCommonData(); common && common->WindowWidth && common->WindowHeight)
-            _launch.Output = {common->WindowWidth, common->WindowHeight};
-        _initializedSize = true;
-    }
     const auto* vp = ImGui::GetMainViewport();
     const float size = std::min(vp->WorkSize.x / 55.f, vp->WorkSize.y / 32.f);
     ImGui::PushFont(_fullFont, std::clamp(std::round(size), 18.f, 48.f));

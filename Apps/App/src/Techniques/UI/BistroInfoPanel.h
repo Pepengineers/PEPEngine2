@@ -13,7 +13,6 @@
 #include <windef.h>
 
 class BistroBenchmark;
-class RenderModule;
 struct ImFont;
 namespace BistroRender { class QueueSubmission; }
 
@@ -27,7 +26,7 @@ public:
     const BistroRun::Map* TakeDebugMap() { return std::exchange(_requestedDebugMap, nullptr); }
 #endif
     void SetLaunchMemoryCheck(std::function<std::string(BistroPlacement::Size, const ConsoleVariablePatch&)> check);
-    void DrawSettings(RenderModule&, BistroBenchmark&);
+    void DrawSettings(BistroBenchmark&);
     void DrawFrameTimings(RECT visibleClient, const BistroBenchmark* benchmark) const;
     void ResetMeasurementSeries();
     void RecordPresent(std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end,
@@ -52,7 +51,6 @@ private:
     ImFont* _headingFont = nullptr;
     Tab _tab = Tab::Setup;
     std::string _displayError;
-    bool _initializedSize = false;
     struct GpuWork
     {
         std::string Adapter;

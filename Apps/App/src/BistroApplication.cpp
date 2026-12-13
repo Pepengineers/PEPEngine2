@@ -387,7 +387,7 @@ class BistroApplication final : public App
 		if (!_map)
 		{
 			Engine::UI::BeginFrame();
-			_info.DrawSettings(*render, _benchmark);
+			_info.DrawSettings(_benchmark);
 			return;
 		}
 		auto& world = *Locator.GetModule<SceneManagerModule>()->GetWorld();
