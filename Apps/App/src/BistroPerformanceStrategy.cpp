@@ -6,6 +6,12 @@ namespace BistroPlacement
 {
 namespace
 {
+constexpr bool RecheckRestoration(double fps, double p95, double control)
+{
+    return fps >= control * .95 || MeetsPerformance(fps, p95);
+}
+static_assert(RecheckRestoration(56.57, 24.32, 58.44) && !RecheckRestoration(47.38, 28.44, 58.44));
+
 std::optional<size_t> SinglePerformanceTransfer(const Config& control, const Config& candidate)
 {
     std::optional<size_t> changed;
@@ -101,6 +107,9 @@ private:
     {
         std::optional<Result> Anchor;
         const Result* Control = nullptr;
+        std::optional<Config> Restoration;
+        const Result* Restored = nullptr;
+        std::set<Config> SlowShadowControls;
         std::vector<Config> Current, Combinations, Alternative;
         std::map<Config, Config> Controls;
         std::map<Config, double> TransferCosts;
@@ -114,6 +123,7 @@ private:
         bool Seeded = false, Combined = false, Ranked = false, Finalized = false, Finished = false;
     };
     PerformancePhase _performancePhase;
+    std::array<double, std::size(Techniques)> _removalSavings{};
     std::array<bool, 2> _performanceStopped{};
     std::array<std::vector<Config>, 2> _performanceAlternatives;
     struct PerformanceLoss
@@ -134,9 +144,11 @@ private:
         bool compare, bool lower = false);
     std::optional<Trial> PerformanceOptimize(const Result*& base, size_t width, bool brief = false);
     std::optional<Trial> PerformanceReduce(const Result*& base, Level floor, size_t width);
+    std::optional<Config> RestoreOnPeer(const Config& base) const;
     void SeedPerformanceTransfers(const Config& settings, bool reconsider = false);
     const Result* PerformanceControl(const Result& sample) const;
-    std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr);
+    std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr,
+        bool deferred = false);
 
     static bool BeatsPerformanceMargin(double fps, double reference) { return fps > reference + reference / 50.; }
     static bool LosesPerformanceMargin(const Result& candidate, const Result& control)
@@ -674,6 +686,37 @@ const Result* PerformanceStrategy::BestPerformanceTransfer(bool anchorOnly) cons
     return best || anchorOnly ? best : PickPerformance(measured, true);
 }
 
+std::optional<Config> PerformanceStrategy::RestoreOnPeer(const Config& base) const
+{
+    const auto* native = Upscaled() ? ModeLeader(false) : nullptr;
+    std::optional<Config> best;
+    std::pair<bool, double> priority{};
+    const auto consider = [&](size_t technique, size_t role) {
+        if (base.Levels[technique] != Off || _minimum.Levels[technique] == Off || role >= base.Owners.size()) return;
+        const bool inherit = native && native->Activity[technique] && native->Settings.Owners[role] == _stagePeer;
+        const auto rank = std::pair{inherit, _removalSavings[technique]};
+        if (best && rank <= priority) return;
+        auto config = base;
+        config.Levels[technique] = inherit ? native->Settings.Levels[technique] : _minimum.Levels[technique];
+        config.Owners[role] = _stagePeer;
+        config.Sync[role] = inherit ? native->Settings.Sync[role] : -1;
+        if (technique == ProbeQuality)
+        {
+            const auto& source = inherit ? native->Settings : _minimum;
+            config.ProbeFrequency = source.ProbeFrequency;
+            config.ProbeCapture = source.ProbeCapture;
+        }
+        config = Canonical(std::move(config));
+        if (config.Levels[technique] == Off || config.Owners[role] != _stagePeer) return;
+        priority = rank;
+        best = std::move(config);
+    };
+    for (const auto [technique, role] : TechniqueOwners) consider(technique, role);
+    if (FirstProbe < _firstLocalShadow) consider(ProbeQuality, FirstProbe);
+    consider(LocalShadowQuality, _firstLocalShadow);
+    return best;
+}
+
 void PerformanceStrategy::SeedPerformanceTransfers(const Config& base, bool reconsider)
 {
     auto& phase = _performancePhase;
@@ -836,7 +879,8 @@ const Result* PerformanceStrategy::PerformanceControl(const Result& sample) cons
     return it == controls.end() ? nullptr : FindShort(it->second);
 }
 
-std::optional<Trial> PerformanceStrategy::PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline)
+std::optional<Trial> PerformanceStrategy::PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline,
+    bool deferred)
 {
     auto& phase = _performancePhase;
     // Predict combinations from isolated whole-frame savings at the same workload.
@@ -865,6 +909,10 @@ std::optional<Trial> PerformanceStrategy::PerformanceTransferProbe(const std::ve
         if (_dispatched.count(config)) continue;
         const auto& control = phase.Controls.at(config);
         if (baseline && !(control == *baseline)) continue;
+        const auto role = SinglePerformanceTransfer(control, config);
+        const bool slowPage = role && *role >= _firstLocalShadow && CurrentFrame(config) &&
+            control.Owners[*role] < 0 && phase.SlowShadowControls.count(control);
+        if (slowPage != deferred) continue;
         if (_dispatched.count(control) && !FindShort(control)) continue;
         double saving = 0.;
         if (const auto evidence = isolated.find(control); evidence != isolated.end())
@@ -986,6 +1034,24 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
         {
             if (auto trial = PerformanceProbe(anchor.Settings, "remeasure previous confirmed leader on common windows", &anchor)) return trial;
             phase.Control = FindShort(anchor.Settings);
+            if (phase.Control) phase.Restoration = RestoreOnPeer(anchor.Settings);
+            if (phase.Restoration && canWork(probeCost))
+            {
+                if (auto trial = PerformanceProbe(*phase.Restoration, "restore disabled technique on added GPU", phase.Control))
+                    return trial;
+                if (const auto* restored = FindShort(*phase.Restoration); restored &&
+                    RecheckRestoration(restored->Fps, restored->P95, phase.Control->Fps))
+                {
+                    if (canWork(recheckCost))
+                    {
+                        if (auto trial = RecheckFinalist(*phase.Control)) return trial;
+                        if (auto trial = RecheckFinalist(*restored)) return trial;
+                    }
+                    const auto pair = MatchPerformanceWindows(*restored, *phase.Control, false);
+                    if (pair && pair->Supplemental && PickPerformance({phase.Control, restored}, true) == restored)
+                        phase.Restored = restored;
+                }
+            }
             if (phase.Control) SeedPerformanceTransfers(anchor.Settings);
             phase.PlacementBudget = std::max(0., available);
             phase.Seeded = true;
@@ -1010,6 +1076,9 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
             if (!phase.Combined && phase.Control)
             {
                 auto candidates = collect();
+                candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Result* sample) {
+                    return sample->Settings.Levels != anchor.Settings.Levels;
+                }), candidates.end());
                 const auto measuredSaving = [&](const Result& sample) {
                     const auto* control = PerformanceControl(sample);
                     if (control)
@@ -1048,6 +1117,7 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
                 if (auto trial = PerformanceTransferProbe(phase.Combinations)) return trial;
             if (auto trial = PerformanceTransferProbe(phase.Alternative)) return trial;
             if (auto trial = PerformanceTransferProbe(phase.Combinations)) return trial;
+            if (auto trial = PerformanceTransferProbe(phase.Current, nullptr, true)) return trial;
         }
         if (!phase.Ranked)
         {
@@ -1097,6 +1167,7 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
                     SeedPerformanceTransfers(improved->Settings, true);
                     if (auto trial = PerformanceTransferProbe(phase.Current, &improved->Settings)) return trial;
                     if (auto trial = PerformanceTransferProbe(phase.Alternative, &improved->Settings)) return trial;
+                    if (auto trial = PerformanceTransferProbe(phase.Current, &improved->Settings, true)) return trial;
                 }
             }
     }
@@ -1132,6 +1203,14 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
     std::vector<const Result*> passing;
     for (const auto* sample : candidates)
         if (PerformancePasses(WithExtraWindows(*sample))) passing.push_back(sample);
+    // Four-window results can look faster solely because they lack the harder supplemental windows.
+    if (phase.Restored && !FullRouteCovered(*phase.Restored))
+    {
+        std::vector<const Result*> checked{phase.Restored};
+        for (const auto* sample : passing)
+            if (_rechecks.count(sample->Id)) checked.push_back(sample);
+        if (auto trial = next(std::move(checked))) return trial;
+    }
     if (auto trial = next(std::move(passing))) return trial;
     if (RemotePhase())
         if (auto trial = confirmTransfer(false, "confirm best comparable transfer for stage report")) return trial;
@@ -1235,6 +1314,24 @@ void PerformanceStrategy::RecordTrial(const Trial& trial, const Result& result, 
     }
     const auto& sample = _short.emplace(result.Settings, result)->second;
     if (HasSupplementalPlacementWindows(sample)) _rechecks.emplace(sample.Id, combine(sample));
+    if (source && !RemotePhase())
+    {
+        for (size_t i = 0; i < sample.Activity.size(); ++i)
+        {
+            if (sample.Settings.Levels[i] != Off || !source->Activity[i]) continue;
+            auto removed = source->Settings;
+            removed.Levels[i] = Off;
+            if (Canonical(std::move(removed)) == sample.Settings)
+                _removalSavings[i] = std::max(_removalSavings[i], 1000. / source->Fps - 1000. / sample.Fps);
+        }
+    }
+    if (const auto* control = PerformanceControl(sample); control && CurrentFrame(sample.Settings))
+    {
+        const auto role = SinglePerformanceTransfer(control->Settings, sample.Settings);
+        if (role && *role >= _firstLocalShadow && control->Settings.Owners[*role] < 0)
+            if (const auto pair = MatchPerformanceWindows(sample, *control, true); pair && pair->Loses())
+                phase.SlowShadowControls.insert(control->Settings);
+    }
     ObserveComposition(sample);
     for (const auto owner : sample.Settings.Owners)
         if (owner >= 0) _peerCoverage[Upscaled()][owner].Consumed = sample.Id;

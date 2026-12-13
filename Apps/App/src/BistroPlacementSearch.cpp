@@ -473,7 +473,7 @@ std::optional<Trial> SearchStrategy::Probe(const Config& config, std::string sou
     {
         const auto* single = BestReference(Upscaled());
         if (!PreservesLevels(settings, parent) || !PreservesLevels(settings, single) ||
-            (Upscaled() && !PreservesLevels(settings, ModeLeader(false))) ||
+            (_profile != Performance && Upscaled() && !PreservesLevels(settings, ModeLeader(false))) ||
             !AcceptRemoteProbe(settings, mode->second, parent, single)) return {};
     }
     if (!_dispatched.insert(settings).second) return {};
