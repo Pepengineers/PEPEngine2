@@ -435,6 +435,38 @@ std::optional<Trial> PerformanceStrategy::PerformanceReduce(const Result*& base,
     const auto* origin = base;
     std::vector<const Result*> beam{origin};
     std::vector<const Result*> measured{origin};
+    if (floor == Off && !RemotePhase())
+    {
+        // The confirmation reserve can end the search before the first beam
+        // expansion reaches shadows. Measure the combined cost first, then
+        // isolate each effect and its interactions on the same route windows.
+        constexpr TechniqueId priority[]{TechniqueId::Water, TechniqueId::SunShadows, TechniqueId::LocalShadows};
+        unsigned active = 0;
+        for (size_t bit = 0; bit < std::size(priority); ++bit)
+        {
+            const auto i = size_t(priority[bit]);
+            if (origin->Activity[i] && origin->Settings.Levels[i] != Off) active |= 1u << bit;
+        }
+        for (unsigned mask : {7u, 1u, 2u, 4u, 3u, 5u, 6u})
+        {
+            if ((mask & active) != mask) continue;
+            auto config = origin->Settings;
+            for (size_t bit = 0; bit < std::size(priority); ++bit)
+                if (mask & (1u << bit)) config.Levels[size_t(priority[bit])] = Off;
+            config = Canonical(std::move(config));
+            if (auto trial = PerformanceProbe(config, "measure water and shadow removal", origin)) return trial;
+            if (const auto* sample = FindShort(config)) measured.push_back(sample);
+        }
+        if (const auto* best = PickPerformance(measured, true))
+        {
+            if (PerformancePasses(WithExtraWindows(*best)))
+            {
+                base = best;
+                return {};
+            }
+            if (best != origin) beam.insert(beam.begin(), best);
+        }
+    }
     for (size_t depth = 0; depth < std::size(Techniques) * (floor == Off ? 1 : 3); ++depth)
     {
         std::vector<const Result*> next;
