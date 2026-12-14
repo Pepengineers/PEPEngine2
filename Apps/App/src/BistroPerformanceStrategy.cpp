@@ -137,6 +137,7 @@ private:
     std::array<std::optional<Result>, 2> _performanceSingle;
     std::array<std::optional<Result>, 2> _lowSingle, _lowRemote;
     std::optional<Trial> MeasureBoundary(TrialBudget budget);
+    std::optional<Trial> RecoverQuality(const Result& low, TrialBudget budget);
     bool PerformancePasses(const Result& result) const;
     bool PerformanceBetter(const Result& a, const Result& b, const char** criterion = nullptr) const;
     const Result* PickPerformance(const std::vector<const Result*>& candidates, bool windows, bool fastest = false) const;
@@ -1047,6 +1048,81 @@ std::optional<Trial> PerformanceStrategy::MeasureBoundary(TrialBudget budget)
     return trial;
 }
 
+std::optional<Trial> PerformanceStrategy::RecoverQuality(const Result& low, TrialBudget budget)
+{
+    const double available = budget.Remaining - budget.Full;
+    const double pairCost = budget.Probe + budget.Recheck;
+    const Result* best = nullptr;
+    const auto test = [&](Config config, const char* reason, double reserve = 0.) -> std::optional<Trial> {
+        config = Canonical(std::move(config));
+        if (RemotePhase() && !UsesStagePeer(config)) return {};
+        if (available >= pairCost + reserve)
+            if (auto trial = PerformanceProbe(config, reason)) return trial;
+        const auto* sample = FindShort(config);
+        if (!sample || FullRouteCovered(*sample) || !PerformancePasses(*sample)) return {};
+        if (available >= budget.Recheck)
+            if (auto trial = RecheckFinalist(*sample)) return trial;
+        if (_rechecks.count(sample->Id) && PerformancePasses(WithExtraWindows(*sample)) &&
+            (!best || PerformanceBetter(WithExtraWindows(*sample), WithExtraWindows(*best))))
+            best = sample;
+        return {};
+    };
+
+    // Keep the Low placement, but respect the quality floor for reduced MGPU presets.
+    auto layout = low.Settings;
+    if (const auto& anchor = _performancePhase.Anchor)
+    {
+        for (size_t i = 0; i < layout.Levels.size(); ++i)
+            if (anchor->Activity[i]) layout.Levels[i] = std::max(layout.Levels[i], anchor->Settings.Levels[i]);
+        layout.ProbeFrequency = std::max(layout.ProbeFrequency, anchor->Settings.ProbeFrequency);
+        layout.Density = std::max(layout.Density, anchor->Settings.Density);
+    }
+    const auto modes = ImageModes(layout, Upscaled() ? ImageMode::Upscaled : ImageMode::NativeAA);
+    for (const auto& [size, config] : modes)
+    {
+        if (config.Provider != low.Settings.Provider) continue;
+        if (size.first > low.Render.first)
+            if (auto trial = test(config, "raise resolution with all effects", 2 * pairCost)) return trial;
+        if (best) break;
+        for (const auto disabled : {LocalShadowQuality, SunShadowQuality, WaterQuality})
+        {
+            if (!low.Activity[disabled]) continue;
+            auto candidate = config;
+            candidate.Levels[disabled] = Off;
+            if (auto trial = test(candidate, "recover resolution with one effect disabled", RemotePhase() ? 0. : pairCost)) return trial;
+            if (best) break;
+        }
+        if (best) break;
+    }
+
+    // Reserve a verified fallback with one of the three effects still running.
+    if (!best)
+    {
+        for (const auto& [size, config] : modes)
+        {
+            if (config.Provider != low.Settings.Provider) continue;
+            auto fallback = config;
+            fallback.Levels[LocalShadowQuality] = Off;
+            fallback.Levels[RemotePhase() ? SunShadowQuality : WaterQuality] = Off;
+            if (auto trial = test(fallback, "recover resolution with reduced effects")) return trial;
+            if (best) break;
+        }
+    }
+    if (!best) return {};
+    for (const auto shadow : {SunShadowQuality, LocalShadowQuality})
+    {
+        while (best->Settings.Levels[shadow] != Off && best->Settings.Levels[shadow] < Epic)
+        {
+            auto candidate = best->Settings;
+            candidate.Levels[shadow] = Level(candidate.Levels[shadow] + 1);
+            const auto* previous = best;
+            if (auto trial = test(candidate, "raise shadow resolution at recovered render size")) return trial;
+            if (best == previous) break;
+        }
+    }
+    return {};
+}
+
 std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudget budget)
 {
     auto& phase = _performancePhase;
@@ -1082,6 +1158,9 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
     };
     if (phase.Finished)
         return RemotePhase() ? confirmTransfer(true, "measure full route at the previous leader's image quality") : std::nullopt;
+    if (!phase.Finalized && (Upscaled() || RemotePhase()) && phase.LowProbe && canWork(recheckCost))
+        if (const auto* low = FindFull(phase.LowProbe->Settings, phase.LowProbe); low && !PerformancePasses(*low))
+            if (auto trial = RecoverQuality(*low, budget)) return trial;
     const auto width = size_t(std::clamp(std::floor(available / (6 * probeCost)), 1., 3.));
     const auto* native = ModeLeader(false);
     const auto collect = [&] {
