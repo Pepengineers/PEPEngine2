@@ -26,7 +26,7 @@ struct Launch
     BistroPlacement::Size Output{1920, 1080};
     Mode Kind = Mode::Manual;
     BistroPlacement::Profile Profile = BistroPlacement::Performance;
-    bool AllowUpscalers = false;
+    bool AllowUpscalers = true;
     ConsoleVariablePatch Settings;
 };
 }
