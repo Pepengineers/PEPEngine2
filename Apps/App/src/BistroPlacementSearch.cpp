@@ -472,7 +472,8 @@ std::optional<Trial> SearchStrategy::Probe(const Config& config, std::string sou
     if (RemotePhase())
     {
         const auto* single = BestReference(Upscaled());
-        if (!PreservesLevels(settings, parent) || !PreservesLevels(settings, single) ||
+        const bool fullLow = _profile == Performance && settings.Levels == _minimum.Levels && settings.Density == Low;
+        if (!PreservesLevels(settings, parent) || (!fullLow && !PreservesLevels(settings, single)) ||
             (_profile != Performance && Upscaled() && !PreservesLevels(settings, ModeLeader(false))) ||
             !AcceptRemoteProbe(settings, mode->second, parent, single)) return {};
     }
@@ -737,6 +738,16 @@ std::vector<PresetChoice> SearchStrategy::Report(BistroBenchmarkData::RunJournal
         const auto* reference = mode.Reference;
         const auto* remote = mode.Remote;
         ReportResult(journal, prefix, best);
+        if (mode.LowSingle)
+        {
+            ReportResult(journal, prefix + "LowSingle.", mode.LowSingle);
+            if (mode.LowRemote)
+            {
+                ReportResult(journal, prefix + "LowMulti.", mode.LowRemote);
+                journal.Config(prefix + "LowFpsGainPct",
+                    BistroBenchmarkData::RunJournal::Number(100 * (mode.LowRemote->Fps / mode.LowSingle->Fps - 1)));
+            }
+        }
         if (mode.Rejection) journal.Config(prefix + "RankingCriterion", mode.Rejection);
         if (!upscaled)
         {

@@ -406,6 +406,8 @@ protected:
         const char* Rejection = nullptr;
         bool ReportGain = false;
         bool SameImage = false;
+        const Result* LowSingle = nullptr;
+        const Result* LowRemote = nullptr;
     };
     virtual ModeReport SelectReport(bool upscaled, const Result* selected) const = 0;
     virtual const char* ResultStatus(const Result& result) const = 0;

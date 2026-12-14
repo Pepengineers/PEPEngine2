@@ -66,6 +66,7 @@ class BistroComparePanel
     {
         bool Available() const;
         std::array<PlacementResult, 2> Placements;
+        std::array<PlacementResult, 2> Low;
     };
     struct PlacementComparison
     {

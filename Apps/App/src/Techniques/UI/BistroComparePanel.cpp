@@ -709,8 +709,10 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
             const auto field = key.substr(prefix.size());
             auto& winner = run.Winners[upscaled];
             const bool splitPlacement = field.rfind("SingleGPU.", 0) == 0 || field.rfind("MultiGPU.", 0) == 0;
-            auto& placement = splitPlacement ? winner.Placements[field.front() == 'M'] : static_cast<PlacementResult&>(winner);
-            const auto key = splitPlacement ? field.substr(field.find('.') + 1) : field;
+            const bool low = field.rfind("LowSingle.", 0) == 0 || field.rfind("LowMulti.", 0) == 0;
+            auto& placement = low ? winner.Low[field[3] == 'M'] :
+                splitPlacement ? winner.Placements[field.front() == 'M'] : static_cast<PlacementResult&>(winner);
+            const auto key = splitPlacement || low ? field.substr(field.find('.') + 1) : field;
             if (key.rfind("Preset.", 0) == 0) placement.Settings[ReportSettingName(key.substr(7))] = value;
             else if (key == "Technique")
             {
@@ -730,7 +732,8 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
     }
     for (auto& winner : run.Winners)
     {
-        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
+        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1],
+            &winner.Low[0], &winner.Low[1]})
         {
             OmitMeasuredParticleOverrides(result->Settings, result->Fields);
             if (const auto& post = Value(result->Fields, "PostDevice"); !post.empty())
@@ -789,7 +792,8 @@ void BistroComparePanel::LinkWinners(Run& run) const
 {
     for (auto& winner : run.Winners)
     {
-        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1]})
+        for (auto* result : {static_cast<PlacementResult*>(&winner), &winner.Placements[0], &winner.Placements[1],
+            &winner.Low[0], &winner.Low[1]})
         {
             if (!result->Confirmed()) continue;
             std::int64_t id{};
@@ -2063,6 +2067,15 @@ std::vector<std::vector<std::string>> BistroComparePanel::Run::PlacementRows(con
     std::vector<const PlacementResult*> columns{&native.Single};
     std::vector<std::vector<std::string>> rows{{"Result", "Single GPU Native"}};
     std::vector<std::string> status{"Status", native.SingleStatus};
+    const auto addLow = [&](const PlacementResult& result, const char* label) {
+        if (!result.Confirmed()) return;
+        columns.push_back(&result);
+        rows.front().push_back(label);
+        status.push_back(Value(result.Fields, "Status"));
+    };
+    addLow(Winners[0].Low[0], "Single GPU Native / Low");
+    if (upscaled) addLow(winner.Low[0], "Single GPU Upscaled / Low");
+    addLow(winner.Low[1], upscaled ? "Multi-GPU Upscaled / Low" : "Multi-GPU Native / Low");
     if (upscaled)
     {
         columns.push_back(&mode.Single);
@@ -2116,8 +2129,27 @@ std::vector<std::vector<std::string>> BistroComparePanel::Run::PlacementRows(con
             return text;
         });
     };
-    gains("FPS change vs Single GPU Native", native.Single);
-    if (upscaled) gains("FPS change vs Single GPU Upscaled", mode.Single);
+    if (Profile == "Performance")
+    {
+        const auto speedup = [&](const char* label, const PlacementResult& baseline, const PlacementResult& candidate,
+            std::optional<double> gain) {
+            if (!gain) return;
+            add(label, [&](const PlacementResult& result) -> std::string {
+                if (&result == &baseline) return "Baseline";
+                if (&result != &candidate) return {};
+                char text[32];
+                std::snprintf(text, sizeof(text), "%+.2f%%", *gain);
+                return text;
+            });
+        };
+        speedup("Multi-GPU gain at full Low", winner.Low[0], winner.Low[1], Number(Value(winner.Fields, "LowFpsGainPct")));
+        speedup("Multi-GPU gain at equal settings", mode.Single, mode.Multi, mode.EqualQualityGain);
+    }
+    else
+    {
+        gains("FPS change vs Single GPU Native", native.Single);
+        if (upscaled) gains("FPS change vs Single GPU Upscaled", mode.Single);
+    }
     timing("P95 frame interval (ms)", "P95ms");
     if (Target() > 0)
     {
