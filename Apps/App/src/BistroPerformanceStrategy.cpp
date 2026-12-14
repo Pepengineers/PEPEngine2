@@ -6,9 +6,19 @@ namespace BistroPlacement
 {
 namespace
 {
+constexpr double PerformanceMargin = .005;
+
+constexpr bool RecheckCandidate(double fps, double p95)
+{
+    // Allow 5% extra p95 only for admission to the supplemental windows.
+    return MeetsPerformance(fps, p95 / 1.05);
+}
+static_assert(RecheckCandidate(67.6, 20.0033) && RecheckCandidate(60., 21.) &&
+    !RecheckCandidate(60., 21.01) && !RecheckCandidate(59., 20.) && !MeetsPerformance(60., 21.));
+
 constexpr bool RecheckRestoration(double fps, double p95, double control)
 {
-    return fps >= control * .95 || MeetsPerformance(fps, p95);
+    return fps >= control * .95 || RecheckCandidate(fps, p95);
 }
 static_assert(RecheckRestoration(56.57, 24.32, 58.44) && !RecheckRestoration(47.38, 28.44, 58.44));
 
@@ -153,10 +163,10 @@ private:
     std::optional<Trial> PerformanceTransferProbe(const std::vector<Config>& layouts, const Config* baseline = nullptr,
         bool deferred = false);
 
-    static bool BeatsPerformanceMargin(double fps, double reference) { return fps > reference + reference / 50.; }
+    static bool BeatsPerformanceMargin(double fps, double reference) { return fps >= reference * (1. + PerformanceMargin); }
     static bool LosesPerformanceMargin(const Result& candidate, const Result& control)
     {
-        return candidate.Fps < control.Fps - control.Fps / 50. &&
+        return candidate.Fps < control.Fps * (1. - PerformanceMargin) &&
             !(MeetsPerformance(candidate.Fps, candidate.P95) && !MeetsPerformance(control.Fps, control.P95));
     }
     struct PerformanceWindowPair
@@ -1059,7 +1069,7 @@ std::optional<Trial> PerformanceStrategy::RecoverQuality(const Result& low, Tria
         if (available >= pairCost + reserve)
             if (auto trial = PerformanceProbe(config, reason)) return trial;
         const auto* sample = FindShort(config);
-        if (!sample || FullRouteCovered(*sample) || !PerformancePasses(*sample)) return {};
+        if (!sample || FullRouteCovered(*sample) || !RecheckCandidate(sample->Fps, sample->P95)) return {};
         if (available >= budget.Recheck)
             if (auto trial = RecheckFinalist(*sample)) return trial;
         if (_rechecks.count(sample->Id) && PerformancePasses(WithExtraWindows(*sample)) &&
@@ -1619,7 +1629,7 @@ void PerformanceStrategy::EndPhase(BistroBenchmarkData::RunJournal& journal, con
         retainedAnchor ? "previous confirmed leader retained" :
         PerformancePasses(*leader) ? "confirmed at target" : "confirmed reserve below target");
     if (_performanceStopped[Upscaled()])
-        journal.Config(prefix + ".ComparisonStatus", "further GPUs skipped after confirmed loss greater than 2%");
+        journal.Config(prefix + ".ComparisonStatus", "further GPUs skipped after confirmed loss greater than 0.5%");
     if (leader) _stageLeaders[Upscaled()] = *leader;
 }
 
