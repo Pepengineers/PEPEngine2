@@ -1,4 +1,5 @@
 #include "BistroBenchmark.h"
+#include "BistroSubmission.h"
 #include "App.Base/Systems/LookAtTargetSystem.h"
 #include "App.Base/Systems/SplineFollowSystem.h"
 #include "App.Base/Window.h"
@@ -19,10 +20,11 @@
 
 namespace
 {
-void RecordIntegratedAdapters(BistroBenchmarkData::RunJournal& journal, const BistroRender::QueueSubmission& submissions)
+void RecordHardware(BistroBenchmarkData::RunJournal& journal, const BistroRender::QueueSubmission& submissions)
 {
-    ComPtr<IDXCoreAdapterFactory> factory;
-    if (FAILED(DXCoreCreateAdapterFactory(IID_PPV_ARGS(factory.GetAddressOf())))) return;
+    MEMORYSTATUSEX memory{sizeof(MEMORYSTATUSEX)};
+    if (GlobalMemoryStatusEx(&memory))
+        journal.Config("MemoryMiB", std::to_string(memory.ullTotalPhys >> 20));
 
     wchar_t buffer[256]{};
     DWORD size = sizeof(buffer);
@@ -30,6 +32,12 @@ void RecordIntegratedAdapters(BistroBenchmarkData::RunJournal& journal, const Bi
             L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) return;
 
     std::wstring_view model(buffer);
+    const auto last = model.find_last_not_of(L" \t");
+    if (last == model.npos) return;
+    journal.Config("ProcessorModel", std::filesystem::path(model.substr(0, last + 1)).u8string());
+
+    ComPtr<IDXCoreAdapterFactory> factory;
+    if (FAILED(DXCoreCreateAdapterFactory(IID_PPV_ARGS(factory.GetAddressOf())))) return;
     for (const std::wstring_view suffix : {L" with ", L" w/ ", L" @"})
         model = model.substr(0, model.find(suffix));
     const auto first = model.find_first_not_of(L" \t");
@@ -956,7 +964,7 @@ void BistroBenchmark::Start(World& world, ConsoleModule& console, RenderModule& 
         _multiGPU ? "multi_gpu_profiles" : "single_gpu_profiles");
     _asyncTrialId = 0;
     _journal.Config("PrimaryAdapter", submissions.AdapterLabel(0));
-    RecordIntegratedAdapters(_journal, submissions);
+    RecordHardware(_journal, submissions);
     if (action == Action::MultiGPU)
     {
         _journal.Config("AllowUpscalers", _launch.AllowUpscalers ? "true" : "false");
@@ -2225,7 +2233,11 @@ void BistroBenchmark::Finish(World& world, ConsoleModule& console, BistroRenderP
         _message = reason;
         Log::Error("BistroBenchmark", initialStatus, ": ", reason);
     }
-    else Log::Info("BistroBenchmark", _message, "; SQLite save ms=", _store.SaveSeconds() * 1000);
+    else
+    {
+        Log::Info("BistroBenchmark", _message, "; SQLite save ms=", _store.SaveSeconds() * 1000);
+        if (_outcome == Outcome::Completed) BistroSubmission::OnCompleted(_store.RunId());
+    }
 }
 
 void BistroBenchmark::Fail(World& world, ConsoleModule& console, BistroRenderPipeline& pipeline, std::string error)

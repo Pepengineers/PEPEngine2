@@ -501,13 +501,14 @@ void RunStore::SaveReferences(std::string_view conditions, unsigned profile, std
     _connection->References = std::move(refs);
 }
 
-std::vector<RunSummary> LoadHistory(const std::filesystem::path& root)
+std::vector<RunSummary> LoadHistory(const std::filesystem::path& root, std::string_view onlyRun)
 {
     std::vector<RunSummary> runs;
     if (!std::filesystem::exists(root / DatabaseName)) return runs;
     Database db(root, SQLITE_OPEN_READONLY);
     CheckVersion(db);
-    Statement catalog(db, "SELECT id,preset_anchor,save_seconds,COALESCE(elapsed_seconds,-1) FROM run ORDER BY id DESC");
+    Statement catalog(db, "SELECT id,preset_anchor,save_seconds,COALESCE(elapsed_seconds,-1) FROM run WHERE ?='' OR id=? ORDER BY id DESC");
+    catalog.Bind(onlyRun, onlyRun);
     Statement fields(db, CatalogFields);
     Statement passes(db, "SELECT id,COALESCE(trial_id,0),round,mask,mode,stage,status,section,window_begin,window_end,"
         "elapsed_seconds,frame_count,present_mean_ms,present_p95_ms,cpu_sample_count,cpu_scope_mean_ms,cpu_scope_p95_ms,window_role,partial"

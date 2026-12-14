@@ -27,6 +27,7 @@ class BistroComparePanel
     };
     void DrawHistory(const std::filesystem::path& latestCompleted, PresetSelection& pendingPreset, ImFont* headingFont);
     void ShowRunList();
+    std::string ExportCompleted(std::string_view runId);
 
   private:
     struct Window
@@ -125,6 +126,7 @@ class BistroComparePanel
         std::vector<Pass> Passes;
         std::vector<BistroBenchmarkData::ReusedWindow> ReusedWindows;
         int DisplayPass() const;
+        int QueuePass(std::string& summary) const;
     };
     struct Selection
     {
@@ -162,7 +164,7 @@ class BistroComparePanel
     PlotLines RunLines(const Winner* placement, Selection& current);
     static FrameTiming SummaryTiming(const Winner* winner, const Selection& selection);
     void UpdateHistory(const std::filesystem::path& latestCompleted);
-    void Refresh();
+    void Refresh(std::string_view onlyRun = {});
     void ReadRunFields(Run& run, const BistroBenchmarkData::RunSummary& data);
     void LinkWinners(Run& run) const;
     void LoadRunDetails(Run& run);
@@ -212,7 +214,8 @@ class BistroComparePanel
         const char* title, const char* left, const char* right);
     void DrawRun(int index, PresetSelection& pendingPreset);
     std::filesystem::path ExportHtml(const std::filesystem::path& directory, int runIndex,
-        const Winner* placement, Selection& selected, bool showingSource, const std::string& queueSummary);
+        const Winner* placement, Selection& selected, bool showingSource, const std::string& queueSummary,
+        std::string* savedPage = nullptr);
     void DrawReusedWindows(const Run& run);
     bool MatchesHistoryFilters(const Run& run) const;
     void DrawRunList();

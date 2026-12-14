@@ -87,3 +87,5 @@ Engine/Engine.RendererDX12/Shaders/PDBs/
 
 *.tmp/
 /Temp/
+Karakeep.ini
+Bistro-Study-*.zip

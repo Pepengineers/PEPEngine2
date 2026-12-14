@@ -208,7 +208,7 @@ constexpr auto ChartControls = R"html(
 }
 
 fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex, const Winner* placement,
-    Selection& selected, bool showingSource, const std::string& queueSummary)
+    Selection& selected, bool showingSource, const std::string& queueSummary, std::string* savedPage)
 {
     const auto& run = _runs[runIndex];
     if (!run.DetailsError.empty()) throw std::runtime_error(run.DetailsError);
@@ -225,6 +225,17 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
     html.imbue(std::locale::classic());
     html << std::fixed << std::setprecision(1);
     html << "<header><h1>" << Escape(run.MapName) << "</h1></header>";
+    // Use the recorded machine even when exporting history on another PC.
+    {
+        html << "<div id=\"bistro-v1\" data-mode-name=\"" << Escape(run.Mode) << "\" data-profile=\""
+             << Escape(run.Profile) << "\" data-output=\"" << Escape(run.Output) << "\" data-protocol=\""
+             << Escape(Value(run.Settings, "MeasurementVersion")) << "\" data-gpu=\""
+             << Escape(Value(run.Settings, "PrimaryAdapter")) << "\">";
+        TextField(html, "CPU", Value(run.Settings, "ProcessorModel"));
+        TextField(html, "RAM (MiB)", Value(run.Settings, "MemoryMiB"));
+        for (const auto& peer : run.MeasuredPeers) TextField(html, "Measured GPU", peer);
+        html << "</div>";
+    }
     html << "<div class=\"report-card\" data-fps=\"" << (_runFps ? "true" : "false") << "\">";
     if (bothModes)
     {
@@ -634,5 +645,15 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
     };
     name += run.Passes.empty() ? "NoGPU" : gpuName(Value(run.Settings, "PrimaryAdapter"));
     for (const auto& peer : run.MeasuredPeers) name += "_" + gpuName(peer);
-    return SaveReport(directory, fs::u8path(name).native(), page);
+    if (savedPage)
+    {
+        const auto title = page.find("<title>");
+        const auto end = page.find("</title>", title);
+        if (end != page.npos)
+            page.replace(title + 7, end - title - 7, Escape("Bistro / " + run.DisplayMode + " / " +
+                run.Output + " / " + Value(run.Settings, "PrimaryAdapter") + " / " + run.Id));
+    }
+    const auto path = SaveReport(directory, fs::u8path(name).native(), page);
+    if (savedPage) *savedPage = std::move(page);
+    return path;
 }

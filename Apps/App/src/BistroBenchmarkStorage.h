@@ -48,7 +48,7 @@ struct TrialWindow
     std::string TrialStatus;
 };
 
-std::vector<RunSummary> LoadHistory(const std::filesystem::path& root);
+std::vector<RunSummary> LoadHistory(const std::filesystem::path& root, std::string_view onlyRun = {});
 void LoadRunDetails(const std::filesystem::path& root, RunSummary& run);
 std::vector<Field> LoadPassDetails(const std::filesystem::path& root, PassId passId);
 std::vector<TraceFrame> LoadTrace(const std::filesystem::path& root, PassId passId);
@@ -62,6 +62,7 @@ public:
     bool IsOpen() const { return bool(_connection); }
     void Close() noexcept;
     void SetMeasuring(bool measuring) { _measuring = measuring; }
+    const std::string& RunId() const { return _runId; }
     double SaveSeconds() const { return _saveSeconds; }
 
     using SectionName = const char* (*)(size_t);

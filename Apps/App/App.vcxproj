@@ -98,7 +98,9 @@
     <ClCompile Include="src\BistroTransferBudget.cpp" />
     <ClCompile Include="src\BistroBenchmarkMeasurements.cpp" />
     <ClCompile Include="src\BistroBenchmarkStorage.cpp" />
+    <ClCompile Include="src\BistroSubmission.cpp" />
     <ClInclude Include="src\BistroBenchmarkStorage.h" />
+    <ClInclude Include="src\BistroSubmission.h" />
     <ClInclude Include="src\BistroBenchmarkModel.h" />
     <ClCompile Include="src\BistroPlacementSearch.cpp">
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>

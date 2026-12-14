@@ -1,0 +1,21 @@
+Bistro | PEPEngine2 | Windows x64 | DirectX 12
+
+Extract the entire ZIP into a short, writable folder on a local drive.
+Double-click "Запустить Bistro.cmd" next to the Bistro folder, or run Bistro/App.exe.
+Choose the requested mode, GPU and resolution, and start the run.
+Keep the window active. Escape cancels the run. Use the same settings when comparing PCs.
+
+Completed reports are saved in BenchmarkResults/Exports. SQLite history stays local.
+If sharing is enabled, the first completed run asks for consent. Yes sends this and
+subsequent completed HTML reports for this session to karakeep.pepengineers.ru.
+No keeps them local. Restart to choose again. Set Enabled=0 in Config/Karakeep.ini
+to disable sending. Failed uploads are not retried. See Logs/Engine.log for status.
+
+Reports include run ID and timing, CPU, RAM, GPUs, mode, settings, and frame data.
+The server receives your IP address. This is a closed experiment. Everyone with the
+study key can read, change or remove shared results. Do not redistribute the ZIP,
+the key or other participants' reports. Open only reports you trust.
+
+Scene: Amazon Lumberyard Bistro, Amazon Lumberyard, Open Research Content Archive.
+https://developer.nvidia.com/orca/amazon-lumberyard-bistro
+Additional credits and licenses are included in Assets and Licenses.

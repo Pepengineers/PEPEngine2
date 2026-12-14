@@ -726,6 +726,7 @@ void BistroComparePanel::ReadRunFields(Run& run, const BistroBenchmarkData::RunS
         else if (constexpr std::string_view prefix = "IntegratedAdapter."; key.rfind(prefix, 0) == 0)
             run.IntegratedProcessors[key.substr(prefix.size())] = value;
         else if (key == "RequestedOutput") run.Output = value;
+        else if (key == "ProcessorModel" || key == "MemoryMiB") run.Settings[key] = value;
         else if (key == "PrimaryAdapter")
         {
             adapterLabels["-1"] = value;
@@ -935,12 +936,64 @@ void BistroComparePanel::LoadRunDetails(Run& run)
     catch (const std::exception& e) { run.DetailsError = e.what(); }
 }
 
-void BistroComparePanel::Refresh()
+int BistroComparePanel::Run::QueuePass(std::string& queueSummary) const
+{
+    const bool applied = !FinalMask.empty();
+    const auto& field = applied ? FinalMask : FastestMask;
+    unsigned mask{};
+    std::from_chars(field.data(), field.data() + field.size(), mask);
+    int matching = -1;
+    if (StopReason != "cancelled" && StopReason != "error")
+        for (int i = 0; i < int(Passes.size()); ++i)
+            if (Passes[i].Status == "completed" && Passes[i].Range.Section == "Full route" && Passes[i].Mask == mask)
+                matching = i;
+    const auto queues = QueueAssignments(mask, MaskBits);
+    if (!queues.empty())
+    {
+        queueSummary = (applied ? "Final queues   " : "Fastest measured queues   ") + queues;
+    }
+    return matching;
+}
+
+// Use a fresh panel restricted to the just-committed run. Cached source passes
+// from other runs must never cause another participant's traces to be exported.
+std::string BistroComparePanel::ExportCompleted(std::string_view runId)
+{
+    if (runId.empty()) return {};
+    Refresh(runId);
+    if (_runs.size() != 1) throw std::runtime_error("Missing completed run");
+    auto& run = _runs.front();
+    LoadRunDetails(run);
+    if (!run.Elapsed || run.FinalStatus == "invalid measurement" || !run.FailureReason.empty()) return {};
+
+    const Winner* placement = nullptr;
+    int pass = run.DisplayPass();
+    std::string queues;
+    if (!run.Profile.empty())
+    {
+        const int chosen = run.SelectedImage == "Upscaled" ? 1 : 0;
+        placement = &run.Winners[run.Winners[chosen].Available() ? chosen : 1 - chosen];
+        pass = placement->Confirmed() ? placement->PassIndex : -1;
+    }
+    else if (!run.FinalMask.empty() || !run.FastestMask.empty())
+    {
+        const int matched = run.QueuePass(queues);
+        if (matched >= 0) pass = matched;
+    }
+    Selection selected;
+    Select(selected, 0, pass);
+    LoadPassDetails(selected);
+    std::string page;
+    ExportHtml(ResultsRoot() / "Exports", 0, placement, selected, false, queues, &page);
+    return page;
+}
+
+void BistroComparePanel::Refresh(std::string_view onlyRun)
 {
     const auto started = ResultsClock::now();
     std::vector<BistroBenchmarkData::RunSummary> history;
     _notice.clear();
-    try { history = BistroBenchmarkData::LoadHistory(ResultsRoot()); }
+    try { history = BistroBenchmarkData::LoadHistory(ResultsRoot(), onlyRun); }
     catch (const std::exception& e)
     {
         _notice = e.what();
@@ -2805,27 +2858,14 @@ void BistroComparePanel::DrawRun(int index, PresetSelection& pendingPreset)
     }
     else if (!run.FinalMask.empty() || !run.FastestMask.empty())
     {
-        const bool applied = !run.FinalMask.empty();
-        const auto& field = applied ? run.FinalMask : run.FastestMask;
-        unsigned mask{};
-        std::from_chars(field.data(), field.data() + field.size(), mask);
-        int matching = -1;
-        if (run.StopReason != "cancelled" && run.StopReason != "error")
-            for (int i = 0; i < int(run.Passes.size()); ++i)
-                if (run.Passes[i].Status == "completed" && run.Passes[i].Range.Section == "Full route" && run.Passes[i].Mask == mask)
-                    matching = i;
+        const int matching = run.QueuePass(queueSummary);
         if (matching >= 0) pass = matching;
         else if (pass >= 0)
         {
             lastCompleted = true;
             ImGui::TextDisabled("Showing the last completed pass.");
         }
-        const auto queues = QueueAssignments(mask, run.MaskBits);
-        if (!queues.empty())
-        {
-            queueSummary = (applied ? "Final queues   " : "Fastest measured queues   ") + queues;
-            ImGui::TextWrapped("%s", queueSummary.c_str());
-        }
+        if (!queueSummary.empty()) ImGui::TextWrapped("%s", queueSummary.c_str());
     }
     auto& selection = _lastPass;
     if (selection.RunIndex != measuredRun || selection.PassIndex != pass)
