@@ -107,7 +107,7 @@ private:
     {
         std::optional<Result> Anchor;
         const Result* Control = nullptr;
-        std::optional<Config> Restoration;
+        std::set<Config> RejectedRestorations;
         const Result* Restored = nullptr;
         std::set<Config> SlowShadowControls;
         std::vector<Config> Current, Combinations, Alternative;
@@ -739,7 +739,8 @@ std::optional<Config> PerformanceStrategy::RestoreOnPeer(const Config& base) con
             config.ProbeCapture = source.ProbeCapture;
         }
         config = Canonical(std::move(config));
-        if (config.Levels[technique] == Off || config.Owners[role] != _stagePeer) return;
+        if (config.Levels[technique] == Off || config.Owners[role] != _stagePeer ||
+            _performancePhase.RejectedRestorations.count(config)) return;
         priority = rank;
         best = std::move(config);
     };
@@ -1066,12 +1067,13 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
         {
             if (auto trial = PerformanceProbe(anchor.Settings, "remeasure previous confirmed leader on common windows", &anchor)) return trial;
             phase.Control = FindShort(anchor.Settings);
-            if (phase.Control) phase.Restoration = RestoreOnPeer(anchor.Settings);
-            if (phase.Restoration && canWork(probeCost))
+            while (phase.Control)
             {
-                if (auto trial = PerformanceProbe(*phase.Restoration, "restore disabled technique on added GPU", phase.Control))
+                const auto restoration = RestoreOnPeer(anchor.Settings);
+                if (!restoration) break;
+                if (auto trial = PerformanceProbe(*restoration, "restore disabled technique on added GPU", phase.Control))
                     return trial;
-                if (const auto* restored = FindShort(*phase.Restoration); restored &&
+                if (const auto* restored = FindShort(*restoration); restored &&
                     RecheckRestoration(restored->Fps, restored->P95, phase.Control->Fps))
                 {
                     if (canWork(recheckCost))
@@ -1081,8 +1083,12 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
                     }
                     const auto pair = MatchPerformanceWindows(*restored, *phase.Control, false);
                     if (pair && pair->Supplemental && PickPerformance({phase.Control, restored}, true) == restored)
+                    {
                         phase.Restored = restored;
+                        break;
+                    }
                 }
+                phase.RejectedRestorations.insert(*restoration);
             }
             if (phase.Control) SeedPerformanceTransfers(anchor.Settings);
             phase.PlacementBudget = std::max(0., available);
@@ -1232,17 +1238,20 @@ std::optional<Trial> PerformanceStrategy::NextTrial(Journal& journal, TrialBudge
         }
         return {};
     };
-    std::vector<const Result*> passing;
+    // Rank rechecked finalists together before falling back to easier four-window probes.
+    std::vector<const Result*> checked, passing;
+    const bool restoring = phase.Restored && !FullRouteCovered(*phase.Restored);
     for (const auto* sample : candidates)
-        if (PerformancePasses(WithExtraWindows(*sample))) passing.push_back(sample);
-    // Four-window results can look faster solely because they lack the harder supplemental windows.
-    if (phase.Restored && !FullRouteCovered(*phase.Restored))
     {
-        std::vector<const Result*> checked{phase.Restored};
-        for (const auto* sample : passing)
-            if (_rechecks.count(sample->Id)) checked.push_back(sample);
-        if (auto trial = next(std::move(checked))) return trial;
+        const bool passes = PerformancePasses(WithExtraWindows(*sample));
+        if (passes) passing.push_back(sample);
+        if (!_rechecks.count(sample->Id)) continue;
+        if (passes || sample == phase.Restored || (!restoring &&
+            (std::find(phase.Layouts.begin(), phase.Layouts.end(), sample) != phase.Layouts.end() ||
+             std::find(phase.Finalists.begin(), phase.Finalists.end(), sample) != phase.Finalists.end())))
+            checked.push_back(sample);
     }
+    if (auto trial = next(std::move(checked))) return trial;
     if (auto trial = next(std::move(passing))) return trial;
     if (RemotePhase())
         if (auto trial = confirmTransfer(false, "confirm best comparable transfer for stage report")) return trial;
