@@ -2082,6 +2082,7 @@ static bool ParseStaticMeshRender(
     }
 
     std::vector<GDX12Material*> materials;
+    std::vector<std::string> materialIds;
 
     if (node.has_child("Materials"))
     {
@@ -2099,6 +2100,7 @@ static bool ParseStaticMeshRender(
             }
 
             materials.push_back(material);
+            materialIds.push_back(std::move(materialId));
         }
     }
     else if (const std::vector<GDX12Material*>* importedMaterials =
@@ -2125,6 +2127,8 @@ static bool ParseStaticMeshRender(
         meshHandle,
         materials
     );
+    component.ResourceId = std::move(meshId);
+    component.MaterialIds = std::move(materialIds);
 
     if (const Engine::Core::Mesh* cpuMesh = context.ResolveCpuMesh(meshId))
     {
@@ -2574,14 +2578,24 @@ namespace
         {
             if (!components.has_child("StaticMeshRender"))
             {
-                const auto& source = ecs.Get<StaticMeshRenderComponent>(entity).SourcePath;
-                if (source.empty())
+                const auto& mesh = ecs.Get<StaticMeshRenderComponent>(entity);
+                if (mesh.ResourceId.empty() && mesh.SourcePath.empty())
                 {
                     throw std::runtime_error("Missing mesh resource binding for entity '" + id + "'");
                 }
                 auto meshRender = components["StaticMeshRender"];
                 meshRender |= ryml::MAP;
-                WriteString(meshRender["Mesh"], BindMeshResource(document, source));
+                WriteString(meshRender["Mesh"], mesh.ResourceId.empty()
+                    ? BindMeshResource(document, mesh.SourcePath) : mesh.ResourceId);
+                if (!mesh.MaterialIds.empty())
+                {
+                    auto materials = meshRender["Materials"];
+                    materials |= ryml::SEQ;
+                    for (const auto& materialId : mesh.MaterialIds)
+                    {
+                        WriteString(materials.append_child(), materialId);
+                    }
+                }
             }
         }
         else if (components.has_child("StaticMeshRender"))

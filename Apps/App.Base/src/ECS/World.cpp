@@ -1,9 +1,30 @@
 #include "App.Base/ECS/World.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 
 #include "App.Base/ECS/WorldLoader.h"
+
+namespace
+{
+    std::atomic<std::uint64_t> nextWorldId{1};
+
+    template<typename Component>
+    std::optional<Component> ReadComponent(const WorldECS& ecs, Entity entity)
+    {
+        if (ecs.Has<Component>(entity))
+        {
+            return ecs.Get<Component>(entity);
+        }
+        return std::nullopt;
+    }
+}
+
+World::World(const WorldDesc& desc)
+    : _desc(desc), _instanceId(nextWorldId.fetch_add(1, std::memory_order_relaxed))
+{
+}
 
 bool World::Load()
 {
@@ -177,6 +198,148 @@ std::vector<Entity> World::GetSubtree(const Entity parent) const
     }
     
     return subtree;
+}
+
+World::SubtreeSnapshot World::CaptureSubtree(Entity root) const
+{
+    SubtreeSnapshot snapshot;
+    snapshot._worldId = _instanceId;
+    const auto subtree = GetSubtree(root);
+    snapshot._nodes.reserve(subtree.size());
+    for (Entity entity : subtree)
+    {
+        auto& node = snapshot._nodes.emplace_back();
+        node.Source = entity;
+        node.Parent = GetParent(entity);
+        node.Name = ReadComponent<NameComponent>(_ecs, entity);
+        node.Velocity = ReadComponent<VelocityComponent>(_ecs, entity);
+        node.CircleMovement = ReadComponent<CircleMovementComponent>(_ecs, entity);
+        node.SplineCurve = ReadComponent<SplineCurveComponent>(_ecs, entity);
+        node.SplineFollow = ReadComponent<SplineFollowComponent>(_ecs, entity);
+        node.LookAtTarget = ReadComponent<LookAtTargetComponent>(_ecs, entity);
+        if (node.SplineFollow)
+        {
+            node.CurveVersion = _ecs.GetEntityVersion(node.SplineFollow->CurveEntity);
+        }
+        if (node.LookAtTarget)
+        {
+            node.TargetVersion = _ecs.GetEntityVersion(node.LookAtTarget->TargetEntity);
+        }
+
+        if (_ecs.Has<TransformComponent>(entity))
+        {
+            const auto& transform = _ecs.Get<TransformComponent>(entity);
+            node.Transform.emplace(transform.Location, transform.Rotation, transform.Scale);
+        }
+        if (_ecs.Has<CameraComponent>(entity))
+        {
+            const auto& camera = _ecs.Get<CameraComponent>(entity);
+            node.Camera.emplace();
+            node.Camera->FOV = camera.FOV;
+            node.Camera->NearPlane = camera.NearPlane;
+            node.Camera->FarPlane = camera.FarPlane;
+        }
+        if (_ecs.Has<StaticMeshRenderComponent>(entity))
+        {
+            const auto& mesh = _ecs.Get<StaticMeshRenderComponent>(entity);
+            node.Mesh.emplace(mesh.MeshHandler, mesh.Materials);
+            node.Mesh->Bounds = mesh.Bounds;
+            node.Mesh->SourcePath = mesh.SourcePath;
+            node.Mesh->ResourceId = mesh.ResourceId;
+            node.Mesh->MaterialIds = mesh.MaterialIds;
+        }
+    }
+    return snapshot;
+}
+
+bool World::CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) const
+{
+    return snapshot._worldId == _instanceId && !snapshot._nodes.empty() &&
+        (parent == InvalidEntity || _ecs.IsAlive(parent));
+}
+
+Entity World::PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent)
+{
+    if (!CanPasteSubtree(snapshot, parent))
+    {
+        return InvalidEntity;
+    }
+
+    std::vector<Entity> created;
+    created.reserve(snapshot._nodes.size());
+    std::unordered_map<Entity, Entity> remapped;
+    remapped.reserve(snapshot._nodes.size());
+    const auto resolve = [&](Entity source, std::uint64_t version)
+    {
+        if (const auto it = remapped.find(source); it != remapped.end())
+        {
+            return it->second;
+        }
+        return version != 0 && _ecs.GetEntityVersion(source) == version ? source : InvalidEntity;
+    };
+
+    try
+    {
+        for (const auto& node : snapshot._nodes)
+        {
+            created.push_back(_ecs.CreateEntity().GetId());
+            remapped.emplace(node.Source, created.back());
+        }
+
+        for (size_t i = 0; i < snapshot._nodes.size(); ++i)
+        {
+            const auto& node = snapshot._nodes[i];
+            const Entity entity = created[i];
+            const auto add = [&](const auto& component)
+            {
+                if (component)
+                {
+                    using Component = typename std::decay_t<decltype(component)>::value_type;
+                    _ecs.Add<Component>(entity, *component);
+                }
+            };
+
+            // GetSubtree visits siblings in hierarchy order, even when entity slots are reused.
+            if (i != 0)
+            {
+                _ecs.Add<ParentComponent>(entity, remapped.at(node.Parent), i);
+            }
+            add(node.Name);
+            add(node.Transform);
+            add(node.Velocity);
+            add(node.Camera);
+            add(node.Mesh);
+            add(node.CircleMovement);
+            add(node.SplineCurve);
+            if (auto follow = node.SplineFollow)
+            {
+                follow->CurveEntity = resolve(follow->CurveEntity, node.CurveVersion);
+                if (follow->CurveEntity != InvalidEntity)
+                {
+                    add(follow);
+                }
+            }
+            if (auto lookAt = node.LookAtTarget)
+            {
+                lookAt->TargetEntity = resolve(lookAt->TargetEntity, node.TargetVersion);
+                if (lookAt->TargetEntity != InvalidEntity)
+                {
+                    add(lookAt);
+                }
+            }
+        }
+
+        MoveEntity(created.front(), parent, HierarchyPlacement::Into);
+    }
+    catch (...)
+    {
+        for (auto it = created.rbegin(); it != created.rend(); ++it)
+        {
+            _ecs.DestroyEntity(*it);
+        }
+        throw;
+    }
+    return created.front();
 }
 
 WorldECS& World::GetECS()

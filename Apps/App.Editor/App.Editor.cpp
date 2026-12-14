@@ -135,7 +135,9 @@ void EditorApp::OnResize()
 
 void EditorApp::Update(const GameTimer& gameTimer)
 {
-    _hierarchyPanel.ApplyPendingCreate(GetLocator().GetModule<SceneManagerModule>().get());
+    const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
+    _hierarchyPanel.ApplyPendingPaste(sceneManager.get());
+    _hierarchyPanel.ApplyPendingCreate(sceneManager.get());
     
     App::Update(gameTimer);
 }

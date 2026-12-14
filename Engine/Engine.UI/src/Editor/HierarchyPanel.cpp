@@ -4,6 +4,7 @@
 #include <cmath>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <Windows.h>
 #include <commdlg.h>
@@ -19,6 +20,22 @@
 #include "imgui/misc/imgui_stdlib.h"
 
 #pragma comment(lib, "Comdlg32.lib")
+
+namespace
+{
+    World* FindWorld(SceneManagerModule* sceneManager, std::uint64_t worldId)
+    {
+        for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); ++i)
+        {
+            World* world = sceneManager->GetWorld(i);
+            if (world->GetInstanceId() == worldId)
+            {
+                return world;
+            }
+        }
+        return nullptr;
+    }
+}
 
 namespace Engine::UI
 {
@@ -82,6 +99,28 @@ namespace Engine::UI
             }
 
             clearRename();
+        };
+
+        if (_clipboard)
+        {
+            const World* source = FindWorld(sceneManager, _clipboard->worldId);
+            const auto* cut = std::get_if<CutSource>(&_clipboard->contents);
+            if (!source || (cut && source->GetECS().GetEntityVersion(cut->entity) != cut->version))
+            {
+                _clipboard.reset();
+            }
+        }
+
+        const auto getCutEntity = [&](const World* world)
+        {
+            if (_clipboard && _clipboard->worldId == world->GetInstanceId())
+            {
+                if (const auto* cut = std::get_if<CutSource>(&_clipboard->contents))
+                {
+                    return cut->entity;
+                }
+            }
+            return InvalidEntity;
         };
 
         const bool hasWorlds = sceneManager && sceneManager->GetWorldCount() > 0;
@@ -163,13 +202,13 @@ namespace Engine::UI
         }
 
         const bool cutShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
+        const bool copyShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C);
         const bool pasteShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
         const bool renameShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_F2);
         const bool deleteShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_Delete);
 
         World* pasteWorld = nullptr;
         Entity pasteParent = InvalidEntity;
-        bool cutSourceAlive = false;
 
         World* deleteWorld = nullptr;
         Entity deleteEntity = InvalidEntity;
@@ -240,7 +279,6 @@ namespace Engine::UI
                 }
                 if (roots == children.end() || roots->second.empty())
                 {
-                    cutSourceAlive |= _cutWorld == world && ecs.IsAlive(_cutEntity);
                     continue;
                 }
                 hasMatches = true;
@@ -248,8 +286,12 @@ namespace Engine::UI
 
             const auto markCut = [&](Entity entity)
             {
-                _cutWorld = world;
-                _cutEntity = entity;
+                _clipboard = Clipboard{world->GetInstanceId(), CutSource{entity, ecs.GetEntityVersion(entity)}};
+            };
+
+            const auto markCopy = [&](Entity entity)
+            {
+                _clipboard = Clipboard{world->GetInstanceId(), world->CaptureSubtree(entity)};
             };
 
             const auto markDelete = [&](Entity entity)
@@ -260,7 +302,15 @@ namespace Engine::UI
 
             const auto canPaste = [&](Entity parent)
             {
-                return _cutWorld == world && world->CanSetParent(_cutEntity, parent);
+                if (!_clipboard || _clipboard->worldId != world->GetInstanceId())
+                {
+                    return false;
+                }
+                if (const auto* copy = std::get_if<World::SubtreeSnapshot>(&_clipboard->contents))
+                {
+                    return world->CanPasteSubtree(*copy, parent);
+                }
+                return world->CanSetParent(std::get<CutSource>(_clipboard->contents).entity, parent);
             };
 
             const auto queuePaste = [&](Entity parent)
@@ -323,6 +373,10 @@ namespace Engine::UI
                     if (entity != InvalidEntity && ImGui::MenuItem("Cut", "Ctrl+X"))
                     {
                         markCut(entity);
+                    }
+                    if (entity != InvalidEntity && ImGui::MenuItem("Copy", "Ctrl+C"))
+                    {
+                        markCopy(entity);
                     }
 
                     const char* label = entity == InvalidEntity ? "Paste at Root" : "Paste as Child";
@@ -449,7 +503,7 @@ namespace Engine::UI
 
                 ImGui::PushID(static_cast<int>(entity));
 
-                const bool isCut = _cutWorld == world && _cutEntity == entity;
+                const bool isCut = getCutEntity(world) == entity;
                 if (isCut)
                 {
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -632,6 +686,10 @@ namespace Engine::UI
                 {
                     markCut(_selectedEntity);
                 }
+                if (copyShortcut && ecs.IsAlive(_selectedEntity))
+                {
+                    markCopy(_selectedEntity);
+                }
 
                 if (pasteShortcut && canPaste(_selectedEntity))
                 {
@@ -644,7 +702,6 @@ namespace Engine::UI
                 }
             }
 
-            cutSourceAlive |= _cutWorld == world && ecs.IsAlive(_cutEntity);
         }
 
         if (searching)
@@ -675,17 +732,22 @@ namespace Engine::UI
             pendingMove.world->MoveEntity(pendingMove.entity, moveTarget, movePlacement);
         }
 
-        if (pasteWorld && pasteWorld == _cutWorld && pasteWorld->SetParent(_cutEntity, pasteParent))
+        if (pasteWorld && _clipboard && _clipboard->worldId == pasteWorld->GetInstanceId())
         {
-            _selectedWorld = pasteWorld;
-            _selectedEntity = _cutEntity;
-            cutSourceAlive = false;
-        }
-
-        if (!cutSourceAlive)
-        {
-            _cutWorld = nullptr;
-            _cutEntity = InvalidEntity;
+            if (const Entity cutEntity = getCutEntity(pasteWorld); cutEntity != InvalidEntity)
+            {
+                if (pasteWorld->SetParent(cutEntity, pasteParent))
+                {
+                    _selectedWorld = pasteWorld;
+                    _selectedEntity = cutEntity;
+                    _clipboard.reset();
+                }
+            }
+            else
+            {
+                _pendingPaste = PasteRequest{_clipboard->worldId, pasteParent,
+                    pasteWorld->GetECS().GetEntityVersion(pasteParent)};
+            }
         }
 
         if (deleteWorld && deleteWorld == _selectedWorld)
@@ -722,10 +784,9 @@ namespace Engine::UI
                     }
                 });
 
-                if (_cutWorld == deleteWorld && isDeleted(_cutEntity))
+                if (isDeleted(getCutEntity(deleteWorld)))
                 {
-                    _cutWorld = nullptr;
-                    _cutEntity = InvalidEntity;
+                    _clipboard.reset();
                 }
 
                 if (_selectedWorld == deleteWorld && isDeleted(_selectedEntity))
@@ -743,6 +804,49 @@ namespace Engine::UI
         }
 
         ImGui::End();
+    }
+
+    void HierarchyPanel::ApplyPendingPaste(SceneManagerModule* sceneManager)
+    {
+        const auto request = std::exchange(_pendingPaste, std::nullopt);
+        if (!request || !_clipboard || _clipboard->worldId != request->worldId)
+        {
+            return;
+        }
+
+        auto* world = FindWorld(sceneManager, request->worldId);
+        const auto* copy = std::get_if<World::SubtreeSnapshot>(&_clipboard->contents);
+        if (!world || !copy || !world->CanPasteSubtree(*copy, request->parent) ||
+            world->GetECS().GetEntityVersion(request->parent) != request->parentVersion)
+        {
+            return;
+        }
+
+        try
+        {
+            // Component-created hooks resize GPU buffers before the next scene update.
+            if (auto* engine = BenchmarkEngine::GetInstance())
+            {
+                if (auto renderer = engine->GetLocator().GetModule<RenderModule>())
+                {
+                    renderer->Flush();
+                }
+            }
+            const Entity entity = world->PasteSubtree(*copy, request->parent);
+            if (entity != InvalidEntity)
+            {
+                _selectedWorld = world;
+                _selectedEntity = entity;
+            }
+        }
+        catch (const DxException& error)
+        {
+            Logger::Error("Pasting an entity failed with HRESULT {}", error.ErrorCode);
+        }
+        catch (const std::exception& error)
+        {
+            Logger::Error("Pasting an entity failed: {}", error.what());
+        }
     }
 
     void HierarchyPanel::ApplyPendingCreate(SceneManagerModule* sceneManager)

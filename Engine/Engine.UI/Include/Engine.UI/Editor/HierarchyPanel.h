@@ -4,7 +4,9 @@
 #include <future>
 #include <optional>
 #include <string>
+#include <variant>
 
+#include "App.Base/ECS/World.h"
 #include "App.Base/ECS/WorldLoader.h"
 #include "Engine.Core/ECS/Entity.h"
 
@@ -21,6 +23,7 @@ namespace Engine::UI
         ~HierarchyPanel();
         void Draw(SceneManagerModule* sceneManager, bool saveRequested = false);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
+        void ApplyPendingPaste(SceneManagerModule* sceneManager);
         void LoadIcons(RenderModule& renderer);
 
     private:
@@ -48,8 +51,24 @@ namespace Engine::UI
         std::optional<std::string> _renameDraft;
         bool _renameAfterClick = false;
         
-        World* _cutWorld = nullptr;
-        Entity _cutEntity = InvalidEntity;
+        struct CutSource
+        {
+            Entity entity;
+            std::uint64_t version;
+        };
+        struct Clipboard
+        {
+            std::uint64_t worldId;
+            std::variant<CutSource, World::SubtreeSnapshot> contents;
+        };
+        struct PasteRequest
+        {
+            std::uint64_t worldId;
+            Entity parent;
+            std::uint64_t parentVersion;
+        };
+        std::optional<Clipboard> _clipboard;
+        std::optional<PasteRequest> _pendingPaste;
         
         std::uint64_t _cameraIcon = 0;
         std::uint64_t _splineIcon = 0;

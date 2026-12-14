@@ -5,6 +5,7 @@
 #include "DirectXCollision.h"
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 class GDX12Material;
@@ -16,6 +17,9 @@ struct StaticMeshRenderComponent : ComponentTag
     DirectX::BoundingBox Bounds;
     // Saving a mesh created in the editor uses this path to bind a world resource.
     std::filesystem::path SourcePath;
+    // World-file bindings for a loaded mesh and its explicit material overrides.
+    std::string ResourceId;
+    std::vector<std::string> MaterialIds;
 
     bool DirtyFlag;
 

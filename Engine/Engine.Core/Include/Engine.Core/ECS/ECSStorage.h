@@ -247,13 +247,13 @@ public:
 
     ECSStorage()
     {
-        _aliveList.push_back(false);
+        _entityVersions.push_back(0);
     }
 
     void Clear()
     {
-        _aliveList.clear();
-        _aliveList.push_back(false);
+        _entityVersions.clear();
+        _entityVersions.push_back(0);
         _freeList.clear();
         ClearPools<0>();
     }
@@ -264,12 +264,12 @@ public:
         {
             Entity reused = _freeList.back();
             _freeList.pop_back();
-            _aliveList[reused] = true;
+            _entityVersions[reused] = ++_lastEntityVersion;
             return reused;
         }
 
-        Entity created = static_cast<Entity>(_aliveList.size());
-        _aliveList.push_back(true);
+        Entity created = static_cast<Entity>(_entityVersions.size());
+        _entityVersions.push_back(++_lastEntityVersion);
         return created;
     }
 
@@ -288,21 +288,26 @@ public:
         if (!IsAlive(entity)) { return; }
 
         RemoveAllComponents<0>(entity);
-        _aliveList[entity] = false;
+        _entityVersions[entity] = 0;
         _freeList.push_back(entity);
     }
 
     bool IsAlive(Entity entity) const
     {
-        return entity != InvalidEntity && entity < _aliveList.size() && _aliveList[entity];
+        return GetEntityVersion(entity) != 0;
+    }
+
+    std::uint64_t GetEntityVersion(Entity entity) const
+    {
+        return entity < _entityVersions.size() ? _entityVersions[entity] : 0;
     }
 
     size_t GetEntityCount() const
     {
         size_t count = 0;
-        for (size_t i = 0; i < _aliveList.size(); ++i)
+        for (size_t i = 1; i < _entityVersions.size(); ++i)
         {
-            if (_aliveList[i]) { ++count; }
+            if (_entityVersions[i]) { ++count; }
         }
         return count;
     }
@@ -310,9 +315,9 @@ public:
     template<typename Func>
     void ForEachEntity(Func&& func) const
     {
-        for (size_t i = 1; i < _aliveList.size(); ++i)
+        for (size_t i = 1; i < _entityVersions.size(); ++i)
         {
-            if (_aliveList[i]) { func(static_cast<Entity>(i)); }
+            if (_entityVersions[i]) { func(static_cast<Entity>(i)); }
         }
     }
 
@@ -440,6 +445,7 @@ private:
 
 private:
     std::tuple<ComponentPool<Components>...> _pools;
-    std::vector<uint8_t> _aliveList;
+    std::vector<std::uint64_t> _entityVersions;
+    std::uint64_t _lastEntityVersion = 0;
     std::vector<Entity> _freeList;
 };

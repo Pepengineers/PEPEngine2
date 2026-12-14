@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <filesystem>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -43,10 +44,32 @@ using WorldECS = ECSStorage<
 
 class World {
 public:
-    World(const WorldDesc& desc)
-        : _desc(desc)
+    class SubtreeSnapshot
     {
-    }
+        friend class World;
+
+        struct Node
+        {
+            Entity Source;
+            Entity Parent;
+            std::optional<TransformComponent> Transform;
+            std::optional<VelocityComponent> Velocity;
+            std::optional<NameComponent> Name;
+            std::optional<StaticMeshRenderComponent> Mesh;
+            std::optional<CameraComponent> Camera;
+            std::optional<CircleMovementComponent> CircleMovement;
+            std::optional<SplineCurveComponent> SplineCurve;
+            std::optional<SplineFollowComponent> SplineFollow;
+            std::optional<LookAtTargetComponent> LookAtTarget;
+            std::uint64_t CurveVersion = 0;
+            std::uint64_t TargetVersion = 0;
+        };
+
+        std::vector<Node> _nodes;
+        std::uint64_t _worldId = 0;
+    };
+
+    World(const WorldDesc& desc);
 
     bool Load();
 
@@ -67,6 +90,7 @@ public:
     const std::string& GetName() const { return _desc.Name; }
 
     const std::filesystem::path& GetPath() const;
+    std::uint64_t GetInstanceId() const { return _instanceId; }
     
     
     Entity GetParent(Entity child) const;
@@ -77,12 +101,16 @@ public:
     bool MoveEntity(Entity child, Entity target, HierarchyPlacement placement);
     std::unordered_map<Entity, std::vector<Entity>> GetHierarchy() const;
     std::vector<Entity> GetSubtree(Entity parent) const;
+    [[nodiscard]] SubtreeSnapshot CaptureSubtree(Entity root) const;
+    bool CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) const;
+    Entity PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent);
 
     Entity ActiveCamera = InvalidEntity;
 
 private:
     
     WorldDesc _desc;
+    std::uint64_t _instanceId;
 
     WorldECS _ecs;
 
