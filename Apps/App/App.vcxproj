@@ -155,7 +155,9 @@
     <ClCompile Include="src\Techniques\UI\ScenePostUI.cpp" />
     <ClCompile Include="src\Techniques\UI\BistroInfoPanel.cpp" />
     <ClCompile Include="src\Techniques\UI\BistroLoadingScreen.cpp" />
-    <ClCompile Include="src\Techniques\UI\BistroComparePanel.cpp" />
+    <ClCompile Include="src\Techniques\UI\BistroComparePanel.cpp">
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="src\Techniques\UI\BistroHtmlReport.cpp" />
     <ClInclude Include="src\Techniques\UI\BistroInfoPanel.h" />
     <ClInclude Include="src\Techniques\UI\BistroLoadingScreen.h" />

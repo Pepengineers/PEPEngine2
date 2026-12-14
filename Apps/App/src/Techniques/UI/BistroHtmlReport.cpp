@@ -33,9 +33,15 @@ std::string Escape(std::string_view value)
     return escaped;
 }
 
+std::string Hint(std::string_view label, std::string_view key = {})
+{
+    const auto text = ReportHint(label, key);
+    return text.empty() ? std::string{} : " title=\"" + Escape(text) + "\"";
+}
+
 void TextField(std::ostream& html, const char* label, std::string_view value)
 {
-    if (!value.empty()) html << "<p><strong>" << Escape(label) << "</strong> &nbsp; " << Escape(value) << "</p>";
+    if (!value.empty()) html << "<p" << Hint(label) << "><strong>" << Escape(label) << "</strong> &nbsp; " << Escape(value) << "</p>";
 }
 
 void Text(std::ostream& html, std::string_view value)
@@ -57,9 +63,8 @@ void ComparisonRow(std::ostream& html, const ComparedField& row, bool compared)
 {
     html << "<tr>";
     if (compared) html << "<td>" << (row.Before.empty() ? "Not recorded" : Escape(row.Before)) << "</td>";
-    html << "<th scope=\"row\"";
-    if (!row.Key.empty()) html << " title=\"" << Escape(row.Key) << '"';
-    html << '>' << Escape(row.Label) << "</th><td>" << (row.After.empty() ? "Not recorded" : Escape(row.After));
+    html << "<th scope=\"row\"" << Hint(row.Label, row.Key) << '>' << Escape(row.Label)
+         << "</th><td>" << (row.After.empty() ? "Not recorded" : Escape(row.After));
     if (row.Delta != Change::None)
     {
         constexpr const char* arrows[]{"", "&uarr; ", "&darr; ", "", "", "&rarr; ", "&harr; "};
@@ -264,13 +269,13 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
         for (size_t i = 0; i < rows.front().size(); ++i)
         {
             const char* color = i == 1 ? "single" : i + 1 == rows.front().size() ? "multi" : i ? "upscaled" : "";
-            html << "<th scope=\"col\" class=\"" << color << "\">" << Escape(rows.front()[i]) << "</th>";
+            html << "<th scope=\"col\" class=\"" << color << "\"" << Hint(rows.front()[i]) << '>' << Escape(rows.front()[i]) << "</th>";
         }
         html << "</tr></thead><tbody>";
         for (size_t i = 1; i < rows.size(); ++i)
         {
             const auto& row = rows[i];
-            html << "<tr><th scope=\"row\" colspan=\"" << (row.size() == 1 ? rows.front().size() : 1)
+            html << "<tr" << Hint(row.front()) << "><th scope=\"row\" colspan=\"" << (row.size() == 1 ? rows.front().size() : 1)
                  << "\">" << Escape(row.front()) << "</th>";
             for (size_t col = 1; col < row.size(); ++col)
                 html << "<td>" << (row[col].empty() ? "\xE2\x80\x94" : Escape(row[col])) << "</td>";
@@ -393,7 +398,7 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
             if (timing.Fps > 0 || timing.P95 > 0)
             {
                 const auto metric = [&](const char* label, double value, const char* unit) {
-                    html << "<div class=\"metric\"><dt>" << label << "</dt><dd>";
+                    html << "<div class=\"metric\"" << Hint(label) << "><dt>" << label << "</dt><dd>";
                     if (value > 0) html << value << "<small>" << unit << "</small>";
                     else html << "&mdash;";
                     html << "</dd></div>";
@@ -515,7 +520,8 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
                 html << "<details><summary>" << Escape(device + group.Mode + " / " + group.Status) << "</summary>"
                      << "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"" << Escape(title)
                      << "\"><table><thead><tr>";
-                for (const auto column : columns) html << "<th scope=\"col\">" << ReconstructionColumns[column] << "</th>";
+                for (const auto column : columns)
+                    html << "<th scope=\"col\"" << Hint(ReconstructionColumns[column]) << '>' << ReconstructionColumns[column] << "</th>";
                 html << "</tr></thead><tbody>";
                 for (const auto& trial : group.Participants)
                 {
@@ -581,7 +587,8 @@ fs::path BistroComparePanel::ExportHtml(const fs::path& directory, int runIndex,
         html << "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Pass summary\">"
              << "<table class=\"passes\"><thead><tr><th scope=\"col\">ID</th><th scope=\"col\">Purpose</th>"
              << "<th scope=\"col\">Status</th><th scope=\"col\" class=\"number\">Frames</th>"
-             << "<th scope=\"col\" class=\"number\">Average FPS</th><th scope=\"col\" class=\"number\">P95 interval (ms)</th>"
+             << "<th scope=\"col\" class=\"number\"" << Hint("Average FPS") << ">Average FPS</th>"
+             << "<th scope=\"col\" class=\"number\"" << Hint("P95 interval (ms)") << ">P95 interval (ms)</th>"
              << "</tr></thead><tbody>";
         const auto row = [&](const Pass& measured, bool source) {
             const bool active = measured.Id == selected.PassId;

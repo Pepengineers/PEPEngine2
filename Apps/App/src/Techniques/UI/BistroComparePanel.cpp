@@ -170,6 +170,106 @@ std::string SettingLabel(std::string_view key)
     return label;
 }
 
+static const char* Description(std::string_view label)
+{
+    if (label == "Average FPS" || label == "FPS")
+        return "Число кадров за секунду в среднем за весь замер. Чем выше, тем чаще обновляется изображение.";
+    if (label == "Mean frame time")
+        return "Среднее время между кадрами. Для 60 кадров в секунду на кадр есть около 16,67 мс.";
+    if (label == "P95 frame interval (ms)" || label == "P95 frame time" || label == "P95 (ms)" || label == "P95 interval (ms)")
+        return "У 95% кадров интервал не превышает это значение. Помогает заметить просадки, которые скрывает средний FPS. Меньше лучше.";
+    if (label.substr(0, 12) == "Frames over ")
+        return "Доля кадров, которые заняли больше указанного времени. Чем она ниже, тем чаще выдерживается целевая частота кадров.";
+    if (label == "CPU scope mean" || label == "CPU scope P95")
+        return "Время работы процессора на измеряемом участке кадра. Среднее показывает обычную нагрузку, P95 помогает оценить задержки.";
+    if (label == "Multi-GPU gain at full Low")
+        return "Прирост FPS от нескольких видеокарт при всех эффектах на Low. Сравнение с одной картой при той же нагрузке отделяет ускорение от отключения эффектов.";
+    if (label == "Multi-GPU gain at equal settings" || label == "FPS gain at equal quality")
+        return "Изменение FPS после переноса работы при одинаковом качестве. Положительное значение показывает выигрыш от распределения работы.";
+    if (label == "FPS change vs Single GPU Native")
+        return "Изменение FPS относительно одной карты в исходном разрешении. На результат влияют и апскейл, и настройки эффектов.";
+    if (label == "FPS change vs Single GPU Upscaled")
+        return "Изменение FPS относительно одной карты с апскейлом. Различия в качестве эффектов тоже влияют на результат.";
+    if (label == "Output resolution") return "Размер готового кадра на экране. Нужен для сравнения результатов при одинаковом выводе.";
+    if (label == "Internal render resolution" || label == "Internal resolution")
+        return "Размер кадра до апскейла. Меньше пикселей снижает нагрузку на GPU, но мелкие детали могут теряться.";
+    if (label == "Reconstruction" || label == "Effective upscaler")
+        return "Метод сглаживания или восстановления кадра, который реально использовался. Определяет баланс чёткости и скорости.";
+    if (label == "Requested upscaler" || label == "Requested provider")
+        return "Запрошенный метод восстановления кадра. Сравните с фактическим, чтобы заметить переход на запасной вариант.";
+    if (label == "Dynamic props") return "Число подвижных объектов физической сцены. Помогает сравнить нагрузку на симуляцию.";
+    if (label == "Particle population") return "Число частиц в эффекте. Чем их больше, тем выше нагрузка на расчёт движения и отрисовку.";
+    if (label == "Status" || label == "Final confirmation" || label == "Stage status")
+        return "Показывает, подтверждён ли результат и удалось ли выполнить требования выбранного режима.";
+    if (label == "Technique quality") return "Уровни графических эффектов. Здесь показаны различия между сравниваемыми вариантами.";
+    if (label == "GPU placement" || label == "Work by adapter")
+        return "Распределение работы между видеокартами. Показывает, какие расчёты удалось перенести с основной карты.";
+    if (label == "Active techniques and levels") return "Эффекты, реально работавшие в замере, и их уровни. Помогают проверить сопоставимость картинки.";
+    if (label == "Post GPU" || label == "Post device") return "Карта, которая выполняет финальную обработку кадра. От неё зависит доступность методов апскейла.";
+    if (label == "Present GPU") return "Карта, которая выводит готовый кадр. Если кадр собран на другой карте, его нужно передать.";
+    if (label == "Trial" || label == "Anchor trial") return "Номер пробы в этом прогоне. По нему можно найти исходный замер в журнале.";
+    if (label == "Previous leader") return "Лучший подтверждённый вариант перед добавлением карты. С ним сравнивают новый результат.";
+    if (label == "Stage leader") return "Лучший подтверждённый вариант после проверки новой карты. Он может совпадать с предыдущим.";
+    if (label == "Best measured transfer") return "Лучшее измеренное распределение работы с добавленной картой. Оно могло пройти только короткие пробы.";
+    if (label == "Best confirmed transfer") return "Лучший перенос, проверенный полным маршрутом. Итоговый выбор зависит также от качества и цели режима.";
+    if (label == "Final leader FPS change" || label == "Change in measured FPS from anchor")
+        return "Изменение FPS относительно исходного варианта этапа. Проверьте, изменились ли вместе с ним настройки графики.";
+    if (label == "Quality change") return "Какие эффекты и уровни качества изменились после добавления карты. Объясняет часть разницы в FPS.";
+    if (label == "Ranking criterion" || label == "Selection" || label == "Comparison status")
+        return "Основание для выбора варианта. Помогает понять, почему самый высокий FPS не всегда побеждает.";
+    if (label == "Stage time" || label == "Budget remaining") return "Время поиска на этом этапе. От остатка зависит, сколько вариантов ещё можно проверить.";
+    if (label == "Probe update budget") return "Как часто обновляются данные отражений. Более редкие обновления экономят время, но отражения могут запаздывать.";
+    if (label == "Result") return "Итог поиска или отдельной пробы. Сравнивайте скорость вместе с качеством и статусом подтверждения.";
+    if (label.substr(0, 11) == "Single GPU " || label.substr(0, 10) == "Multi-GPU ")
+    {
+        if (label.find(" / Low") != label.npos) return "Контрольный замер со всеми эффектами на минимальном рабочем уровне. Нужен для сравнения при одинаковых настройках.";
+        if (label.find("Native") != label.npos) return "Рендер в разрешении вывода. Показывает производительность без увеличения изображения.";
+        return "Кадр строится в меньшем разрешении и восстанавливается до выходного. Это уменьшает число обрабатываемых пикселей.";
+    }
+
+    // Both technique names and detailed setting paths appear in the report.
+    const auto name = label.substr(0, label.find(" / "));
+    if (name == "AO") return "Затенение в углах и местах соприкосновения поверхностей. Помогает увидеть глубину и контакт предметов с землёй.";
+    if (name == "grass" || name == "Grass") return "Отрисовка травы. Добавляет мелкие детали на земле и влияет на нагрузку при большом числе травинок.";
+    if (name == "wind" || name == "Wind") return "Расчёт ветра для движения растительности. Позволяет траве и кронам качаться согласованно.";
+    if (name == "particle" || name == "Particles") return "Расчёт и отрисовка множества мелких частиц. Нужны для движущихся эффектов вроде пыли и брызг.";
+    if (name == "water" || name == "Water") return "Расчёт и отрисовка водной поверхности. Передаёт движение волн и изменение бликов.";
+    if (name == "volumetric clouds" || label.find("Sky / Clouds") == 0) return "Объёмные облака учитывают освещение внутри облачного слоя. Это придаёт облакам глубину.";
+    if (name == "reflection probes" || name == "Reflection Probes") return "Карты окружения из нескольких точек сцены. Позволяют отражать даже объекты за пределами экрана.";
+    if (name == "SSR") return "Отражения по видимой части кадра. Добавляют детали на блестящих поверхностях, пока отражаемый объект виден на экране.";
+    if (name == "DoF" || name == "DOF") return "Глубина резкости размывает объекты вне фокуса камеры. Помогает выделить главный объект.";
+    if (name == "motion blur" || name == "Motion Blur") return "Размытие вдоль движения объектов и камеры. Делает быстрое перемещение визуально плавнее.";
+    if (name == "atmosphere" || label.find("Sky / Atmosphere") == 0) return "Рассеяние света в атмосфере. Определяет цвет неба и освещение вдали.";
+    if (label.find("Sky / Aerial Perspective") == 0) return "Воздушная перспектива меняет цвет и контраст дальних объектов, чтобы передать расстояние.";
+    if (name == "sky" || name == "Sky") return "Фон неба и распределение его яркости по направлениям взгляда. Формирует вид неба за объектами сцены.";
+    if (name == "skin deformation" || name == "Skinning") return "Деформация модели по движению костей скелета. Нужна для анимации персонажей.";
+    if (name == "HUD" || name == "Game HUD") return "Игровой интерфейс поверх кадра. Показывает информацию, которая остаётся на экране при движении камеры.";
+    if (name == "canvas" || name == "World Canvas") return "Отрисовка содержимого панелей внутри трёхмерной сцены. Панели видны с учётом положения камеры.";
+    if (name == "Linden" || name == "Tree") return "Детализация лип в сцене. Влияет на вид крон и стоимость отрисовки деревьев.";
+    if (name == "cloud picture" || name == "Cloud Picture") return "Отдельное изображение облаков на картине внутри сцены. Его можно обновлять независимо от неба.";
+    if (name == "sun shadow" || label.find("Shadows / Sun") == 0) return "Тени от солнечного света. Чем выше разрешение карты теней, тем лучше видны мелкие детали контура.";
+    if (name == "local shadow" || label.find("Shadows / Local") == 0) return "Тени от локальных источников света, например фонарей. Показывают, где предметы перекрывают свет.";
+    if (name == "Light Grid") return "Сетка распределяет источники света по участкам кадра, чтобы не проверять каждый источник для каждого пикселя.";
+    if (name == "WBOIT") return "Смешивание прозрачных слоёв без сортировки по глубине. Упрощает отрисовку нескольких перекрывающихся поверхностей.";
+    if (name == "Post") return "Финальная обработка изображения перед выводом. Объединяет эффекты и подготовку готового кадра.";
+    if (name == "Upscaler") return "Восстановление изображения до размера экрана. Позволяет снизить нагрузку, сохраняя разрешение вывода.";
+    return "";
+}
+
+std::string ReportHint(std::string_view label, std::string_view key)
+{
+    std::string text = Description(label);
+    const auto field = label.substr(label.rfind('/') + 1);
+    if (field == " Adapter") text += " Здесь указана видеокарта, выполняющая эту работу.";
+    if (field == " Cross Sync") text += " Режим синхронизации определяет, ждёт ли одна карта свежие данные другой или использует уже готовые.";
+    if (!key.empty())
+    {
+        if (!text.empty()) text += '\n';
+        text += key;
+    }
+    return text;
+}
+
 std::optional<double> SettingNumber(const std::string& raw)
 {
     if (raw == "true") return 1.;
@@ -382,8 +482,19 @@ bool BeginComparisonTable(const char* id, const char* left, const char* middle, 
     return true;
 }
 
+void ShowReportHint(std::string_view label, std::string_view key = {})
+{
+    if (!ImGui::IsItemHovered()) return;
+    const auto text = ReportHint(label, key);
+    if (text.empty() || !ImGui::BeginTooltip()) return;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.f);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 void ComparisonRow(const std::string& label, const std::string& before, const std::string& after,
-                   Change change = Change::None, const char* hint = nullptr)
+                   Change change, std::string_view key)
 {
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
@@ -397,7 +508,7 @@ void ComparisonRow(const std::string& label, const std::string& before, const st
         CenterInCell(label.c_str());
     }
     ImGui::TextWrapped("%s", label.c_str());
-    if (hint && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+    ShowReportHint(label, key);
     ImGui::TableNextColumn();
     ImGui::TextWrapped("%s", after.empty() ? "Not recorded" : after.c_str());
     if (change == Change::None) return;
@@ -441,6 +552,7 @@ void MetricComparisonRow(const char* label, double before, double after, bool co
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::TextWrapped("%s", label);
+    ShowReportHint(label);
     ImGui::TableNextColumn();
     ImGui::TextUnformatted(*left ? left : "--");
     ImGui::TableNextColumn();
@@ -459,7 +571,7 @@ void MetricComparisonRow(const char* label, double before, double after, bool co
     const auto color = std::abs(difference) < .005 ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) :
         improved ? ImVec4{.44f,.88f,.77f,1} : ImVec4{1.f,.78f,.47f,1};
     ImGui::TextColored(color, "%s", delta);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%+.1f%% from the reference", 100. * difference / before);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%+.1f%% относительно первого замера", 100. * difference / before);
 }
 
 bool ShowAllSettings(const char* title, bool canCompare)
@@ -502,7 +614,7 @@ void DrawSettings(const Settings& values, const Settings& before, const char* ti
             for (const auto* key : rows)
             {
                 const auto row = SettingRow(*key, before, values);
-                ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
+                ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key);
             }
         }
         ImGui::EndTable();
@@ -1913,6 +2025,7 @@ void BistroComparePanel::DrawRouteMetrics(const FrameTiming& timing, ImFont* hea
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
         {
             ImGui::TextWrapped("%s", label);
+            ShowReportHint(label);
             const float width = ImGui::GetContentRegionAvail().x;
             const float unitWidth = *unit ? ImGui::CalcTextSize(unit).x + .22f * em : 0.f;
             ImGui::PushFont(headingFont, 0.f);
@@ -2158,7 +2271,6 @@ std::vector<std::vector<std::string>> BistroComparePanel::Run::PlacementRows(con
         timing(label, "OverTargetPct");
     }
     for (const auto& [key, label] : {std::pair{"Output", "Output resolution"}, {"Render", "Internal render resolution"},
-        {"CPU.People", "People"}, {"CPU.Foxes", "Foxes"}, {"CPU.PhysicsCategory", "Physics category"},
         {"CPU.DynamicBodies", "Dynamic props"}})
         add(label, [&](const PlacementResult& r) { return Value(r.Fields, key); });
     add("Reconstruction", reconstruction);
@@ -2263,10 +2375,7 @@ std::vector<std::pair<std::string, std::string>> BistroComparePanel::Run::Placem
         add("Final leader FPS change", text);
     }
     add("Quality change", value("QualityChange"));
-    const auto& people = value("Leader.CPU.People");
-    if (!people.empty())
-        add("CPU workload", people + " people / " + value("Leader.CPU.Foxes") + " foxes / " +
-            value("Leader.CPU.DynamicBodies") + " dynamic props");
+    add("Dynamic props", value("Leader.CPU.DynamicBodies"));
     if (const auto seconds = Number(value("BudgetSeconds")))
     {
         char text[80];
@@ -2329,6 +2438,7 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
             if (i) ImGui::PushStyleColor(ImGuiCol_Text, i == 1 ? ComparisonColors[0] :
                 i + 1 == rows.front().size() ? ComparisonColors[1] : IM_COL32(167, 206, 240, 255));
             ImGui::TableHeader(rows.front()[i].c_str());
+            ShowReportHint(rows.front()[i]);
             if (i) ImGui::PopStyleColor();
         }
         for (size_t i = 1; i < rows.size(); ++i)
@@ -2338,6 +2448,7 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
             {
                 ImGui::TableNextColumn();
                 ImGui::TextWrapped("%s", cell.empty() ? "\xE2\x80\x94" : cell.c_str());
+                ShowReportHint(rows[i].front());
             }
         }
         ImGui::EndTable();
@@ -2353,7 +2464,10 @@ void BistroComparePanel::DrawPlacementComparison(const Run& run, const Winner& w
         if (ImGui::TreeNode("Stage", "%s", adapter.c_str()))
         {
             for (const auto& [label, value] : rows)
+            {
                 ImGui::TextWrapped("%s  /  %s", label.c_str(), value.c_str());
+                ShowReportHint(label);
+            }
             ImGui::TreePop();
         }
         ImGui::PopID();
@@ -2378,7 +2492,7 @@ void BistroComparePanel::DrawTechniques(const PlacementResult& single, const Pla
     {
         const auto rows = single.CompareTechniques(multi, all);
         for (const auto& row : rows)
-            ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key.c_str());
+            ComparisonRow(row.Label, row.Before, row.After, row.Delta, row.Key);
         ImGui::EndTable();
         if (rows.empty()) ImGui::TextDisabled("%s", all ? "No placement details recorded." : "No recorded placement or technique changes.");
     }
@@ -2550,7 +2664,13 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
             {
                 for (size_t col : columns) ImGui::TableSetupColumn(ReconstructionColumns[col]);
-                ImGui::TableHeadersRow();
+                ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+                for (size_t col : columns)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::TableHeader(ReconstructionColumns[col]);
+                    ShowReportHint(ReconstructionColumns[col]);
+                }
                 for (const auto& trial : group.Participants)
                 {
                     ImGui::TableNextRow();
@@ -2591,7 +2711,11 @@ void BistroComparePanel::DrawSearchDetails(const Run& run)
             {
                 for (const auto& [label, value] : Run::TransferTrialRows(fields))
                     if (label.empty()) ImGui::TextWrapped("%s", value.c_str());
-                    else ImGui::TextWrapped("%s  %s", label.c_str(), value.c_str());
+                    else
+                    {
+                        ImGui::TextWrapped("%s  %s", label.c_str(), value.c_str());
+                        ShowReportHint(label);
+                    }
                 ImGui::TreePop();
             }
             ImGui::PopID();
