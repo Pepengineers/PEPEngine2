@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "App.Base/ECS/World.h"
 #include "App.Base/ECS/WorldLoader.h"
@@ -22,6 +23,8 @@ namespace Engine::UI
     public:
         ~HierarchyPanel();
         void Draw(SceneManagerModule* sceneManager, bool saveRequested = false);
+        void ReadHistoryShortcuts();
+        void ApplyPendingHistory(SceneManagerModule* sceneManager);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
         void ApplyPendingPaste(SceneManagerModule* sceneManager);
         void LoadIcons(RenderModule& renderer);
@@ -69,6 +72,41 @@ namespace Engine::UI
         };
         std::optional<Clipboard> _clipboard;
         std::optional<PasteRequest> _pendingPaste;
+
+        struct RenameEdit
+        {
+            std::optional<std::string> before;
+            std::string after;
+        };
+        struct MoveEdit
+        {
+            World::HierarchyPosition before;
+            World::HierarchyPosition after;
+            std::uint64_t beforeParentVersion;
+            std::uint64_t afterParentVersion;
+        };
+        struct SubtreeEdit
+        {
+            std::optional<World::RemovedSubtree> removed;
+        };
+        using Edit = std::variant<RenameEdit, MoveEdit, SubtreeEdit>;
+        struct HistoryEntry
+        {
+            std::uint64_t worldId;
+            Entity entity;
+            std::uint64_t version;
+            Edit edit;
+        };
+        enum class HistoryAction { None, Undo, Redo };
+
+        void RecordEdit(World& world, Entity entity, std::uint64_t version, Edit edit);
+        void RecordMove(World& world, Entity entity, World::HierarchyPosition before);
+        bool ReplayEdit(World& world, HistoryEntry& entry, bool undo);
+        std::optional<World::RemovedSubtree> RemoveSubtree(World& world, Entity entity);
+
+        std::vector<HistoryEntry> _history;
+        size_t _historyCursor = 0;
+        HistoryAction _pendingHistory = HistoryAction::None;
         
         std::uint64_t _cameraIcon = 0;
         std::uint64_t _splineIcon = 0;

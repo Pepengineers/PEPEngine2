@@ -136,6 +136,7 @@ void EditorApp::OnResize()
 void EditorApp::Update(const GameTimer& gameTimer)
 {
     const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
+    _hierarchyPanel.ApplyPendingHistory(sceneManager.get());
     _hierarchyPanel.ApplyPendingPaste(sceneManager.get());
     _hierarchyPanel.ApplyPendingCreate(sceneManager.get());
     
@@ -149,6 +150,7 @@ void EditorApp::Render(const GameTimer& gameTimer)
     const bool saveRequested = Engine::UI::BeginDockspace(sceneManager && sceneManager->GetWorldCount() > 0);
 
     _hierarchyPanel.Draw(sceneManager.get(), saveRequested);
+    _hierarchyPanel.ReadHistoryShortcuts();
 
     Engine::UI::EndDockspace();
 

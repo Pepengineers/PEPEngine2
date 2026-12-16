@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <tuple>
 #include <vector>
 #include <cstdint>
@@ -290,6 +291,27 @@ public:
         RemoveAllComponents<0>(entity);
         _entityVersions[entity] = 0;
         _freeList.push_back(entity);
+    }
+
+    // Restore the identity of previously destroyed entities before reattaching components.
+    bool RestoreEntitySlots(const std::vector<std::pair<Entity, std::uint64_t>>& slots)
+    {
+        for (const auto& [entity, version] : slots)
+        {
+            if (entity == InvalidEntity || entity >= _entityVersions.size() || IsAlive(entity) ||
+                version == 0 || version > _lastEntityVersion)
+            {
+                return false;
+            }
+        }
+
+        for (const auto& [entity, version] : slots)
+        {
+            _entityVersions[entity] = version;
+        }
+        _freeList.erase(std::remove_if(_freeList.begin(), _freeList.end(),
+            [this](Entity entity) { return IsAlive(entity); }), _freeList.end());
+        return true;
     }
 
     bool IsAlive(Entity entity) const

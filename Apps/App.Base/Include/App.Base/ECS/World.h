@@ -52,6 +52,8 @@ public:
         {
             Entity Source;
             Entity Parent;
+            std::uint64_t Version;
+            std::optional<WorldEntityId> Id;
             std::optional<TransformComponent> Transform;
             std::optional<VelocityComponent> Velocity;
             std::optional<NameComponent> Name;
@@ -67,6 +69,31 @@ public:
 
         std::vector<Node> _nodes;
         std::uint64_t _worldId = 0;
+    };
+
+    struct HierarchyPosition
+    {
+        Entity Parent;
+        size_t Index;
+    };
+
+    class RemovedSubtree
+    {
+        friend class World;
+
+        template<typename Component>
+        struct Reference
+        {
+            Entity Owner;
+            std::uint64_t Version;
+            Component Value;
+        };
+
+        SubtreeSnapshot _snapshot;
+        HierarchyPosition _position{};
+        std::uint64_t _parentVersion = 0;
+        std::vector<Reference<SplineFollowComponent>> _followers;
+        std::vector<Reference<LookAtTargetComponent>> _lookAtTargets;
     };
 
     World(const WorldDesc& desc);
@@ -99,15 +126,22 @@ public:
     enum class HierarchyPlacement { Before, After, Into };
     bool CanMoveEntity(Entity child, Entity target, HierarchyPlacement placement) const;
     bool MoveEntity(Entity child, Entity target, HierarchyPlacement placement);
+    HierarchyPosition GetHierarchyPosition(Entity child) const;
+    bool MoveEntityToPosition(Entity child, HierarchyPosition position);
     std::unordered_map<Entity, std::vector<Entity>> GetHierarchy() const;
     std::vector<Entity> GetSubtree(Entity parent) const;
     [[nodiscard]] SubtreeSnapshot CaptureSubtree(Entity root) const;
     bool CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) const;
     Entity PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent);
+    std::optional<RemovedSubtree> RemoveSubtree(Entity root);
+    Entity RestoreSubtree(const RemovedSubtree& removed);
 
     Entity ActiveCamera = InvalidEntity;
 
 private:
+    SubtreeSnapshot CaptureSubtree(const std::vector<Entity>& subtree) const;
+    void AddSubtreeComponents(const SubtreeSnapshot& snapshot, const std::vector<Entity>& entities, bool restoring);
+    void PlaceEntity(Entity child, Entity parent, std::vector<Entity>& siblings, size_t index);
     
     WorldDesc _desc;
     std::uint64_t _instanceId;
