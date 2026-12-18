@@ -4,6 +4,7 @@
 #include <future>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -30,12 +31,18 @@ namespace Engine::UI
         void LoadIcons(RenderModule& renderer);
 
     private:
+        struct EntityRef
+        {
+            Entity entity;
+            std::uint64_t version;
+        };
+
         enum class CreateKind { None, Empty, Camera, Spline, Mesh };
         struct CreateRequest
         {
             CreateKind kind = CreateKind::None;
-            World* world = nullptr;
-            Entity parent = InvalidEntity;
+            std::uint64_t worldId = 0;
+            std::vector<EntityRef> parents;
         };
         CreateRequest _pendingCreate;
         CreateRequest _meshTarget;
@@ -45,30 +52,27 @@ namespace Engine::UI
         bool _meshCreateFailed = false;
         std::string _searchText;
         
-        Entity _selectedEntity = InvalidEntity;
-        World* _selectedWorld = nullptr;
+        std::uint64_t _selectedWorld = 0;
+        Entity _selectionAnchor = InvalidEntity;
+        std::unordered_map<Entity, std::uint64_t> _selection;
+        std::vector<EntityRef> _draggedEntities;
         std::uint32_t _pressedRow = 0;
         
         Entity _entityToRename = InvalidEntity;
-        World* _worldToRename = nullptr;
+        std::uint64_t _renameWorld = 0;
+        std::vector<EntityRef> _renameTargets;
         std::optional<std::string> _renameDraft;
         bool _renameAfterClick = false;
         
-        struct CutSource
-        {
-            Entity entity;
-            std::uint64_t version;
-        };
         struct Clipboard
         {
             std::uint64_t worldId;
-            std::variant<CutSource, World::SubtreeSnapshot> contents;
+            std::variant<std::vector<EntityRef>, World::SubtreeSnapshot> contents;
         };
         struct PasteRequest
         {
             std::uint64_t worldId;
-            Entity parent;
-            std::uint64_t parentVersion;
+            std::vector<EntityRef> parents;
         };
         std::optional<Clipboard> _clipboard;
         std::optional<PasteRequest> _pendingPaste;
@@ -92,19 +96,23 @@ namespace Engine::UI
         using Edit = std::variant<RenameEdit, MoveEdit, SubtreeEdit>;
         struct HistoryEntry
         {
-            std::uint64_t worldId;
             Entity entity;
             std::uint64_t version;
             Edit edit;
         };
+        struct HistoryBatch
+        {
+            std::uint64_t worldId;
+            std::vector<HistoryEntry> entries;
+        };
         enum class HistoryAction { None, Undo, Redo };
 
-        void RecordEdit(World& world, Entity entity, std::uint64_t version, Edit edit);
-        void RecordMove(World& world, Entity entity, World::HierarchyPosition before);
+        void SelectOnly(const World& world, Entity entity);
+        void PruneSelection(const World& world);
+        void RecordEdits(HistoryBatch batch);
+        void AppendMove(HistoryBatch& batch, World& world, Entity entity, World::HierarchyPosition before);
         bool ReplayEdit(World& world, HistoryEntry& entry, bool undo);
-        std::optional<World::RemovedSubtree> RemoveSubtree(World& world, Entity entity);
-
-        std::vector<HistoryEntry> _history;
+        std::vector<HistoryBatch> _history;
         size_t _historyCursor = 0;
         HistoryAction _pendingHistory = HistoryAction::None;
         

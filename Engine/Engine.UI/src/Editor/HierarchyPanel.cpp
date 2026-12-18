@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include <Windows.h>
@@ -61,12 +64,7 @@ namespace Engine::UI
         using Placement = World::HierarchyPlacement;
         constexpr char dragType[] = "HIERARCHY_ENTITY";
         constexpr char whitespace[] = " \t\n\r\f\v";
-        struct DraggedEntity
-        {
-            World* world;
-            Entity entity;
-        };
-
+        const auto& io = ImGui::GetIO();
         const bool leftPressed = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
         const bool leftReleased = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
         const bool leftDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
@@ -77,8 +75,9 @@ namespace Engine::UI
 
         const auto clearRename = [&]
         {
-            _worldToRename = nullptr;
+            _renameWorld = 0;
             _entityToRename = InvalidEntity;
+            _renameTargets.clear();
             _renameDraft.reset();
             _renameAfterClick = false;
         };
@@ -93,26 +92,30 @@ namespace Engine::UI
             //validate against empty strings and things like "     "
             if (_renameDraft && _renameDraft->find_first_not_of(whitespace) != std::string::npos)
             {
-                for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); i++)
+                if (World* world = FindWorld(sceneManager, _renameWorld))
                 {
-                    World* world = sceneManager->GetWorld(i);
-                    if (world != _worldToRename)
-                    {
-                        continue;
-                    }
-
                     auto& ecs = world->GetECS();
-                    if (ecs.IsAlive(_entityToRename) && *_renameDraft != displayName(ecs, _entityToRename))
+                    HistoryBatch edits{_renameWorld};
+                    for (const auto& [entity, version] : _renameTargets)
                     {
-                        RenameEdit edit{std::nullopt, *_renameDraft};
-                        if (ecs.Has<NameComponent>(_entityToRename))
+                        if (ecs.GetEntityVersion(entity) != version ||
+                            (_renameTargets.size() == 1 && *_renameDraft == displayName(ecs, entity)))
                         {
-                            edit.before = ecs.Get<NameComponent>(_entityToRename).value;
+                            continue;
                         }
-                        ecs.Add<NameComponent>(_entityToRename, *_renameDraft);
-                        RecordEdit(*world, _entityToRename, ecs.GetEntityVersion(_entityToRename), std::move(edit));
+                        RenameEdit edit{std::nullopt, *_renameDraft};
+                        if (ecs.Has<NameComponent>(entity))
+                        {
+                            edit.before = ecs.Get<NameComponent>(entity).value;
+                            if (edit.before == _renameDraft)
+                            {
+                                continue;
+                            }
+                        }
+                        ecs.Add<NameComponent>(entity, *_renameDraft);
+                        edits.entries.push_back({entity, version, std::move(edit)});
                     }
-                    break;
+                    RecordEdits(std::move(edits));
                 }
             }
 
@@ -122,24 +125,29 @@ namespace Engine::UI
         if (_clipboard)
         {
             const World* source = FindWorld(sceneManager, _clipboard->worldId);
-            const auto* cut = std::get_if<CutSource>(&_clipboard->contents);
-            if (!source || (cut && source->GetECS().GetEntityVersion(cut->entity) != cut->version))
+            if (!source)
             {
                 _clipboard.reset();
             }
-        }
-
-        const auto getCutEntity = [&](const World* world)
-        {
-            if (_clipboard && _clipboard->worldId == world->GetInstanceId())
+            else if (auto* cut = std::get_if<std::vector<EntityRef>>(&_clipboard->contents))
             {
-                if (const auto* cut = std::get_if<CutSource>(&_clipboard->contents))
+                cut->erase(std::remove_if(cut->begin(), cut->end(), [&](const EntityRef& ref)
                 {
-                    return cut->entity;
+                    return source->GetECS().GetEntityVersion(ref.entity) != ref.version;
+                }), cut->end());
+                if (cut->empty())
+                {
+                    _clipboard.reset();
                 }
             }
-            return InvalidEntity;
-        };
+        }
+
+        if (!FindWorld(sceneManager, _selectedWorld))
+        {
+            _selectedWorld = 0;
+            _selection.clear();
+            _selectionAnchor = InvalidEntity;
+        }
 
         const bool hasWorlds = sceneManager && sceneManager->GetWorldCount() > 0;
         if (!ImGui::Begin("Hierarchy"))
@@ -153,27 +161,27 @@ namespace Engine::UI
         }
 
         const bool loadingMesh = _meshPreparation.valid() || _meshCommitter;
-        const auto drawCreateItems = [&](World* world, Entity parent)
+        const auto drawCreateItems = [&](std::uint64_t worldId, const auto& getParents)
         {
             if (ImGui::MenuItem("Empty Object"))
             {
-                _pendingCreate = {CreateKind::Empty, world, parent};
+                _pendingCreate = {CreateKind::Empty, worldId, getParents()};
             }
 
             if (ImGui::MenuItem("Camera"))
             {
-                _pendingCreate = {CreateKind::Camera, world, parent};
+                _pendingCreate = {CreateKind::Camera, worldId, getParents()};
             }
 
             if (ImGui::MenuItem("Spline"))
             {
-                _pendingCreate = {CreateKind::Spline, world, parent};
+                _pendingCreate = {CreateKind::Spline, worldId, getParents()};
             }
 
             ImGui::Separator();
             if (ImGui::MenuItem("Mesh...", nullptr, false, !loadingMesh))
             {
-                _pendingCreate = {CreateKind::Mesh, world, parent};
+                _pendingCreate = {CreateKind::Mesh, worldId, getParents()};
             }
         };
 
@@ -186,7 +194,7 @@ namespace Engine::UI
 
         if (ImGui::BeginPopup("CreateObject"))
         {
-            drawCreateItems(nullptr, InvalidEntity);
+            drawCreateItems(0, [] { return std::vector<EntityRef>{{InvalidEntity, 0}}; });
             ImGui::EndPopup();
         }
 
@@ -211,27 +219,31 @@ namespace Engine::UI
             ? std::string_view{}
             : std::string_view(_searchText).substr(first, _searchText.find_last_not_of(whitespace) - first + 1);
         const bool searching = !search.empty();
+        const auto matchesSearch = [&](const WorldECS& ecs, Entity entity)
+        {
+            const std::string name = displayName(ecs, entity);
+            return ImStristr(name.c_str(), nullptr, search.data(), search.data() + search.size()) != nullptr;
+        };
 
         if (!hasWorlds)
         {
-            _selectedWorld = nullptr;
-            _selectedEntity = InvalidEntity;
             ImGui::TextDisabled("No world loaded");
         }
 
-        const bool cutShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
-        const bool copyShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C);
-        const bool pasteShortcut = !searchActive && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
-        const bool renameShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_F2);
-        const bool deleteShortcut = !searchActive && ImGui::Shortcut(ImGuiKey_Delete);
-
-        World* pasteWorld = nullptr;
-        Entity pasteParent = InvalidEntity;
+        const bool allowShortcuts = !searchActive && !_renameDraft && !ImGui::GetDragDropPayload();
+        const bool selectAllShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_A);
+        const bool cutShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
+        const bool copyShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C);
+        const bool pasteShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
+        const bool renameShortcut = allowShortcuts && ImGui::Shortcut(ImGuiKey_F2);
+        const bool deleteShortcut = allowShortcuts && ImGui::Shortcut(ImGuiKey_Delete);
+        bool selectAllPending = selectAllShortcut;
+        bool pasteCut = false;
 
         World* deleteWorld = nullptr;
-        Entity deleteEntity = InvalidEntity;
+        std::vector<EntityRef> deleteEntities;
 
-        DraggedEntity pendingMove{};
+        World* moveWorld = nullptr;
         Entity moveTarget = InvalidEntity;
         Placement movePlacement = Placement::Into;
 
@@ -261,14 +273,12 @@ namespace Engine::UI
         {
             World* world = sceneManager->GetWorld(i);
             auto& ecs = world->GetECS();
+            const auto worldId = world->GetInstanceId();
+            PruneSelection(*world);
 
-            if (_selectedWorld == world && _selectedEntity != InvalidEntity && !ecs.IsAlive(_selectedEntity))
-            {
-                _selectedWorld = nullptr;
-                _selectedEntity = InvalidEntity;
-            }
-
-            auto children = world->GetHierarchy();
+            auto hierarchy = world->GetHierarchy();
+            auto filtered = searching ? hierarchy : decltype(hierarchy){};
+            const auto& children = searching ? filtered : hierarchy;
             const auto roots = children.find(InvalidEntity);
             if (searching)
             {
@@ -276,8 +286,8 @@ namespace Engine::UI
                 {
                     const auto hidden = [&](Entity entity)
                     {
-                        const auto childList = children.find(entity);
-                        if (childList != children.end())
+                        const auto childList = filtered.find(entity);
+                        if (childList != filtered.end())
                         {
                             self(self, childList->second);
                             if (!childList->second.empty())
@@ -286,14 +296,13 @@ namespace Engine::UI
                             }
                         }
 
-                        const std::string name = displayName(ecs, entity);
-                        return ImStristr(name.c_str(), nullptr, search.data(), search.data() + search.size()) == nullptr;
+                        return !matchesSearch(ecs, entity);
                     };
                     siblings.erase(std::remove_if(siblings.begin(), siblings.end(), hidden), siblings.end());
                 };
-                if (roots != children.end())
+                if (const auto filteredRoots = filtered.find(InvalidEntity); filteredRoots != filtered.end())
                 {
-                    filter(filter, roots->second);
+                    filter(filter, filteredRoots->second);
                 }
                 if (roots == children.end() || roots->second.empty())
                 {
@@ -302,25 +311,111 @@ namespace Engine::UI
                 hasMatches = true;
             }
 
-            const auto markCut = [&](Entity entity)
+            const auto visitEntities = [](const auto& self, const auto& tree, Entity parent, const auto& visit) -> void
             {
-                _clipboard = Clipboard{world->GetInstanceId(), CutSource{entity, ecs.GetEntityVersion(entity)}};
+                if (const auto it = tree.find(parent); it != tree.end())
+                {
+                    for (const Entity entity : it->second)
+                    {
+                        if (visit(entity))
+                        {
+                            self(self, tree, entity, visit);
+                        }
+                    }
+                }
             };
 
-            const auto markCopy = [&](Entity entity)
+            const auto isSelected = [&](Entity entity)
             {
-                _clipboard = Clipboard{world->GetInstanceId(), world->CaptureSubtree(entity)};
+                return _selectedWorld == worldId && _selection.count(entity) != 0;
             };
 
-            const auto markDelete = [&](Entity entity)
+            const auto ref = [&](Entity entity) { return EntityRef{entity, ecs.GetEntityVersion(entity)}; };
+            const auto selectAll = [&]
+            {
+                SelectOnly(*world, InvalidEntity);
+                visitEntities(visitEntities, children, InvalidEntity, [&](Entity entity)
+                {
+                    if (!searching || matchesSearch(ecs, entity))
+                    {
+                        _selection.emplace(entity, ecs.GetEntityVersion(entity));
+                        if (_selectionAnchor == InvalidEntity)
+                        {
+                            _selectionAnchor = entity;
+                        }
+                    }
+                    return true;
+                });
+                selectAllPending = false;
+            };
+            if (selectAllPending && (_selectedWorld == worldId || !_selectedWorld))
+            {
+                finishRename();
+                selectAll();
+            }
+
+            const auto selectedEntities = [&](bool subtreeRoots, bool deleting = false)
+            {
+                std::unordered_set<Entity> protectedEntities;
+                if (deleting)
+                {
+                    for (Entity entity = world->ActiveCamera; entity != InvalidEntity; entity = world->GetParent(entity))
+                    {
+                        protectedEntities.insert(entity);
+                    }
+                }
+                std::vector<EntityRef> entities;
+                visitEntities(visitEntities, hierarchy, InvalidEntity, [&](Entity entity)
+                {
+                    if (!isSelected(entity) || protectedEntities.count(entity))
+                    {
+                        return true;
+                    }
+                    entities.push_back(ref(entity));
+                    return !subtreeRoots;
+                });
+                return entities;
+            };
+            const auto targets = [&](Entity entity)
+            {
+                return isSelected(entity) ? selectedEntities(false) : std::vector<EntityRef>{ref(entity)};
+            };
+
+            const auto markCut = [&]
+            {
+                _clipboard = Clipboard{worldId, selectedEntities(true)};
+            };
+
+            const auto markCopy = [&]
+            {
+                std::vector<Entity> rootsToCopy;
+                for (const auto& source : selectedEntities(true))
+                {
+                    rootsToCopy.push_back(source.entity);
+                }
+                _clipboard = Clipboard{worldId, world->CaptureSubtrees(rootsToCopy)};
+            };
+
+            const auto markDelete = [&]
             {
                 deleteWorld = world;
-                deleteEntity = entity;
+                deleteEntities = selectedEntities(true, true);
             };
+
+            const auto* cutSources = _clipboard && _clipboard->worldId == worldId
+                ? std::get_if<std::vector<EntityRef>>(&_clipboard->contents) : nullptr;
+            std::unordered_set<Entity> cutRows;
+            if (cutSources)
+            {
+                for (const auto& source : *cutSources)
+                {
+                    cutRows.insert(source.entity);
+                }
+            }
 
             const auto canPaste = [&](Entity parent)
             {
-                if (!_clipboard || _clipboard->worldId != world->GetInstanceId())
+                if (!_clipboard || _clipboard->worldId != worldId)
                 {
                     return false;
                 }
@@ -328,23 +423,34 @@ namespace Engine::UI
                 {
                     return world->CanPasteSubtree(*copy, parent);
                 }
-                return world->CanSetParent(std::get<CutSource>(_clipboard->contents).entity, parent);
+                const auto& sources = std::get<std::vector<EntityRef>>(_clipboard->contents);
+                return std::all_of(sources.begin(), sources.end(), [&](const EntityRef& source)
+                    {
+                        return world->CanMoveEntity(source.entity, parent, Placement::Into);
+                    }) &&
+                    std::any_of(sources.begin(), sources.end(), [&](const EntityRef& source)
+                    {
+                        return world->CanSetParent(source.entity, parent);
+                    });
             };
 
             const auto queuePaste = [&](Entity parent)
             {
-                pasteWorld = world;
-                pasteParent = parent;
+                pasteCut = std::holds_alternative<std::vector<EntityRef>>(_clipboard->contents);
+                _pendingPaste = PasteRequest{worldId, pasteCut ? std::vector<EntityRef>{ref(parent)} : targets(parent)};
             };
 
             const auto markToRename = [&](Entity entity, bool afterClick = false)
             {
-                _worldToRename = world;
+                _renameWorld = worldId;
                 _entityToRename = entity;
+                _renameTargets = targets(entity);
                 _renameDraft.reset();
                 _renameAfterClick = afterClick;
             };
 
+            std::vector<Entity> visibleRows;
+            Entity rangeTarget = InvalidEntity;
             const auto handleRow = [&](Entity entity)
             {
                 const auto hoverFlags = _renameDraft ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem : ImGuiHoveredFlags_None;
@@ -353,8 +459,8 @@ namespace Engine::UI
                 if (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left))
                 {
                     _pressedRow = row;
-                    if (entity != InvalidEntity && !_worldToRename &&
-                        _selectedWorld == world && _selectedEntity == entity &&
+                    if (isSelected(entity) && _selection.size() == 1 && !_renameWorld &&
+                        !io.KeyCtrl && !io.KeyShift &&
                         ImGui::GetMouseClickedCount(ImGuiMouseButton_Left) == 1 && !ImGui::IsItemToggledOpen())
                     {
                         markToRename(entity, true);
@@ -367,22 +473,37 @@ namespace Engine::UI
                     _pressedRow = 0;
                 }
 
-                if (leftClicked || (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Right)))
+                const bool rightClicked = hovered && ImGui::IsItemClicked(ImGuiMouseButton_Right);
+                if ((leftClicked || rightClicked) && _renameDraft &&
+                    (_renameWorld != worldId || _entityToRename != entity))
                 {
-                    if (_renameDraft && (_worldToRename != world || _entityToRename != entity))
+                    finishRename();
+                }
+                if (leftClicked || (rightClicked && !isSelected(entity)))
+                {
+                    if (leftClicked && entity != InvalidEntity && _selectedWorld == worldId && io.KeyShift)
                     {
-                        finishRename();
+                        rangeTarget = entity;
                     }
-
-                    _selectedWorld = world;
-                    _selectedEntity = entity;
+                    else if (leftClicked && entity != InvalidEntity && _selectedWorld == worldId && io.KeyCtrl)
+                    {
+                        if (_selection.erase(entity) == 0)
+                        {
+                            _selection.emplace(entity, ecs.GetEntityVersion(entity));
+                        }
+                        _selectionAnchor = entity;
+                    }
+                    else
+                    {
+                        SelectOnly(*world, entity);
+                    }
                 }
 
                 if (ImGui::BeginPopupContextItem())
                 {
                     if (ImGui::BeginMenu("Create"))
                     {
-                        drawCreateItems(world, entity);
+                        drawCreateItems(worldId, [&] { return targets(entity); });
                         ImGui::EndMenu();
                     }
                     
@@ -390,11 +511,11 @@ namespace Engine::UI
 
                     if (entity != InvalidEntity && ImGui::MenuItem("Cut", "Ctrl+X"))
                     {
-                        markCut(entity);
+                        markCut();
                     }
                     if (entity != InvalidEntity && ImGui::MenuItem("Copy", "Ctrl+C"))
                     {
-                        markCopy(entity);
+                        markCopy();
                     }
 
                     const char* label = entity == InvalidEntity ? "Paste at Root" : "Paste as Child";
@@ -406,19 +527,18 @@ namespace Engine::UI
 
                     if (entity != InvalidEntity && ImGui::MenuItem("Rename", "F2"))
                     {
-                        _worldToRename = world;
-                        _entityToRename = entity;
+                        markToRename(entity);
                     }
 
                     ImGui::Separator();
 
                     if (entity != InvalidEntity && ImGui::MenuItem("Delete", "Del"))
                     {
-                        markDelete(entity);
+                        markDelete();
                     }
 
                     ImGui::EndPopup();
-                    if (_pendingCreate.world == world && _pendingCreate.parent == entity)
+                    if (_pendingCreate.worldId == worldId)
                     {
                         ImGui::GetStateStorage()->SetInt(row, 1);
                     }
@@ -434,10 +554,10 @@ namespace Engine::UI
 
                 bool showAfter = false;
                 const auto* payload = ImGui::GetDragDropPayload();
-                if (payload && payload->IsDataType(dragType) && payload->DataSize == static_cast<int>(sizeof(DraggedEntity)))
+                if (payload && payload->IsDataType(dragType) && payload->DataSize == sizeof(worldId))
                 {
-                    DraggedEntity source;
-                    std::memcpy(&source, payload->Data, sizeof(source));
+                    std::uint64_t sourceWorldId;
+                    std::memcpy(&sourceWorldId, payload->Data, sizeof(sourceWorldId));
                     const ImVec2 min = ImGui::GetItemRectMin();
                     const ImVec2 max = ImGui::GetItemRectMax();
                     const float edge = (max.y - min.y) * 0.25f;
@@ -455,7 +575,12 @@ namespace Engine::UI
                         }
                     }
 
-                    if (source.world == world && world->CanMoveEntity(source.entity, target, placement))
+                    if (sourceWorldId == worldId &&
+                        std::all_of(_draggedEntities.begin(), _draggedEntities.end(), [&](const EntityRef& source)
+                        {
+                            return ecs.GetEntityVersion(source.entity) == source.version &&
+                                world->CanMoveEntity(source.entity, target, placement);
+                        }))
                     {
                         constexpr auto flags = ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect;
                         if (ImGui::AcceptDragDropPayload(dragType, flags))
@@ -474,7 +599,7 @@ namespace Engine::UI
 
                             if (leftReleased)
                             {
-                                pendingMove = source;
+                                moveWorld = world;
                                 moveTarget = target;
                                 movePlacement = placement;
                                 if (placement == Placement::Into)
@@ -489,7 +614,6 @@ namespace Engine::UI
                 return showAfter;
             };
 
-            bool selectionVisible = !searching || _selectedEntity == InvalidEntity;
             ImGui::PushID(static_cast<int>(i));
 
             const auto drawEntity = [&](const auto& self, Entity entity) -> void
@@ -499,15 +623,14 @@ namespace Engine::UI
 
                 const std::string name = displayName(ecs, entity);
 
-                const bool selected = _selectedWorld == world && _selectedEntity == entity;
-                selectionVisible |= selected;
-
-                if (renameShortcut && selected && !_renameDraft)
+                visibleRows.push_back(entity);
+                const bool selected = isSelected(entity);
+                if (renameShortcut && selected && !_renameWorld)
                 {
                     markToRename(entity);
                 }
 
-                const bool toRename = _worldToRename == world && _entityToRename == entity && !_renameAfterClick;
+                const bool toRename = _renameWorld == worldId && _entityToRename == entity && !_renameAfterClick;
 
                 ImGuiTreeNodeFlags flags = toRename ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_SpanAvailWidth;
                 if (hasChildren)
@@ -521,13 +644,13 @@ namespace Engine::UI
 
                 ImGui::PushID(static_cast<int>(entity));
 
-                const bool isCut = getCutEntity(world) == entity;
+                const bool isCut = cutRows.count(entity) != 0;
                 if (isCut)
                 {
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 }
 
-                if (_selectedEntity == entity && _selectedWorld == world)
+                if (selected)
                 {
                     flags |= ImGuiTreeNodeFlags_Selected;
                 }
@@ -583,9 +706,16 @@ namespace Engine::UI
 
                 if (!toRename && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers | ImGuiDragDropFlags_PayloadAutoExpire))
                 {
-                    const DraggedEntity source{world, entity};
-                    ImGui::SetDragDropPayload(dragType, &source, sizeof(source));
-                    if (icon != ImTextureID_Invalid)
+                    if (!ImGui::GetDragDropPayload())
+                    {
+                        _draggedEntities = selected ? selectedEntities(true) : std::vector<EntityRef>{ref(entity)};
+                    }
+                    ImGui::SetDragDropPayload(dragType, &worldId, sizeof(worldId));
+                    if (_draggedEntities.size() > 1)
+                    {
+                        ImGui::Text("%zu entities", _draggedEntities.size());
+                    }
+                    else if (icon != ImTextureID_Invalid)
                     {
                         ImGui::Image(icon, ImVec2(iconSize, iconSize));
                         ImGui::SameLine();
@@ -620,7 +750,7 @@ namespace Engine::UI
                 const bool showAfter = handleDropTarget(entity);
                 handleRow(entity);
 
-                renameRowDrawn |= _worldToRename == world && _entityToRename == entity;
+                renameRowDrawn |= _renameWorld == worldId && _entityToRename == entity;
 
                 if (toRename && toggledOpen)
                 {
@@ -663,7 +793,7 @@ namespace Engine::UI
             };
 
             ImGuiTreeNodeFlags worldFlags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
-            if (_selectedWorld == world && _selectedEntity == InvalidEntity)
+            if (_selectedWorld == worldId && _selection.empty())
             {
                 worldFlags |= ImGuiTreeNodeFlags_Selected;
             }
@@ -698,30 +828,59 @@ namespace Engine::UI
 
             ImGui::PopID();
 
-            if (_selectedWorld == world && selectionVisible)
+            if (rangeTarget != InvalidEntity)
             {
-                if (cutShortcut && ecs.IsAlive(_selectedEntity))
+                auto start = std::find(visibleRows.begin(), visibleRows.end(), _selectionAnchor);
+                auto end = std::find(visibleRows.begin(), visibleRows.end(), rangeTarget);
+                if (start == visibleRows.end())
                 {
-                    markCut(_selectedEntity);
+                    _selectionAnchor = rangeTarget;
+                    start = end;
                 }
-                if (copyShortcut && ecs.IsAlive(_selectedEntity))
+                if (start > end)
                 {
-                    markCopy(_selectedEntity);
+                    std::swap(start, end);
                 }
-
-                if (pasteShortcut && canPaste(_selectedEntity))
+                for (auto it = start; it != std::next(end); ++it)
                 {
-                    queuePaste(_selectedEntity);
-                }
-
-                if (deleteShortcut && ecs.IsAlive(_selectedEntity))
-                {
-                    markDelete(_selectedEntity);
+                    _selection.emplace(*it, ecs.GetEntityVersion(*it));
                 }
             }
 
+            if (_selectedWorld == worldId)
+            {
+                if (cutShortcut && !_selection.empty())
+                {
+                    markCut();
+                }
+                if (copyShortcut && !_selection.empty())
+                {
+                    markCopy();
+                }
+                if (pasteShortcut)
+                {
+                    Entity target = _selectionAnchor;
+                    if (!isSelected(target))
+                    {
+                        target = _selection.empty() ? InvalidEntity : selectedEntities(false).front().entity;
+                    }
+                    if (canPaste(target))
+                    {
+                        queuePaste(target);
+                    }
+                }
+                if (deleteShortcut && !_selection.empty())
+                {
+                    markDelete();
+                }
+            }
         }
 
+        if (selectAllPending)
+        {
+            _selection.clear();
+            _selectionAnchor = InvalidEntity;
+        }
         if (searching)
         {
             ImGui::PopID();
@@ -745,43 +904,45 @@ namespace Engine::UI
             _pressedRow = 0;
         }
 
-        if (pendingMove.world)
+        if (moveWorld)
         {
-            World& world = *pendingMove.world;
-            const auto before = world.GetHierarchyPosition(pendingMove.entity);
-            if (world.MoveEntity(pendingMove.entity, moveTarget, movePlacement))
+            HistoryBatch edits{moveWorld->GetInstanceId()};
+            const auto move = [&](const EntityRef& source)
             {
-                RecordMove(world, pendingMove.entity, before);
-            }
-        }
-
-        if (pasteWorld && _clipboard && _clipboard->worldId == pasteWorld->GetInstanceId())
-        {
-            if (const Entity cutEntity = getCutEntity(pasteWorld); cutEntity != InvalidEntity)
-            {
-                const auto before = pasteWorld->GetHierarchyPosition(cutEntity);
-                if (pasteWorld->SetParent(cutEntity, pasteParent))
+                const auto before = moveWorld->GetHierarchyPosition(source.entity);
+                if (moveWorld->MoveEntity(source.entity, moveTarget, movePlacement))
                 {
-                    RecordMove(*pasteWorld, cutEntity, before);
-                    _selectedWorld = pasteWorld;
-                    _selectedEntity = cutEntity;
-                    _clipboard.reset();
+                    AppendMove(edits, *moveWorld, source.entity, before);
                 }
+            };
+            if (movePlacement == Placement::After)
+            {
+                std::for_each(_draggedEntities.rbegin(), _draggedEntities.rend(), move);
             }
             else
             {
-                _pendingPaste = PasteRequest{_clipboard->worldId, pasteParent,
-                    pasteWorld->GetECS().GetEntityVersion(pasteParent)};
+                std::for_each(_draggedEntities.begin(), _draggedEntities.end(), move);
             }
+            RecordEdits(std::move(edits));
         }
 
-        if (deleteWorld && deleteWorld == _selectedWorld)
+        if (pasteCut)
         {
-            const auto version = deleteWorld->GetECS().GetEntityVersion(deleteEntity);
-            if (auto removed = RemoveSubtree(*deleteWorld, deleteEntity))
+            ApplyPendingPaste(sceneManager);
+        }
+
+        if (deleteWorld)
+        {
+            HistoryBatch edits{deleteWorld->GetInstanceId()};
+            for (const auto& [entity, version] : deleteEntities)
             {
-                RecordEdit(*deleteWorld, deleteEntity, version, SubtreeEdit{std::move(removed)});
+                if (auto removed = deleteWorld->RemoveSubtree(entity))
+                {
+                    edits.entries.push_back({entity, version, SubtreeEdit{std::move(removed)}});
+                }
             }
+            RecordEdits(std::move(edits));
+            PruneSelection(*deleteWorld);
         }
 
         ImGui::End();
@@ -801,11 +962,48 @@ namespace Engine::UI
         }
     }
 
-    void HierarchyPanel::RecordEdit(World& world, Entity entity, std::uint64_t version, Edit edit)
+    void HierarchyPanel::SelectOnly(const World& world, Entity entity)
     {
+        _selectedWorld = world.GetInstanceId();
+        _selectionAnchor = entity;
+        _selection.clear();
+        if (entity != InvalidEntity)
+        {
+            _selection.emplace(entity, world.GetECS().GetEntityVersion(entity));
+        }
+    }
+
+    void HierarchyPanel::PruneSelection(const World& world)
+    {
+        if (_selectedWorld == world.GetInstanceId())
+        {
+            for (auto it = _selection.begin(); it != _selection.end();)
+            {
+                if (world.GetECS().GetEntityVersion(it->first) == it->second)
+                {
+                    ++it;
+                }
+                else
+                {
+                    if (it->first == _selectionAnchor)
+                    {
+                        _selectionAnchor = InvalidEntity;
+                    }
+                    it = _selection.erase(it);
+                }
+            }
+        }
+    }
+
+    void HierarchyPanel::RecordEdits(HistoryBatch batch)
+    {
+        if (batch.entries.empty())
+        {
+            return;
+        }
         constexpr size_t historyLimit = 100;
         _history.erase(_history.begin() + _historyCursor, _history.end());
-        _history.push_back({world.GetInstanceId(), entity, version, std::move(edit)});
+        _history.push_back(std::move(batch));
         if (_history.size() > historyLimit)
         {
             _history.erase(_history.begin());
@@ -813,52 +1011,15 @@ namespace Engine::UI
         _historyCursor = _history.size();
     }
 
-    void HierarchyPanel::RecordMove(World& world, Entity entity, World::HierarchyPosition before)
+    void HierarchyPanel::AppendMove(HistoryBatch& batch, World& world, Entity entity, World::HierarchyPosition before)
     {
         const auto after = world.GetHierarchyPosition(entity);
         if (before.Parent != after.Parent || before.Index != after.Index)
         {
             const auto& ecs = world.GetECS();
-            RecordEdit(world, entity, ecs.GetEntityVersion(entity), MoveEdit{
-                before, after, ecs.GetEntityVersion(before.Parent), ecs.GetEntityVersion(after.Parent)});
+            batch.entries.push_back({entity, ecs.GetEntityVersion(entity), MoveEdit{
+                before, after, ecs.GetEntityVersion(before.Parent), ecs.GetEntityVersion(after.Parent)}});
         }
-    }
-
-    std::optional<World::RemovedSubtree> HierarchyPanel::RemoveSubtree(World& world, Entity entity)
-    {
-        auto removed = world.RemoveSubtree(entity);
-        if (!removed)
-        {
-            return std::nullopt;
-        }
-
-        const auto& ecs = world.GetECS();
-        const auto wasRemoved = [&](Entity candidate) { return candidate != InvalidEntity && !ecs.IsAlive(candidate); };
-        if (_meshTarget.world == &world && wasRemoved(_meshTarget.parent))
-        {
-            _cancelMeshLoad.store(true);
-        }
-        if (_clipboard && _clipboard->worldId == world.GetInstanceId())
-        {
-            const auto* cut = std::get_if<CutSource>(&_clipboard->contents);
-            if (cut && wasRemoved(cut->entity))
-            {
-                _clipboard.reset();
-            }
-        }
-        if (_selectedWorld == &world && wasRemoved(_selectedEntity))
-        {
-            _selectedWorld = nullptr;
-            _selectedEntity = InvalidEntity;
-        }
-        if (_worldToRename == &world && wasRemoved(_entityToRename))
-        {
-            _worldToRename = nullptr;
-            _entityToRename = InvalidEntity;
-            _renameDraft.reset();
-            _renameAfterClick = false;
-        }
-        return removed;
     }
 
     bool HierarchyPanel::ReplayEdit(World& world, HistoryEntry& entry, bool undo)
@@ -867,14 +1028,11 @@ namespace Engine::UI
         const Entity entity = entry.entity;
         if (auto* subtree = std::get_if<SubtreeEdit>(&entry.edit); subtree && subtree->removed)
         {
-            FlushBeforeCreatingEntities();
             if (world.RestoreSubtree(*subtree->removed) == InvalidEntity)
             {
                 return false;
             }
             subtree->removed.reset();
-            _selectedWorld = &world;
-            _selectedEntity = entity;
             return true;
         }
         if (ecs.GetEntityVersion(entity) != entry.version)
@@ -900,7 +1058,7 @@ namespace Engine::UI
             return ecs.GetEntityVersion(position.Parent) == parentVersion && world.MoveEntityToPosition(entity, position);
         }
         auto& subtree = std::get<SubtreeEdit>(entry.edit);
-        subtree.removed = RemoveSubtree(world, entity);
+        subtree.removed = world.RemoveSubtree(entity);
         return subtree.removed.has_value();
     }
 
@@ -916,8 +1074,8 @@ namespace Engine::UI
         while (undo ? _historyCursor > 0 : _historyCursor < _history.size())
         {
             const size_t index = undo ? _historyCursor - 1 : _historyCursor;
-            auto& entry = _history[index];
-            World* world = FindWorld(sceneManager, entry.worldId);
+            auto& batch = _history[index];
+            World* world = FindWorld(sceneManager, batch.worldId);
             if (!world)
             {
                 _history.erase(_history.begin() + index);
@@ -925,15 +1083,37 @@ namespace Engine::UI
                 continue;
             }
 
+            const auto entryAt = [&](size_t offset) -> HistoryEntry&
+            {
+                return batch.entries[undo ? batch.entries.size() - 1 - offset : offset];
+            };
+            const auto isRestore = [](const HistoryEntry& entry)
+            {
+                const auto* subtree = std::get_if<SubtreeEdit>(&entry.edit);
+                return subtree && subtree->removed.has_value();
+            };
+            std::vector<Entity> restored;
+            restored.reserve(batch.entries.size());
+            size_t applied = 0;
             try
             {
-                if (ReplayEdit(*world, entry, undo))
+                if (std::any_of(batch.entries.begin(), batch.entries.end(), isRestore))
                 {
-                    _historyCursor = undo ? index : index + 1;
+                    FlushBeforeCreatingEntities();
                 }
-                else
+                for (; applied < batch.entries.size(); ++applied)
                 {
-                    Logger::Error("Could not {} hierarchy edit because its entities changed", undo ? "undo" : "redo");
+                    auto& entry = entryAt(applied);
+                    const bool restores = isRestore(entry);
+                    if (!ReplayEdit(*world, entry, undo))
+                    {
+                        Logger::Error("Could not {} hierarchy edit because its entities changed", undo ? "undo" : "redo");
+                        break;
+                    }
+                    if (restores)
+                    {
+                        restored.push_back(entry.entity);
+                    }
                 }
             }
             catch (const DxException& error)
@@ -944,35 +1124,103 @@ namespace Engine::UI
             {
                 Logger::Error("Could not {} hierarchy edit: {}", undo ? "undo" : "redo", error.what());
             }
+            if (applied == batch.entries.size())
+            {
+                _historyCursor = undo ? index : index + 1;
+                if (!restored.empty())
+                {
+                    SelectOnly(*world, restored.front());
+                    for (const Entity entity : restored)
+                    {
+                        _selection.emplace(entity, world->GetECS().GetEntityVersion(entity));
+                    }
+                }
+            }
+            else if (applied > 0)
+            {
+                try
+                {
+                    FlushBeforeCreatingEntities();
+                    while (applied > 0)
+                    {
+                        if (!ReplayEdit(*world, entryAt(--applied), !undo))
+                        {
+                            Logger::Error("Could not roll back hierarchy history replay");
+                            break;
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    Logger::Error("Could not roll back hierarchy history replay");
+                }
+            }
+            PruneSelection(*world);
             return;
         }
     }
 
     void HierarchyPanel::ApplyPendingPaste(SceneManagerModule* sceneManager)
     {
-        const auto request = std::exchange(_pendingPaste, std::nullopt);
+        auto request = std::exchange(_pendingPaste, std::nullopt);
         if (!request || !_clipboard || _clipboard->worldId != request->worldId)
         {
             return;
         }
 
         auto* world = FindWorld(sceneManager, request->worldId);
-        const auto* copy = std::get_if<World::SubtreeSnapshot>(&_clipboard->contents);
-        if (!world || !copy || !world->CanPasteSubtree(*copy, request->parent) ||
-            world->GetECS().GetEntityVersion(request->parent) != request->parentVersion)
+        if (!world)
         {
             return;
         }
 
+        const auto& ecs = world->GetECS();
+        if (std::any_of(request->parents.begin(), request->parents.end(), [&](const EntityRef& parent)
+        {
+            return ecs.GetEntityVersion(parent.entity) != parent.version;
+        }))
+        {
+            return;
+        }
+
+        HistoryBatch edits{request->worldId};
+        if (const auto* cut = std::get_if<std::vector<EntityRef>>(&_clipboard->contents))
+        {
+            const Entity parent = request->parents.front().entity;
+            if (std::any_of(cut->begin(), cut->end(), [&](const EntityRef& source)
+            {
+                return ecs.GetEntityVersion(source.entity) != source.version ||
+                    !world->CanMoveEntity(source.entity, parent, World::HierarchyPlacement::Into);
+            }))
+            {
+                return;
+            }
+
+            SelectOnly(*world, cut->front().entity);
+            for (const auto& source : *cut)
+            {
+                const auto before = world->GetHierarchyPosition(source.entity);
+                if (world->MoveEntity(source.entity, parent, World::HierarchyPlacement::Into))
+                {
+                    AppendMove(edits, *world, source.entity, before);
+                }
+                _selection.emplace(source.entity, source.version);
+            }
+            RecordEdits(std::move(edits));
+            _clipboard.reset();
+            return;
+        }
+
+        const auto& copy = std::get<World::SubtreeSnapshot>(_clipboard->contents);
         try
         {
             FlushBeforeCreatingEntities();
-            const Entity entity = world->PasteSubtree(*copy, request->parent);
-            if (entity != InvalidEntity)
+            for (const auto& parent : request->parents)
             {
-                _selectedWorld = world;
-                _selectedEntity = entity;
-                RecordEdit(*world, entity, world->GetECS().GetEntityVersion(entity), SubtreeEdit{});
+                for (const Entity entity : world->PasteSubtrees(copy, parent.entity))
+                {
+                    edits.entries.push_back({entity, ecs.GetEntityVersion(entity), SubtreeEdit{}});
+                }
             }
         }
         catch (const DxException& error)
@@ -983,13 +1231,21 @@ namespace Engine::UI
         {
             Logger::Error("Pasting an entity failed: {}", error.what());
         }
+        if (!edits.entries.empty())
+        {
+            SelectOnly(*world, edits.entries.front().entity);
+            for (const auto& entry : edits.entries)
+            {
+                _selection.emplace(entry.entity, entry.version);
+            }
+            RecordEdits(std::move(edits));
+        }
     }
 
     void HierarchyPanel::ApplyPendingCreate(SceneManagerModule* sceneManager)
     {
         const bool continuingMesh = _pendingCreate.kind == CreateKind::None && (_meshPreparation.valid() || _meshCommitter);
-        const CreateRequest request = continuingMesh ? _meshTarget : _pendingCreate;
-        _pendingCreate = {};
+        auto request = continuingMesh ? _meshTarget : std::exchange(_pendingCreate, {});
         const CreateKind kind = request.kind;
 
         if (kind == CreateKind::None)
@@ -997,17 +1253,19 @@ namespace Engine::UI
             return;
         }
 
-        World* world = nullptr;
-        for (size_t i = 0; sceneManager && i < sceneManager->GetWorldCount(); ++i)
+        World* world = request.worldId
+            ? FindWorld(sceneManager, request.worldId)
+            : (sceneManager && sceneManager->GetWorldCount() ? sceneManager->GetWorld(0) : nullptr);
+        if (world)
         {
-            World* candidate = sceneManager->GetWorld(i);
-            if (!request.world || request.world == candidate)
+            const auto& ecs = world->GetECS();
+            auto& parents = request.parents;
+            parents.erase(std::remove_if(parents.begin(), parents.end(), [&](const EntityRef& parent)
             {
-                world = candidate;
-                break;
-            }
+                return ecs.GetEntityVersion(parent.entity) != parent.version;
+            }), parents.end());
         }
-        const bool validTarget = world && (request.parent == InvalidEntity || world->GetECS().IsAlive(request.parent));
+        const bool validTarget = world && !request.parents.empty();
         if (!validTarget && !continuingMesh)
         {
             return;
@@ -1069,7 +1327,7 @@ namespace Engine::UI
                 return;
             }
 
-            _meshTarget = {CreateKind::Mesh, world, request.parent};
+            _meshTarget = {CreateKind::Mesh, world->GetInstanceId(), std::move(request.parents)};
             _cancelMeshLoad.store(false);
             try
             {
@@ -1088,16 +1346,7 @@ namespace Engine::UI
         }
         else if (kind != CreateKind::Spline)
         {
-            auto renderer = BenchmarkEngine::GetLocator().GetModule<RenderModule>();
-            renderer->Flush();
-        }
-
-        auto& ecs = world->GetECS();
-        auto entity = ecs.CreateEntity();
-        if (request.parent != InvalidEntity && !world->SetParent(entity.GetId(), request.parent))
-        {
-            ecs.DestroyEntity(entity.GetId());
-            return;
+            FlushBeforeCreatingEntities();
         }
 
         const char* baseName = kind == CreateKind::Camera
@@ -1106,33 +1355,63 @@ namespace Engine::UI
             ? "Spline"
             : "Empty";
 
-        entity.AddComponent<NameComponent>(mesh ? mesh->SourcePath.stem().u8string() :
-            std::string(baseName) + " " + std::to_string(entity.GetId()));
-
-        if (kind == CreateKind::Spline)
+        auto& ecs = world->GetECS();
+        HistoryBatch edits{world->GetInstanceId()};
+        edits.entries.reserve(request.parents.size());
+        for (const auto& parent : request.parents)
         {
-            entity.AddComponent<SplineCurveComponent>(false, std::vector<SplinePoint>{
-                { Vector3(-50.f, 0.f, 0.f), Vector3::Zero, Vector3::Zero },
-                { Vector3(50.f, 0.f, 0.f), Vector3::Zero, Vector3::Zero }
-            });
+            auto entity = ecs.CreateEntity();
+            const Entity id = entity.GetId();
+            if (parent.entity != InvalidEntity && !world->SetParent(id, parent.entity))
+            {
+                ecs.DestroyEntity(id);
+                continue;
+            }
+
+            try
+            {
+                entity.AddComponent<NameComponent>(mesh ? mesh->SourcePath.stem().u8string() :
+                    std::string(baseName) + " " + std::to_string(id));
+
+                if (kind == CreateKind::Spline)
+                {
+                    entity.AddComponent<SplineCurveComponent>(false, std::vector<SplinePoint>{
+                        { Vector3(-50.f, 0.f, 0.f), Vector3::Zero, Vector3::Zero },
+                        { Vector3(50.f, 0.f, 0.f), Vector3::Zero, Vector3::Zero }
+                    });
+                }
+                else
+                {
+                    entity.AddComponent<TransformComponent>();
+                    if (kind == CreateKind::Camera)
+                    {
+                        entity.AddComponent<CameraComponent>();
+                    }
+                    else if (mesh)
+                    {
+                        entity.AddComponent<StaticMeshRenderComponent>(*mesh);
+                    }
+                }
+            }
+            catch (...)
+            {
+                ecs.DestroyEntity(id);
+                Logger::Error("Creating a hierarchy entity failed");
+                _meshCreateFailed = kind == CreateKind::Mesh;
+                break;
+            }
+            edits.entries.push_back({id, ecs.GetEntityVersion(id), SubtreeEdit{}});
         }
-        else
+
+        if (!edits.entries.empty())
         {
-            entity.AddComponent<TransformComponent>();
-
-            if (kind == CreateKind::Camera)
+            SelectOnly(*world, edits.entries.front().entity);
+            for (const auto& entry : edits.entries)
             {
-                entity.AddComponent<CameraComponent>();
+                _selection.emplace(entry.entity, entry.version);
             }
-            else if (mesh)
-            {
-                entity.AddComponent<StaticMeshRenderComponent>(std::move(*mesh));
-            }
+            RecordEdits(std::move(edits));
         }
-
-        _selectedWorld = world;
-        _selectedEntity = entity.GetId();
-        RecordEdit(*world, _selectedEntity, ecs.GetEntityVersion(_selectedEntity), SubtreeEdit{});
     }
 
     void HierarchyPanel::LoadIcons(RenderModule& renderer)
@@ -1143,4 +1422,4 @@ namespace Engine::UI
     }
 }
 
-//todo: create - copy duplicate cut paste rename - locate in assets panel - select all - delete - copy UUID copy PATH
+//todo: duplicate - locate in assets panel - copy UUID copy PATH

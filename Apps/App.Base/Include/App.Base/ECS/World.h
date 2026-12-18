@@ -68,6 +68,7 @@ public:
         };
 
         std::vector<Node> _nodes;
+        size_t _rootCount = 0;
         std::uint64_t _worldId = 0;
     };
 
@@ -131,15 +132,17 @@ public:
     std::unordered_map<Entity, std::vector<Entity>> GetHierarchy() const;
     std::vector<Entity> GetSubtree(Entity parent) const;
     [[nodiscard]] SubtreeSnapshot CaptureSubtree(Entity root) const;
+    [[nodiscard]] SubtreeSnapshot CaptureSubtrees(const std::vector<Entity>& roots) const;
     bool CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) const;
     Entity PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent);
+    std::vector<Entity> PasteSubtrees(const SubtreeSnapshot& snapshot, Entity parent);
     std::optional<RemovedSubtree> RemoveSubtree(Entity root);
     Entity RestoreSubtree(const RemovedSubtree& removed);
 
     Entity ActiveCamera = InvalidEntity;
 
 private:
-    SubtreeSnapshot CaptureSubtree(const std::vector<Entity>& subtree) const;
+    SubtreeSnapshot CaptureSubtreeNodes(const std::vector<Entity>& entities, size_t rootCount) const;
     void AddSubtreeComponents(const SubtreeSnapshot& snapshot, const std::vector<Entity>& entities, bool restoring);
     void PlaceEntity(Entity child, Entity parent, std::vector<Entity>& siblings, size_t index);
     

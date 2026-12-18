@@ -230,15 +230,51 @@ std::vector<Entity> World::GetSubtree(const Entity parent) const
 
 World::SubtreeSnapshot World::CaptureSubtree(Entity root) const
 {
-    return CaptureSubtree(GetSubtree(root));
+    const auto subtree = GetSubtree(root);
+    return CaptureSubtreeNodes(subtree, subtree.empty() ? 0 : 1);
 }
 
-World::SubtreeSnapshot World::CaptureSubtree(const std::vector<Entity>& subtree) const
+World::SubtreeSnapshot World::CaptureSubtrees(const std::vector<Entity>& roots) const
+{
+    const std::unordered_set<Entity> requested(roots.begin(), roots.end());
+    std::unordered_set<Entity> included;
+    std::vector<Entity> entities;
+    for (const Entity root : roots)
+    {
+        if (!_ecs.IsAlive(root) || !included.insert(root).second)
+        {
+            continue;
+        }
+        Entity ancestor = GetParent(root);
+        while (ancestor != InvalidEntity && !requested.count(ancestor))
+        {
+            ancestor = GetParent(ancestor);
+        }
+        if (ancestor == InvalidEntity)
+        {
+            entities.push_back(root);
+        }
+    }
+
+    const auto rootCount = entities.size();
+    const auto hierarchy = GetHierarchy();
+    for (size_t i = 0; i < entities.size(); ++i)
+    {
+        if (const auto it = hierarchy.find(entities[i]); it != hierarchy.end())
+        {
+            entities.insert(entities.end(), it->second.begin(), it->second.end());
+        }
+    }
+    return CaptureSubtreeNodes(entities, rootCount);
+}
+
+World::SubtreeSnapshot World::CaptureSubtreeNodes(const std::vector<Entity>& entities, size_t rootCount) const
 {
     SubtreeSnapshot snapshot;
     snapshot._worldId = _instanceId;
-    snapshot._nodes.reserve(subtree.size());
-    for (Entity entity : subtree)
+    snapshot._rootCount = rootCount;
+    snapshot._nodes.reserve(entities.size());
+    for (Entity entity : entities)
     {
         auto& node = snapshot._nodes.emplace_back();
         node.Source = entity;
@@ -294,9 +330,15 @@ bool World::CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) cons
 
 Entity World::PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent)
 {
+    auto roots = PasteSubtrees(snapshot, parent);
+    return roots.empty() ? InvalidEntity : roots.front();
+}
+
+std::vector<Entity> World::PasteSubtrees(const SubtreeSnapshot& snapshot, Entity parent)
+{
     if (!CanPasteSubtree(snapshot, parent))
     {
-        return InvalidEntity;
+        return {};
     }
 
     std::vector<Entity> created;
@@ -309,7 +351,10 @@ Entity World::PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent)
         }
 
         AddSubtreeComponents(snapshot, created, false);
-        MoveEntity(created.front(), parent, HierarchyPlacement::Into);
+        for (size_t i = 0; i < snapshot._rootCount; ++i)
+        {
+            MoveEntity(created[i], parent, HierarchyPlacement::Into);
+        }
     }
     catch (...)
     {
@@ -319,7 +364,8 @@ Entity World::PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent)
         }
         throw;
     }
-    return created.front();
+    created.resize(snapshot._rootCount);
+    return created;
 }
 
 void World::AddSubtreeComponents(const SubtreeSnapshot& snapshot, const std::vector<Entity>& entities, bool restoring)
@@ -352,8 +398,8 @@ void World::AddSubtreeComponents(const SubtreeSnapshot& snapshot, const std::vec
             }
         };
 
-        // GetSubtree visits siblings in hierarchy order, even when entity slots are reused.
-        if (i != 0)
+        // The roots come first, followed by descendants in sibling order.
+        if (i >= snapshot._rootCount)
         {
             _ecs.Add<ParentComponent>(entity, remapped.at(node.Parent), i);
         }
@@ -396,7 +442,7 @@ std::optional<World::RemovedSubtree> World::RemoveSubtree(Entity root)
     }
 
     RemovedSubtree removed;
-    removed._snapshot = CaptureSubtree(subtree);
+    removed._snapshot = CaptureSubtreeNodes(subtree, 1);
     removed._position = GetHierarchyPosition(root);
     removed._parentVersion = _ecs.GetEntityVersion(removed._position.Parent);
 
