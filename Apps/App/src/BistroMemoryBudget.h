@@ -746,16 +746,6 @@ inline Bytes AllocationGrowth(const Footprint::Allocation& next, const Footprint
     return Detail::Uncovered(next.Size, reusable == Unknown ? 0 : reusable);
 }
 
-inline Bytes AdditionalShadowBytes(const Footprint& requested, const Footprint& resident)
-{
-    Bytes additional = 0;
-    for (const auto resource : {Resource::Sun, Resource::LocalShadows, Resource::ShadowBaseline,
-        Resource::SunVertices, Resource::LocalShadowVertices})
-        additional = Add(additional, AllocationGrowth(requested.Allocations[size_t(resource)],
-            resident.Allocations[size_t(resource)]));
-    return additional;
-}
-
 inline Bytes AdditionalBytes(const Footprint& requested, const Footprint& resident)
 {
     Bytes additional = 0, earlyAdditional = 0;

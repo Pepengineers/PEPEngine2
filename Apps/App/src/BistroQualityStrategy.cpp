@@ -1,6 +1,8 @@
 #include "BistroSearchShared.h"
 #include <cmath>
+#include <iterator>
 #include <numeric>
+#include <stdexcept>
 
 namespace BistroPlacement
 {
@@ -120,7 +122,19 @@ private:
     std::set<decltype(Config{}.PlacementKey())> _qualityNativeLayouts;
     std::array<std::map<std::pair<size_t, int>, double>, 2> _qualityGpu2Transfers;
     QualityStage _quality;
-    std::optional<Trial> QualityNativeBase(const Result*& base);
+    struct Tier
+    {
+        Level Rank;
+        const char* Name;
+        const Config& Settings;
+    };
+    auto StartingTiers() const
+    {
+        return std::array{Tier{High, "High", _high}, Tier{Medium, "Medium", _medium}, Tier{Low, "minimum", _minimum}};
+    }
+    Level _nativeStart = High;
+    std::string _nativeMemoryLimit;
+    std::optional<Trial> QualityLocalBase(const Result*& base);
     std::optional<Trial> QualityUpscaledBase(const Result& native, const Result*& base, bool canProbe);
     std::optional<Trial> QualityLowerTier(const Result*& base, bool canProbe);
     std::optional<Trial> QualityRaiseGroup(const Result*& base, Level limit, bool canProbe, bool shadows);
@@ -144,11 +158,44 @@ private:
     auto QualityImageRank(const Result& result) const;
 };
 
-Trial QualityStrategy::InitialTrial(const MemoryCheck&)
+Trial QualityStrategy::InitialTrial(const MemoryCheck& check)
 {
-    auto trial = Make(_high, "first Native High probe", false);
-    trial.RequireLive = true;
-    return trial;
+    // Warmup replaces this trial. Remember where to begin the timed search and leave all upgrades available.
+    std::string reason;
+    const auto select = [&](const Config& mode) -> std::optional<Trial> {
+        for (const auto& tier : StartingTiers())
+        {
+            auto settings = tier.Settings;
+            settings.Provider = mode.Provider;
+            settings.Preset = mode.Preset;
+            if (check) reason = check(Patch(settings));
+            if (!reason.empty())
+            {
+                if (!settings.Upscaled()) _nativeMemoryLimit = std::string(tier.Name) + " - " + reason;
+                continue;
+            }
+            if (!settings.Upscaled()) _nativeStart = tier.Rank;
+            auto trial = Make(settings, std::string("first ") + (settings.Upscaled() ? "Upscaled " : "Native ") +
+                tier.Name + " probe", false);
+            trial.RequireLive = true;
+            return trial;
+        }
+        return {};
+    };
+    if (auto trial = select(_high)) return *trial;
+    // Verify a fitting local upscaler before other warmups change the resident frame targets.
+    if (_allowUpscalers)
+        for (const bool nis : {true, false})
+            for (auto it = _warmupQueue.begin(); it != _warmupQueue.end(); ++it)
+            {
+                if (it->Owners[Post] >= 0 || !it->Upscaled() || (it->Provider == int(Provider::NIS)) != nis) continue;
+                if (auto trial = select(*it))
+                {
+                    std::rotate(_warmupQueue.begin(), it, std::next(it));
+                    return *trial;
+                }
+            }
+    throw std::runtime_error(reason);
 }
 
 bool QualityStrategy::StartPhase()
@@ -156,7 +203,9 @@ bool QualityStrategy::StartPhase()
     _quality = {};
     if (RemotePhase())
         if (const auto* incumbent = ModeLeader(Upscaled())) _quality.Incumbent = *incumbent;
-    return Upscaled() ? ModeLeader(false) != nullptr : !RemotePhase() || _quality.Incumbent.has_value();
+    if (Upscaled() && ModeLeader(false)) return true;
+    if (RemotePhase()) return _quality.Incumbent.has_value();
+    return !Upscaled() || !ImageModes(_minimum, ImageMode::Upscaled).empty();
 }
 
 bool QualityStrategy::AcceptRemoteProbe(const Config& settings, Size render, const Result* parent, const Result* single) const
@@ -308,20 +357,38 @@ const char* QualityStrategy::QualityStageFloorRejection(const Result& candidate)
     return nullptr;
 }
 
-std::optional<Trial> QualityStrategy::QualityNativeBase(const Result*& base)
+std::optional<Trial> QualityStrategy::QualityLocalBase(const Result*& base)
 {
-    for (auto tier : {_high, _medium, _minimum})
+    // Without a Native reference, only use upscalers that produced a verified warmup frame.
+    for (const auto& tier : StartingTiers())
     {
-        for (const auto provider : NativeProviders)
+        if (!Upscaled() && tier.Rank > _nativeStart) continue;
+        const auto source = std::string("measure ") + (Upscaled() ? "Upscaled " : "Native ") +
+            tier.Name + " on common windows";
+        std::vector<Config> modes;
+        if (Upscaled())
         {
-            tier.Provider = int(provider);
-            if (auto trial = Probe(tier, "measure Native preset on common windows")) return trial;
-            if (const auto* sample = FindShort(tier))
+            for (const auto& mode : ImageModes(tier.Settings, ImageMode::Upscaled)) modes.push_back(mode.second);
+        }
+        else
+        {
+            for (const auto provider : NativeProviders)
             {
-                base = sample;
-                break;
+                modes.push_back(tier.Settings);
+                modes.back().Provider = int(provider);
             }
         }
+        const Result* measured = nullptr;
+        for (const auto& config : modes)
+        {
+            if (auto trial = Probe(config, source)) return trial;
+            if (const auto* sample = FindShort(config))
+            {
+                if (!measured || Better(*sample, *measured, false, true)) measured = sample;
+                if (!Upscaled() || GateFps(*sample) >= Threshold[Quality]) break;
+            }
+        }
+        if (measured) base = measured;
         if (base && GateFps(*base) >= Threshold[Quality]) return {};
     }
     if (!base) return {};
@@ -910,7 +977,7 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
     state.RefiningBranch.reset();
     const bool canProbe = remaining >= fullCost + probeCost;
     const auto* native = ModeLeader(false);
-    const bool preserveNativeMaximum = Upscaled() && !RemotePhase() && QualityMaximum(*native);
+    const bool preserveNativeMaximum = Upscaled() && !RemotePhase() && native && QualityMaximum(*native);
     const auto probeSlots = [&](double reserved) {
         return unsigned(std::clamp(std::floor((remaining - fullCost - reserved) / probeCost), 0., 3.));
     };
@@ -924,7 +991,7 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
     }
     if (!state.Seeded)
     {
-        if (Upscaled())
+        if (Upscaled() && native)
         {
             if (auto trial = QualityUpscaledBase(*native, state.Base, canProbe)) return trial;
         }
@@ -932,7 +999,8 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
         {
             const auto& incumbent = *state.Incumbent;
             if (canProbe)
-                if (auto trial = Probe(incumbent.Settings, "remeasure Native anchor on common windows", &incumbent))
+                if (auto trial = Probe(incumbent.Settings, Upscaled() ? "remeasure Upscaled anchor on common windows" :
+                    "remeasure Native anchor on common windows", &incumbent))
                     return trial;
             state.Base = FindShort(incumbent.Settings, &incumbent);
             if (!state.Base)
@@ -940,13 +1008,13 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
         }
         else if (canProbe)
         {
-            if (auto trial = QualityNativeBase(state.Base)) return trial;
+            if (auto trial = QualityLocalBase(state.Base)) return trial;
         }
         state.Seeded = true;
     }
     if (!state.TransfersSeeded && RemotePhase() && state.Base)
     {
-        if (RemoteUpscaled() && native->Remote && state.Base->Remote)
+        if (RemoteUpscaled() && native && native->Remote && state.Base->Remote)
             state.Branches.front().Candidates.push_back(state.Base);
         SeedQualityTransfers(state.Base->Settings, state.Base->Render);
         state.TransfersSeeded = true;
@@ -1002,7 +1070,7 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
             }
             else if (!RemotePhase())
                 for (const auto& [settings, sample] : _short)
-                    if (!Upscaled() || QualityPreserves(sample, *native)) contenders.push_back(&sample);
+                    if (!Upscaled() || !native || QualityPreserves(sample, *native)) contenders.push_back(&sample);
             const auto capacity = size_t(std::clamp(std::floor((remaining - fullCost) / recheckCost), 1., 4.));
             while (state.Finalists.size() < capacity)
             {
@@ -1086,7 +1154,7 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
     else
         for (const auto& [settings, sample] : _short) routes.push_back(&sample);
     routes.erase(std::remove_if(routes.begin(), routes.end(), [&](const Result* sample) {
-        return FullRouteCovered(*sample) || (Upscaled() && !QualityPreserves(*sample, *native));
+        return FullRouteCovered(*sample) || (Upscaled() && native && !QualityPreserves(*sample, *native));
     }), routes.end());
     if (const auto* best = BestQualityProbe(routes, !RemotePhase()))
     {
@@ -1112,6 +1180,8 @@ std::optional<Trial> QualityStrategy::NextTrial(Journal& journal, TrialBudget bu
 
 void QualityStrategy::EndPhase(BistroBenchmarkData::RunJournal& journal, const std::string& prefix)
 {
+    if (_phase == SearchPhase::LocalNative && !_nativeMemoryLimit.empty())
+        journal.Config(prefix + ".StartupMemoryLimit", _nativeMemoryLimit);
     if (_quality.BaseRouteTrial) journal.Config(prefix + ".BaseRouteTrial", std::to_string(_quality.BaseRouteTrial));
     const Result* leader = _quality.Incumbent ? &*_quality.Incumbent : nullptr;
     const Result* confirmed = nullptr;
@@ -1314,6 +1384,7 @@ const SearchDefinition QualityDefinition = [] {
         return std::make_unique<QualityStrategy>(techniques);
     };
     definition.InitialLevel = High;
+    definition.ForceNativeStart = true;
     definition.PrimaryLimit = .75;
     definition.SupplementalLimit = 1.;
     return definition;
