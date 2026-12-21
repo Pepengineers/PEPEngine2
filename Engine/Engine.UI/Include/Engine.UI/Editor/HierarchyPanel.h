@@ -27,7 +27,7 @@ namespace Engine::UI
         void ReadHistoryShortcuts();
         void ApplyPendingHistory(SceneManagerModule* sceneManager);
         void ApplyPendingCreate(SceneManagerModule* sceneManager);
-        void ApplyPendingPaste(SceneManagerModule* sceneManager);
+        void ApplyPendingSubtreeEdit(SceneManagerModule* sceneManager);
         void LoadIcons(RenderModule& renderer);
 
     private:
@@ -69,13 +69,15 @@ namespace Engine::UI
             std::uint64_t worldId;
             std::variant<std::vector<EntityRef>, World::SubtreeSnapshot> contents;
         };
-        struct PasteRequest
+        enum class SubtreeAction { Move, Paste, Duplicate };
+        struct SubtreeRequest
         {
+            SubtreeAction action;
             std::uint64_t worldId;
-            std::vector<EntityRef> parents;
+            std::vector<EntityRef> targets;
         };
         std::optional<Clipboard> _clipboard;
-        std::optional<PasteRequest> _pendingPaste;
+        std::optional<SubtreeRequest> _pendingSubtreeEdit;
 
         struct RenameEdit
         {

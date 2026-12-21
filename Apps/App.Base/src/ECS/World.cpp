@@ -341,6 +341,16 @@ std::vector<Entity> World::PasteSubtrees(const SubtreeSnapshot& snapshot, Entity
         return {};
     }
 
+    return CloneSubtrees(snapshot, parent);
+}
+
+std::vector<Entity> World::DuplicateSubtrees(const std::vector<Entity>& roots)
+{
+    return CloneSubtrees(CaptureSubtrees(roots), std::nullopt);
+}
+
+std::vector<Entity> World::CloneSubtrees(const SubtreeSnapshot& snapshot, std::optional<Entity> parentOverride)
+{
     std::vector<Entity> created;
     created.reserve(snapshot._nodes.size());
     try
@@ -353,7 +363,14 @@ std::vector<Entity> World::PasteSubtrees(const SubtreeSnapshot& snapshot, Entity
         AddSubtreeComponents(snapshot, created, false);
         for (size_t i = 0; i < snapshot._rootCount; ++i)
         {
-            MoveEntity(created[i], parent, HierarchyPlacement::Into);
+            if (parentOverride)
+            {
+                MoveEntity(created[i], *parentOverride, HierarchyPlacement::Into);
+            }
+            else
+            {
+                MoveEntity(created[i], snapshot._nodes[i].Source, HierarchyPlacement::After);
+            }
         }
     }
     catch (...)

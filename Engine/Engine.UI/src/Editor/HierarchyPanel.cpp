@@ -235,10 +235,10 @@ namespace Engine::UI
         const bool cutShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X);
         const bool copyShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C);
         const bool pasteShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V);
+        const bool duplicateShortcut = allowShortcuts && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_D);
         const bool renameShortcut = allowShortcuts && ImGui::Shortcut(ImGuiKey_F2);
         const bool deleteShortcut = allowShortcuts && ImGui::Shortcut(ImGuiKey_Delete);
         bool selectAllPending = selectAllShortcut;
-        bool pasteCut = false;
 
         World* deleteWorld = nullptr;
         std::vector<EntityRef> deleteEntities;
@@ -436,8 +436,14 @@ namespace Engine::UI
 
             const auto queuePaste = [&](Entity parent)
             {
-                pasteCut = std::holds_alternative<std::vector<EntityRef>>(_clipboard->contents);
-                _pendingPaste = PasteRequest{worldId, pasteCut ? std::vector<EntityRef>{ref(parent)} : targets(parent)};
+                const bool pasteCut = std::holds_alternative<std::vector<EntityRef>>(_clipboard->contents);
+                _pendingSubtreeEdit = SubtreeRequest{pasteCut ? SubtreeAction::Move : SubtreeAction::Paste,
+                    worldId, pasteCut ? std::vector<EntityRef>{ref(parent)} : targets(parent)};
+            };
+
+            const auto queueDuplicate = [&]
+            {
+                _pendingSubtreeEdit = SubtreeRequest{SubtreeAction::Duplicate, worldId, selectedEntities(true)};
             };
 
             const auto markToRename = [&](Entity entity, bool afterClick = false)
@@ -523,6 +529,10 @@ namespace Engine::UI
                     if (ImGui::MenuItem(label, "Ctrl+V", false, canPaste(entity)))
                     {
                         queuePaste(entity);
+                    }
+                    if (entity != InvalidEntity && ImGui::MenuItem("Duplicate", "Ctrl+D"))
+                    {
+                        queueDuplicate();
                     }
 
                     if (entity != InvalidEntity && ImGui::MenuItem("Rename", "F2"))
@@ -869,6 +879,10 @@ namespace Engine::UI
                         queuePaste(target);
                     }
                 }
+                if (duplicateShortcut && !_selection.empty())
+                {
+                    queueDuplicate();
+                }
                 if (deleteShortcut && !_selection.empty())
                 {
                     markDelete();
@@ -926,9 +940,9 @@ namespace Engine::UI
             RecordEdits(std::move(edits));
         }
 
-        if (pasteCut)
+        if (_pendingSubtreeEdit && _pendingSubtreeEdit->action == SubtreeAction::Move)
         {
-            ApplyPendingPaste(sceneManager);
+            ApplyPendingSubtreeEdit(sceneManager);
         }
 
         if (deleteWorld)
@@ -1160,10 +1174,16 @@ namespace Engine::UI
         }
     }
 
-    void HierarchyPanel::ApplyPendingPaste(SceneManagerModule* sceneManager)
+    void HierarchyPanel::ApplyPendingSubtreeEdit(SceneManagerModule* sceneManager)
     {
-        auto request = std::exchange(_pendingPaste, std::nullopt);
-        if (!request || !_clipboard || _clipboard->worldId != request->worldId)
+        auto request = std::exchange(_pendingSubtreeEdit, std::nullopt);
+        if (!request || request->targets.empty())
+        {
+            return;
+        }
+
+        const bool duplicate = request->action == SubtreeAction::Duplicate;
+        if (!duplicate && (!_clipboard || _clipboard->worldId != request->worldId))
         {
             return;
         }
@@ -1175,19 +1195,20 @@ namespace Engine::UI
         }
 
         const auto& ecs = world->GetECS();
-        if (std::any_of(request->parents.begin(), request->parents.end(), [&](const EntityRef& parent)
+        if (std::any_of(request->targets.begin(), request->targets.end(), [&](const EntityRef& target)
         {
-            return ecs.GetEntityVersion(parent.entity) != parent.version;
+            return ecs.GetEntityVersion(target.entity) != target.version;
         }))
         {
             return;
         }
 
         HistoryBatch edits{request->worldId};
-        if (const auto* cut = std::get_if<std::vector<EntityRef>>(&_clipboard->contents))
+        if (request->action == SubtreeAction::Move)
         {
-            const Entity parent = request->parents.front().entity;
-            if (std::any_of(cut->begin(), cut->end(), [&](const EntityRef& source)
+            const auto* cut = std::get_if<std::vector<EntityRef>>(&_clipboard->contents);
+            const Entity parent = request->targets.front().entity;
+            if (!cut || cut->empty() || std::any_of(cut->begin(), cut->end(), [&](const EntityRef& source)
             {
                 return ecs.GetEntityVersion(source.entity) != source.version ||
                     !world->CanMoveEntity(source.entity, parent, World::HierarchyPlacement::Into);
@@ -1211,25 +1232,48 @@ namespace Engine::UI
             return;
         }
 
-        const auto& copy = std::get<World::SubtreeSnapshot>(_clipboard->contents);
+        const auto* copy = duplicate ? nullptr : std::get_if<World::SubtreeSnapshot>(&_clipboard->contents);
+        if (!duplicate && !copy)
+        {
+            return;
+        }
+
+        const auto recordCreated = [&](const std::vector<Entity>& roots)
+        {
+            for (const Entity entity : roots)
+            {
+                edits.entries.push_back({entity, ecs.GetEntityVersion(entity), SubtreeEdit{}});
+            }
+        };
         try
         {
             FlushBeforeCreatingEntities();
-            for (const auto& parent : request->parents)
+            if (duplicate)
             {
-                for (const Entity entity : world->PasteSubtrees(copy, parent.entity))
+                std::vector<Entity> roots;
+                roots.reserve(request->targets.size());
+                for (const auto& target : request->targets)
                 {
-                    edits.entries.push_back({entity, ecs.GetEntityVersion(entity), SubtreeEdit{}});
+                    roots.push_back(target.entity);
+                }
+                edits.entries.reserve(roots.size());
+                recordCreated(world->DuplicateSubtrees(roots));
+            }
+            else
+            {
+                for (const auto& parent : request->targets)
+                {
+                    recordCreated(world->PasteSubtrees(*copy, parent.entity));
                 }
             }
         }
         catch (const DxException& error)
         {
-            Logger::Error("Pasting an entity failed with HRESULT {}", error.ErrorCode);
+            Logger::Error("{} hierarchy objects failed with HRESULT {}", duplicate ? "Duplicating" : "Pasting", error.ErrorCode);
         }
         catch (const std::exception& error)
         {
-            Logger::Error("Pasting an entity failed: {}", error.what());
+            Logger::Error("{} hierarchy objects failed: {}", duplicate ? "Duplicating" : "Pasting", error.what());
         }
         if (!edits.entries.empty())
         {

@@ -137,7 +137,7 @@ void EditorApp::Update(const GameTimer& gameTimer)
 {
     const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
     _hierarchyPanel.ApplyPendingHistory(sceneManager.get());
-    _hierarchyPanel.ApplyPendingPaste(sceneManager.get());
+    _hierarchyPanel.ApplyPendingSubtreeEdit(sceneManager.get());
     _hierarchyPanel.ApplyPendingCreate(sceneManager.get());
     
     App::Update(gameTimer);

@@ -136,6 +136,7 @@ public:
     bool CanPasteSubtree(const SubtreeSnapshot& snapshot, Entity parent) const;
     Entity PasteSubtree(const SubtreeSnapshot& snapshot, Entity parent);
     std::vector<Entity> PasteSubtrees(const SubtreeSnapshot& snapshot, Entity parent);
+    std::vector<Entity> DuplicateSubtrees(const std::vector<Entity>& roots);
     std::optional<RemovedSubtree> RemoveSubtree(Entity root);
     Entity RestoreSubtree(const RemovedSubtree& removed);
 
@@ -143,6 +144,7 @@ public:
 
 private:
     SubtreeSnapshot CaptureSubtreeNodes(const std::vector<Entity>& entities, size_t rootCount) const;
+    std::vector<Entity> CloneSubtrees(const SubtreeSnapshot& snapshot, std::optional<Entity> parentOverride);
     void AddSubtreeComponents(const SubtreeSnapshot& snapshot, const std::vector<Entity>& entities, bool restoring);
     void PlaceEntity(Entity child, Entity parent, std::vector<Entity>& siblings, size_t index);
     
