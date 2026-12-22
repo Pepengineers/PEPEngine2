@@ -109,8 +109,22 @@ namespace Engine::UI
         };
         enum class HistoryAction { None, Undo, Redo };
 
+        struct DrawState;
+        struct WorldTree;
+        bool DrawToolbar(bool hasWorlds);
+        CreateKind DrawCreateMenu() const;
+        void ApplyRowEdits(const DrawState& frame);
+        void PruneClipboard(SceneManagerModule* sceneManager);
+        void ClearRename();
+        void FinishRename(SceneManagerModule* sceneManager);
+
+        bool IsLoadingMesh() const { return _meshPreparation.valid() || _meshCommitter; }
+        void StartMeshImport(CreateRequest request);
+        std::optional<StaticMeshRenderComponent> PollMeshImport();
+
         void SelectOnly(const World& world, Entity entity);
         void PruneSelection(const World& world);
+        void RecordCreation(const World& world, HistoryBatch edits);
         void RecordEdits(HistoryBatch batch);
         void AppendMove(HistoryBatch& batch, World& world, Entity entity, World::HierarchyPosition before);
         bool ReplayEdit(World& world, HistoryEntry& entry, bool undo);

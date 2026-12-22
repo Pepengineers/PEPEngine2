@@ -291,7 +291,7 @@ bool SceneManagerModule::SaveScene()
     {
         if (world->GetPath().empty() || !paths.emplace(world->GetPath()).second)
         {
-            Logger::Error("Cannot save scene with an empty or duplicate world path: {}", world->GetPath().string());
+            Logger::Error("Cannot save scene with an empty or duplicate world path: {}", world->GetPath().u8string());
             return false;
         }
     }

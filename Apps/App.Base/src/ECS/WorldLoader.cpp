@@ -2704,6 +2704,114 @@ namespace
             throw;
         }
     }
+
+    struct EntitySaveIndex
+    {
+        std::unordered_map<Entity, std::string> entityIds;
+        std::unordered_map<std::string, ryml::NodeRef> sourceNodes;
+    };
+
+    EntitySaveIndex BuildEntitySaveIndex(const WorldECS& ecs)
+    {
+        EntitySaveIndex index;
+        // Reserve all authored IDs before generating names for new entities.
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            if (ecs.Has<WorldEntityId>(entity))
+            {
+                const auto& id = ecs.Get<WorldEntityId>(entity).Value;
+                index.entityIds.emplace(entity, id);
+                index.sourceNodes.try_emplace(id);
+            }
+        });
+
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            if (index.entityIds.find(entity) == index.entityIds.end())
+            {
+                std::string id = "Entity" + std::to_string(entity);
+                while (index.sourceNodes.find(id) != index.sourceNodes.end())
+                {
+                    id += '_';
+                }
+                index.entityIds.emplace(entity, std::move(id));
+            }
+        });
+        return index;
+    }
+
+    void MatchSourceEntities(WorldDocument& document, ryml::NodeRef entities, EntitySaveIndex& index)
+    {
+        // Keep the original YAML for surviving entities, including fields the editor does not own.
+        for (auto node = entities.first_child(); node.readable();)
+        {
+            auto next = node.next_sibling();
+            std::string id;
+            node["Id"] >> id;
+            const auto source = index.sourceNodes.find(id);
+            if (source != index.sourceNodes.end())
+            {
+                source->second = node;
+            }
+            else
+            {
+                document.YamlTree.remove(node.id());
+            }
+            node = next;
+        }
+    }
+
+    void ValidateMeshSources(const WorldDocument& document, const std::unordered_set<std::string>& usedMeshes)
+    {
+        for (const auto& mesh : document.Meshes)
+        {
+            if (usedMeshes.count(mesh.Id) && !std::filesystem::is_regular_file(mesh.SourcePath))
+            {
+                throw std::runtime_error("Missing mesh source for '" + mesh.Id + "': " + mesh.SourcePath.u8string());
+            }
+        }
+    }
+
+    void WriteWorldEntities(WorldDocument& document, const World& world)
+    {
+        const auto& ecs = world.GetECS();
+        auto index = BuildEntitySaveIndex(ecs);
+        auto worldNode = document.GetWorldNode();
+        WriteString(worldNode["Name"], world.GetName());
+        WriteString(worldNode["ActiveCamera"], index.entityIds.at(world.ActiveCamera));
+        auto entities = worldNode["Entities"];
+        if (!worldNode.has_child("Entities"))
+        {
+            entities |= ryml::SEQ;
+        }
+        MatchSourceEntities(document, entities, index);
+
+        std::unordered_set<std::string> usedMeshes;
+        ryml::NodeRef previous;
+        ecs.ForEachEntity([&](Entity entity)
+        {
+            const auto source = index.sourceNodes.find(index.entityIds.at(entity));
+            auto node = source != index.sourceNodes.end() ? source->second : ryml::NodeRef{};
+            if (!node.readable())
+            {
+                node = entities.append_child();
+                node |= ryml::MAP;
+            }
+            if (node.prev_sibling().id() != previous.id())
+            {
+                node.move(previous);
+            }
+            WriteWorldEntity(document, node, world, entity, index.entityIds);
+            if (ecs.Has<StaticMeshRenderComponent>(entity))
+            {
+                std::string meshId;
+                node["Components"]["StaticMeshRender"]["Mesh"] >> meshId;
+                usedMeshes.insert(std::move(meshId));
+            }
+            previous = node;
+        });
+        ValidateMeshSources(document, usedMeshes);
+    }
 }
 
 bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
@@ -2724,100 +2832,18 @@ bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
         }
 
         WorldDocument document;
-        auto worldNode = document.YamlTree.rootref();
         if (world.GetPath().empty())
         {
-            worldNode |= ryml::MAP;
-            worldNode = worldNode["World"];
-            worldNode |= ryml::MAP;
+            auto root = document.YamlTree.rootref();
+            root |= ryml::MAP;
+            root["World"] |= ryml::MAP;
         }
         else
         {
             document = ParseWorldDocument(world.GetPath());
-            worldNode = document.GetWorldNode();
         }
 
-        std::unordered_map<Entity, std::string> entityIds;
-        std::unordered_map<std::string, ryml::NodeRef> sourceNodes;
-        ecs.ForEachEntity([&](Entity entity)
-        {
-            if (ecs.Has<WorldEntityId>(entity))
-            {
-                const auto& id = ecs.Get<WorldEntityId>(entity).Value;
-                entityIds.emplace(entity, id);
-                sourceNodes.try_emplace(id);
-            }
-        });
-        ecs.ForEachEntity([&](Entity entity)
-        {
-            if (entityIds.find(entity) == entityIds.end())
-            {
-                std::string id = "Entity" + std::to_string(entity);
-                while (sourceNodes.find(id) != sourceNodes.end())
-                {
-                    id += '_';
-                }
-                entityIds.emplace(entity, std::move(id));
-            }
-        });
-
-        WriteString(worldNode["Name"], world.GetName());
-        WriteString(worldNode["ActiveCamera"], entityIds.at(world.ActiveCamera));
-        auto entities = worldNode["Entities"];
-        if (!worldNode.has_child("Entities"))
-        {
-            entities |= ryml::SEQ;
-        }
-
-        for (auto node = entities.first_child(); node.readable();)
-        {
-            auto next = node.next_sibling();
-            std::string id;
-            node["Id"] >> id;
-            const auto source = sourceNodes.find(id);
-            if (source != sourceNodes.end())
-            {
-                source->second = node;
-            }
-            else
-            {
-                document.YamlTree.remove(node.id());
-            }
-            node = next;
-        }
-        std::unordered_set<std::string> usedMeshes;
-        ryml::NodeRef previous;
-        ecs.ForEachEntity([&](Entity entity)
-        {
-            const auto source = sourceNodes.find(entityIds.at(entity));
-            auto node = source != sourceNodes.end() ? source->second : ryml::NodeRef{};
-            if (!node.readable())
-            {
-                node = entities.append_child();
-                node |= ryml::MAP;
-            }
-            if (node.prev_sibling().id() != previous.id())
-            {
-                node.move(previous);
-            }
-            WriteWorldEntity(document, node, world, entity, entityIds);
-            if (ecs.Has<StaticMeshRenderComponent>(entity))
-            {
-                std::string meshId;
-                node["Components"]["StaticMeshRender"]["Mesh"] >> meshId;
-                usedMeshes.insert(std::move(meshId));
-            }
-            previous = node;
-        });
-
-        for (const auto& mesh : document.Meshes)
-        {
-            if (usedMeshes.count(mesh.Id) && !std::filesystem::is_regular_file(mesh.SourcePath))
-            {
-                throw std::runtime_error("Missing mesh source for '" + mesh.Id + "': " + mesh.SourcePath.u8string());
-            }
-        }
-
+        WriteWorldEntities(document, world);
         WriteWorldFile(std::filesystem::absolute(path), ryml::emitrs_yaml<std::string>(document.YamlTree));
         Logger::Info("Saved world: {}", path.u8string());
         return true;
