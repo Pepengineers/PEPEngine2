@@ -37,6 +37,7 @@ public:
     void Initialize() override;
     void Uninitialize() override;
 
+    bool SaveScene();
     bool LoadScene(const std::filesystem::path& scenePath, const AppConfig& appConfig);
 
     bool LoadWorld(const std::filesystem::path& path);

@@ -40,6 +40,11 @@ const ComPtr<ID3D12CommandAllocator>& GDX12CommandList::GetCommandAllocator()
 	return _commandAllocator;
 }
 
+void GDX12CommandList::RetainResource(const ComPtr<ID3D12Resource>& resource)
+{
+	if (resource) { _retainedResources.push_back(resource); }
+}
+
 void GDX12CommandList::Reset()
 {
 	_commandAllocator->Reset();

@@ -1,5 +1,5 @@
-﻿#include "App.Base/ECS/SceneLoadTask.h"
-#include "App.Base/ECS/PreparedScene.h"
+﻿#include "App.Base/ECS/PreparedScene.h"
+#include "App.Base/ECS/SceneLoadTask.h"
 
 SceneLoadTask::SceneLoadTask(const std::filesystem::path& scenePath, AppConfig const& config,
     SceneManagerModule& sceneManagerModule, RenderModule& renderModule)

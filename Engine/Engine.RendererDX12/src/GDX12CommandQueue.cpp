@@ -1,7 +1,10 @@
 #include "Engine.RendererDX12/GDX12CommandQueue.h"
 
 #include "Engine.RendererDX12/GDX12CommandList.h"
+#include "Engine.RendererDX12/GDX12Descriptor.h"
 #include "Engine.RendererDX12/GDX12StreamlineSDK.h"
+
+#include <algorithm>
 
 GDX12CommandQueue::GDX12CommandQueue(GDX12Device* device)
     : FenceValue(0),  _device(device),  _lastDispatchedFenceValue(0)
@@ -20,6 +23,7 @@ GDX12CommandQueue::GDX12CommandQueue(GDX12Device* device)
 
 void GDX12CommandQueue::Reset()
 {
+    _retiredBuffers.clear();
     _proxyCommandQueue.Reset();
     _commandQueue.Reset();
     _fence.Reset();
@@ -126,15 +130,36 @@ void GDX12CommandQueue::Flush()
     FenceValue++;
     _commandQueue->Signal(_fence.Get(), FenceValue);
     if (_lastDispatchedFenceValue > 0) { CPUWaitForFenceValue(_lastDispatchedFenceValue); }
+    ReleaseRetiredBuffers();
+}
+
+bool GDX12CommandQueue::HasPendingCommands() const
+{
+    return _fence->GetCompletedValue() < _lastDispatchedFenceValue;
+}
+
+void GDX12CommandQueue::RetireBuffer(ComPtr<ID3D12Resource> resource, std::unique_ptr<GDX12Descriptor> srv,
+    std::unique_ptr<GDX12Descriptor> uav)
+{
+    _retiredBuffers.push_back({_lastDispatchedFenceValue, std::move(resource), std::move(srv), std::move(uav)});
+}
+
+void GDX12CommandQueue::ReleaseRetiredBuffers()
+{
+    const auto completedFence = _fence->GetCompletedValue();
+    _retiredBuffers.erase(std::remove_if(_retiredBuffers.begin(), _retiredBuffers.end(),
+        [completedFence](const RetiredBuffer& buffer) { return completedFence >= buffer.Fence; }), _retiredBuffers.end());
 }
 
 void GDX12CommandQueue::ClearCompletedLists()
 {
+    ReleaseRetiredBuffers();
     auto it = _workingCommandLists.begin();
     while (it != _workingCommandLists.end())
     {
         if (_fence->GetCompletedValue() >= (*it)->FenceValue)
         {
+            (*it)->_retainedResources.clear();
             _availableCommandLists.push_back(std::move(*it));
             it = _workingCommandLists.erase(it);
         }

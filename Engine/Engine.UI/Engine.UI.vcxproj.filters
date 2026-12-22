@@ -15,12 +15,18 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="Include\Engine.UI\UI_test.h">
+    <ClInclude Include="Include\Engine.UI\EditorUI.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Include\Engine.UI\Editor\HierarchyPanel.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\UI_test.cpp">
+    <ClCompile Include="src\EditorUI.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Editor\HierarchyPanel.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>

@@ -68,6 +68,9 @@ enum GDX12SRVHeapIndexAllocation
 
     TextureCube_StartIndex = 100000,
     TextureCube_RangeLength = 5000,
+
+    // Resized buffers are bound by descriptor handle.
+    DynamicBufferViews = TextureCube_StartIndex + TextureCube_RangeLength + 1,
 };
 
 // Might need to add DSV and RTV heap allocators later

@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "Common/GameTimer.h"
+#include <functional>
 #include "Common/Module.h"
 
 #include "Engine.RendererDX12/RenderPasses/GDX12RenderPass.h"
@@ -39,6 +40,7 @@ public:
     void Uninitialize() override;
 
     void OnResize();
+    void Flush();
 
     GDX12Material* GetMaterialByName(const std::string& name);
 
@@ -48,7 +50,8 @@ public:
     [[nodiscard]] GPUTexture* FindTextureByName(const std::string& name) const noexcept;
     GPUTexture* GetTextureByName(const std::string& name);
     //returns a pointer to a fully initialized structure that you can specify in materials
-    GPUTexture* CreateTexture(const std::string& name, const Texture* texture);
+    GPUTexture* CreateTexture(const std::string& name, const Texture* texture,
+        ETextureType semantic = ETextureType::Unknown);
 
     //Uploads Mesh geometry to GPU
     void SubmitMesh(const Mesh* mesh, MeshHandle handle);
@@ -57,6 +60,11 @@ public:
     
     //show screen while loading. does not access scene or ECS state
     void RenderLoadingScreen(float progress);
+
+    std::function<void(GDX12CommandList*, GDX12Texture*)> OnImguiRender;
+    GDX12Device* GetPrimaryDevice() { return _primaryDevice.get(); }
+    UINT GetFrameConstantsCount() const { return static_cast<UINT>(_primaryResources.FrameConstants.size()); }
+    DXGI_FORMAT GetBackBufferFormat() const;
     
     struct WorldRenderSubscriptions
     {
@@ -73,7 +81,7 @@ public:
         ListenerHandle RenderCompUpdated = 0;
     };
 
-    TransformCompGPUData& GetTransformGPUData(Entity entity);
+    TransformCompGPUData& GetTransformGPUData(const World& world, Entity entity);
 
     // this function adds listeners to new world
     void SubscribeToWorld(World& world);
@@ -127,7 +135,8 @@ private:
     void UnsubscribeFromSceneManager();
     void UnsubscribeFromAllWorlds();
 
-    GDX12Texture* CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources, const Texture* texture);
+    GDX12Texture* CreateDX12Texture(const std::string& name, GDX12DeviceResources* resources,
+        const Texture* texture, ETextureType semantic);
 
     GameTimer* _timer;
     Window* _window;
@@ -135,8 +144,9 @@ private:
     ListenerHandle _worldCreatedListener = 0;
     ListenerHandle _worldDestroyedListener = 0;
     
-    std::unordered_map<Entity, TransformCompGPUData> _transformGPUData;
+    std::unordered_map<const World*, std::unordered_map<Entity, TransformCompGPUData>> _transformGPUData;
     std::unordered_map<World*, WorldRenderSubscriptions> _worldSubscriptions;
+    std::vector<UINT> _renderCommandsToClear;
     RenderPipelineCommonData _RPcommonData;
 
     std::unique_ptr<GDX12Device> _primaryDevice;

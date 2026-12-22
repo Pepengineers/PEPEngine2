@@ -2,6 +2,7 @@
 
 #include <Engine.Core/IO/MeshImporter.h>
 #include <Engine.Core/IO/AssimpImportHelpers.h>
+#include <Engine.Core/IO/TextureLoader.h>
 
 #include <Common/Logger.h>
 
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <fstream>
 #include <sstream>
@@ -477,20 +479,62 @@ namespace
 		return Engine::Core::EMaterialType::Opaque;
 	}
 
+	std::unique_ptr<Engine::Core::Texture> LoadEmbeddedTexture(const aiTexture& texture)
+	{
+		using namespace Engine::Core;
+		if (!texture.pcData || !texture.mWidth) { return nullptr; }
+		if (texture.mHeight == 0)
+		{
+			return TextureLoader::LoadTextureMemory(reinterpret_cast<const std::uint8_t*>(texture.pcData),
+				texture.mWidth, texture.achFormatHint);
+		}
+
+		TextureDesc desc{};
+		desc.Dimension = ETextureDimension::Texture2D;
+		desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		desc.Width = texture.mWidth;
+		desc.Height = texture.mHeight;
+		std::vector<SubTexture> pixels(1);
+		auto& image = pixels.front();
+		image.Width = desc.Width;
+		image.Height = desc.Height;
+		image.RowPitch = size_t(desc.Width) * sizeof(aiTexel);
+		image.SlicePitch = image.RowPitch * desc.Height;
+		image.Data.resize(image.SlicePitch);
+		std::memcpy(image.Data.data(), texture.pcData, image.SlicePitch);
+		return std::make_unique<Texture>(desc, std::move(pixels));
+	}
+
 	void TryImportTexturePath(
+		const aiScene& scene,
 		const aiMaterial& assimpMaterial,
 		const aiTextureType textureType,
 		const std::filesystem::path& sourcePath,
+		Engine::Core::EmbeddedMeshTextures& embeddedTextures,
 		std::filesystem::path& outTexturePath)
 	{
 		aiString texturePath;
 		if (assimpMaterial.GetTexture(textureType, 0, &texturePath) == AI_SUCCESS)
 		{
-			outTexturePath = ResolveAssimpTexturePath(sourcePath, texturePath);
+			const auto [embedded, index] = scene.GetEmbeddedTextureAndIndex(texturePath.C_Str());
+			if (embedded)
+			{
+				outTexturePath = sourcePath / ("*" + std::to_string(index));
+				const auto [it, inserted] = embeddedTextures.try_emplace(outTexturePath);
+				if (inserted)
+				{
+					it->second = LoadEmbeddedTexture(*embedded);
+				}
+			}
+			else
+			{
+				outTexturePath = ResolveAssimpTexturePath(sourcePath, texturePath);
+			}
 		}
 	}
 
-	std::vector<Engine::Core::MeshMaterial> ImportMaterials(const aiScene& assimpScene, const std::filesystem::path& sourcePath)
+	std::vector<Engine::Core::MeshMaterial> ImportMaterials(const aiScene& assimpScene,
+		const std::filesystem::path& sourcePath, Engine::Core::EmbeddedMeshTextures& embeddedTextures)
 	{
 		const std::unordered_map<std::string, ObjMtlTransparencyInfo> objMtlTransparencyInfos = LoadObjMtlTransparencyInfos(sourcePath);
 		std::vector<Engine::Core::MeshMaterial> importedMaterials;
@@ -524,7 +568,8 @@ namespace
 			}
 			
 			aiColor3D diffuseColor(1.0f, 1.0f, 1.0f);
-			if (assimpMaterial->Get(AI_MATKEY_COLOR_DIFFUSE, diffuseColor) == AI_SUCCESS)
+			if (assimpMaterial->Get(AI_MATKEY_BASE_COLOR, diffuseColor) == AI_SUCCESS ||
+				assimpMaterial->Get(AI_MATKEY_COLOR_DIFFUSE, diffuseColor) == AI_SUCCESS)
 			{
 				importedMaterial.DiffuseColor = SimpleMath::Vector3(diffuseColor.r, diffuseColor.g, diffuseColor.b);
 			}
@@ -569,12 +614,20 @@ namespace
 				importedMaterial.Opacity = objMtlTransparencyInfo->Opacity;
 			}
 			
-			TryImportTexturePath(*assimpMaterial, aiTextureType_DIFFUSE, sourcePath, importedMaterial.DiffuseTexturePath);
-			TryImportTexturePath(*assimpMaterial, aiTextureType_SPECULAR, sourcePath, importedMaterial.SpecularTexturePath);
-			TryImportTexturePath(*assimpMaterial, aiTextureType_NORMALS, sourcePath, importedMaterial.NormalTexturePath);
-			TryImportTexturePath(*assimpMaterial, aiTextureType_DIFFUSE_ROUGHNESS, sourcePath, importedMaterial.RoughnessTexturePath);
-			TryImportTexturePath(*assimpMaterial, aiTextureType_EMISSIVE, sourcePath, importedMaterial.EmissiveTexturePath);
-			TryImportTexturePath(*assimpMaterial, aiTextureType_OPACITY, sourcePath, importedMaterial.OpacityTexturePath);
+			const auto importTexture = [&](aiTextureType type, std::filesystem::path& path)
+			{
+				TryImportTexturePath(assimpScene, *assimpMaterial, type, sourcePath, embeddedTextures, path);
+			};
+			importTexture(aiTextureType_BASE_COLOR, importedMaterial.DiffuseTexturePath);
+			if (importedMaterial.DiffuseTexturePath.empty())
+			{
+				importTexture(aiTextureType_DIFFUSE, importedMaterial.DiffuseTexturePath);
+			}
+			importTexture(aiTextureType_SPECULAR, importedMaterial.SpecularTexturePath);
+			importTexture(aiTextureType_NORMALS, importedMaterial.NormalTexturePath);
+			importTexture(aiTextureType_DIFFUSE_ROUGHNESS, importedMaterial.RoughnessTexturePath);
+			importTexture(aiTextureType_EMISSIVE, importedMaterial.EmissiveTexturePath);
+			importTexture(aiTextureType_OPACITY, importedMaterial.OpacityTexturePath);
 			if (importedMaterial.OpacityTexturePath.empty() && objMtlTransparencyInfo != nullptr)
 			{
 				importedMaterial.OpacityTexturePath = objMtlTransparencyInfo->OpacityTexturePath;
@@ -935,7 +988,8 @@ namespace Engine::Core
 		}
 
 		const DirectX::BoundingBox meshBounds = CalculateMeshBounds(importedSubMeshes);
-		std::vector<MeshMaterial> importedMaterials = ImportMaterials(*assimpScene, sourcePath);
+		EmbeddedMeshTextures embeddedTextures;
+		std::vector<MeshMaterial> importedMaterials = ImportMaterials(*assimpScene, sourcePath, embeddedTextures);
 		
 		if (IsMeshImportCancelled(cancellationCallback))
 		{
@@ -944,7 +998,8 @@ namespace Engine::Core
 		
 		ReportMeshProgress(progressCallback, 0.99f);
 		
-		std::unique_ptr<Mesh> mesh = std::make_unique<Mesh>(std::move(importedSubMeshes), meshBounds, std::move(importedMaterials));
+		std::unique_ptr<Mesh> mesh = std::make_unique<Mesh>(std::move(importedSubMeshes), meshBounds,
+			std::move(importedMaterials), std::move(embeddedTextures));
 		
 		ReportMeshProgress(progressCallback, 1.f);
 		return mesh;
@@ -1031,6 +1086,8 @@ namespace Engine::Core
 		importedSubMeshes.push_back(std::move(importedSubMesh));
 
 		const DirectX::BoundingBox meshBounds = CalculateMeshBounds(importedSubMeshes);
-		return std::make_unique<Mesh>(std::move(importedSubMeshes), meshBounds, ImportMaterials(*assimpScene, sourcePath));
+		EmbeddedMeshTextures embeddedTextures;
+		auto materials = ImportMaterials(*assimpScene, sourcePath, embeddedTextures);
+		return std::make_unique<Mesh>(std::move(importedSubMeshes), meshBounds, std::move(materials), std::move(embeddedTextures));
 	}
 }

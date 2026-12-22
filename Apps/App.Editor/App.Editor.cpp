@@ -1,4 +1,9 @@
 #include <App.Base/App.h>
+#include <chrono>
+#include <optional>
+
+#include "Engine.UI/EditorUI.h"
+#include "Engine.UI/Editor/HierarchyPanel.h"
 
 class EditorApp : public App
 {
@@ -9,6 +14,8 @@ public:
     ~EditorApp() override;
 
     bool Initialize() override;
+
+    LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override;
 
 protected:
     void OnResize() override;
@@ -27,10 +34,16 @@ protected:
     }
 
 private:
+    
     POINT _lastMousePos = {};
     float _cameraSpeed = 10.0f;
     float _minCameraSpeed = 0.1f;
     float _maxCameraSpeed = 10000.0f;
+
+    Engine::UI::HierarchyPanel _hierarchyPanel;
+    bool _escapeCaptured = false;
+    std::optional<bool> _saveStatus;
+    std::chrono::steady_clock::time_point _saveTime;
 };
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prevInstance, PSTR cmdLine, int showCmd)
@@ -68,6 +81,13 @@ EditorApp::EditorApp(HINSTANCE hInstance)
 
 EditorApp::~EditorApp()
 {
+    auto renderModule = GetLocator().GetModule<RenderModule>();
+    if (renderModule)
+    {
+        renderModule->OnImguiRender = nullptr;
+    }
+
+    Engine::UI::ShutdownUI();
 }
 
 bool EditorApp::Initialize()
@@ -77,7 +97,48 @@ bool EditorApp::Initialize()
         return false;
     }
 
+    auto renderModule = GetLocator().GetModule<RenderModule>();
+
+    Engine::UI::EditorUIInitDesc desc;
+    desc.BackBufferFormat = static_cast<long>(renderModule->GetBackBufferFormat());
+    desc.Device = renderModule->GetPrimaryDevice();
+    desc.FrameCount = renderModule->GetFrameConstantsCount();
+    desc.WindowHandle = GetWindow()->GetWindowHandle();
+
+    Engine::UI::Initialize(desc);
+    
+    _hierarchyPanel.LoadIcons(*renderModule);
+
+    //hook imgui into the render pass
+    renderModule->OnImguiRender = [](GDX12CommandList* cmdList, GDX12Texture* backBuffer)
+    {
+        Engine::UI::Render(cmdList, backBuffer);
+    };
+
     return true;
+}
+
+LRESULT EditorApp::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    // pass it to imgui first
+    if (Engine::UI::WndProcHandler(hwnd, msg, wParam, lParam))
+    {
+        return true;
+    }
+
+    // Escape can close a text field on key-down and release capture before key-up.
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1L << 30)))
+    {
+        _escapeCaptured = Engine::UI::WantCaptureKeyboard();
+    }
+    if (msg == WM_KEYUP && wParam == VK_ESCAPE)
+    {
+        const bool captured = _escapeCaptured || Engine::UI::WantCaptureKeyboard();
+        _escapeCaptured = false;
+        if (captured) { return 0; }
+    }
+
+    return App::MsgProc(hwnd, msg, wParam, lParam);
 }
 
 void EditorApp::OnResize()
@@ -87,11 +148,36 @@ void EditorApp::OnResize()
 
 void EditorApp::Update(const GameTimer& gameTimer)
 {
+    const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
+    _hierarchyPanel.ApplyPendingHistory(sceneManager.get());
+    _hierarchyPanel.ApplyPendingSubtreeEdit(sceneManager.get());
+    _hierarchyPanel.ApplyPendingCreate(sceneManager.get());
+    
     App::Update(gameTimer);
 }
 
 void EditorApp::Render(const GameTimer& gameTimer)
 {
+    const auto sceneManager = GetLocator().GetModule<SceneManagerModule>();
+    Engine::UI::BeginFrame();
+    const bool saveRequested = Engine::UI::BeginDockspace(sceneManager && sceneManager->GetWorldCount() > 0);
+
+    _hierarchyPanel.Draw(sceneManager.get(), saveRequested);
+    _hierarchyPanel.ReadHistoryShortcuts();
+
+    Engine::UI::EndDockspace();
+
+    if (saveRequested)
+    {
+        _saveStatus = sceneManager->SaveScene();
+        _saveTime = std::chrono::steady_clock::now();
+    }
+    if (_saveStatus)
+    {
+        const auto elapsed = std::chrono::steady_clock::now() - _saveTime;
+        Engine::UI::DrawSaveStatus(*_saveStatus, std::chrono::duration<float>(elapsed).count());
+    }
+    
     App::Render(gameTimer);
 }
 
@@ -102,7 +188,10 @@ void EditorApp::OnMouseDown(WPARAM btnState, int x, int y)
     _lastMousePos.x = x;
     _lastMousePos.y = y;
 
-    SetCapture(GetWindow()->GetWindowHandle());
+    if (!Engine::UI::WantCaptureMouse())
+    {
+        SetCapture(GetWindow()->GetWindowHandle());
+    }
 }
 
 void EditorApp::OnMouseUp(WPARAM btnState, int x, int y)
@@ -116,7 +205,9 @@ void EditorApp::OnMouseUp(WPARAM btnState, int x, int y)
 
 void EditorApp::OnMouseMove(WPARAM btnState, int x, int y)
 {
-    if ((btnState & MK_RBUTTON) != 0)
+    const bool imguiWantsMouse = Engine::UI::WantCaptureMouse();
+    
+    if ((btnState & MK_RBUTTON) != 0 && !imguiWantsMouse)
     {
         constexpr float mouseSensitivity = 0.15f;
 
@@ -156,6 +247,11 @@ void EditorApp::OnMouseMove(WPARAM btnState, int x, int y)
 
 void EditorApp::OnMouseWheelMove(WPARAM rotation)
 {
+    if (Engine::UI::WantCaptureMouse())
+    {
+        return;
+    }
+
     short wheelDelta = GET_WHEEL_DELTA_WPARAM(rotation);
 
     float speed = _cameraSpeed;
@@ -167,6 +263,11 @@ void EditorApp::OnMouseWheelMove(WPARAM rotation)
 
 void EditorApp::OnKeyboardInput(const GameTimer& gameTimer)
 {
+    if (Engine::UI::WantCaptureKeyboard())
+    {
+        return;
+    }
+    
     const float dt = gameTimer.DeltaTime();
     const float speed = _cameraSpeed;
 
@@ -186,7 +287,11 @@ void EditorApp::OnKeyboardInput(const GameTimer& gameTimer)
     bool moved = false;
 
     if (GetAsyncKeyState('W') & 0x8000) { camera.Location -= forward * speed * dt; moved = true; }
-    if (GetAsyncKeyState('S') & 0x8000) { camera.Location += forward * speed * dt; moved = true; }
+    if (!(GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState('S') & 0x8000))
+    {
+        camera.Location += forward * speed * dt;
+        moved = true;
+    }
     if (GetAsyncKeyState('A') & 0x8000) { camera.Location += right * speed * dt; moved = true; }
     if (GetAsyncKeyState('D') & 0x8000) { camera.Location -= right * speed * dt; moved = true; }
     if (GetAsyncKeyState('Q') & 0x8000) { camera.Location -= up * speed * dt * 0.5f; moved = true; }

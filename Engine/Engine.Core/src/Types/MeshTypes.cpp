@@ -27,8 +27,9 @@ namespace Engine::Core
 	Mesh::Mesh(
 		std::vector<SubMesh> subMeshes,
 		const DirectX::BoundingBox& bounds,
-		std::vector<MeshMaterial> materials)
-		: _subMeshes(std::move(subMeshes)), _materials(std::move(materials)), _bounds(bounds)
+		std::vector<MeshMaterial> materials, EmbeddedMeshTextures embeddedTextures)
+		: _subMeshes(std::move(subMeshes)), _materials(std::move(materials)),
+		  _embeddedTextures(std::move(embeddedTextures)), _bounds(bounds)
 	{
 	}
 
@@ -55,6 +56,17 @@ namespace Engine::Core
 	const std::vector<MeshMaterial>& Mesh::GetMaterials() const
 	{
 		return _materials;
+	}
+
+	const Texture* Mesh::FindEmbeddedTexture(const std::filesystem::path& path) const
+	{
+		const auto it = _embeddedTextures.find(path);
+		return it != _embeddedTextures.end() ? it->second.get() : nullptr;
+	}
+
+	bool Mesh::HasEmbeddedTexture(const std::filesystem::path& path) const
+	{
+		return _embeddedTextures.find(path) != _embeddedTextures.end();
 	}
 	
 	const SubMesh& Mesh::GetSubMesh(const size_t subMeshIndex) const

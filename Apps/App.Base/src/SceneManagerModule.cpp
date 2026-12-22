@@ -12,6 +12,7 @@
 
 #include <exception>
 #include <string>
+#include <unordered_set>
 
 SceneManagerModule::SceneManagerModule(GameTimer* timer)
     : _timer(timer)
@@ -276,6 +277,31 @@ bool SceneManagerModule::SaveWorld(World* world, const std::filesystem::path& pa
     }
 
     return world->Save(path);
+}
+
+bool SceneManagerModule::SaveScene()
+{
+    if (_worldVector.empty())
+    {
+        return false;
+    }
+
+    std::unordered_set<std::filesystem::path> paths;
+    for (const auto& world : _worldVector)
+    {
+        if (world->GetPath().empty() || !paths.emplace(world->GetPath()).second)
+        {
+            Logger::Error("Cannot save scene with an empty or duplicate world path: {}", world->GetPath().u8string());
+            return false;
+        }
+    }
+
+    bool saved = true;
+    for (const auto& world : _worldVector)
+    {
+        saved = SaveWorld(world.get(), world->GetPath()) && saved;
+    }
+    return saved;
 }
 
 World* SceneManagerModule::GetWorld(size_t index)

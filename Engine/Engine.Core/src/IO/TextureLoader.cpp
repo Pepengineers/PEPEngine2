@@ -228,11 +228,12 @@ namespace
 		return std::make_unique<Engine::Core::Texture>(generatedTexture->WithType(texture.GetType()));
 	}
 
-	/// Loads a texture from a WIC-compatible format (PNG, JPG, BMP, etc.) into a CPU Texture.
+	/// Decodes a WIC-compatible file or embedded image into a CPU Texture.
 	/// The decoded pixels are always converted to DXGI_FORMAT_R8G8B8A8_UNORM regardless
 	/// of the source pixel format. A full mip chain is generated when supported.
 	/// Returns nullptr on any failure.
-	std::unique_ptr<Engine::Core::Texture> LoadTextureFromWicFile(const std::filesystem::path& sourcePath)
+	std::unique_ptr<Engine::Core::Texture> LoadWicTexture(const std::filesystem::path& sourcePath,
+		const std::uint8_t* data = nullptr, size_t size = 0)
     {
     	using Microsoft::WRL::ComPtr;
 
@@ -251,9 +252,22 @@ namespace
 
 		// Creating a decoder.
     	ComPtr<IWICBitmapDecoder> decoder;
+		ComPtr<IWICStream> stream;
 		// WIC automatically detects the file format (PNG, JPG, BMP, etc.) and creates the appropriate decoder.
 		// WICDecodeMetadataCacheOnDemand means metadata is loaded lazily, only when needed.
-    	hr = imagingFactory->CreateDecoderFromFilename(sourcePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
+		if (data)
+		{
+			if (size > MAXDWORD) { return nullptr; }
+			hr = imagingFactory->CreateStream(stream.GetAddressOf());
+			if (FAILED(hr)) { return nullptr; }
+			hr = stream->InitializeFromMemory(const_cast<BYTE*>(data), static_cast<DWORD>(size));
+			if (FAILED(hr)) { return nullptr; }
+			hr = imagingFactory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
+		}
+		else
+		{
+			hr = imagingFactory->CreateDecoderFromFilename(sourcePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
+		}
 
     	if (FAILED(hr))
     	{
@@ -562,7 +576,7 @@ namespace Engine::Core
 		}
 		else
 		{
-			loadedTexture = LoadTextureFromWicFile(sourcePath);
+			loadedTexture = LoadWicTexture(sourcePath);
 		}
 
 		if (loadedTexture == nullptr)
@@ -581,6 +595,43 @@ namespace Engine::Core
 		}
 
 		return loadedTexture;
+	}
+
+	std::unique_ptr<Texture> TextureLoader::LoadTextureMemory(const std::uint8_t* data, size_t size,
+		const std::filesystem::path& format)
+	{
+		ScopedComInitialization com;
+		if (!com.IsUsable() || data == nullptr || size == 0)
+		{
+			return nullptr;
+		}
+
+		DirectX::TexMetadata metadata{};
+		DirectX::ScratchImage image;
+		HRESULT result;
+		if (format == L"dds")
+		{
+			result = DirectX::LoadFromDDSMemory(data, size, DirectX::DDS_FLAGS_NONE, &metadata, image);
+		}
+		else if (format == L"tga")
+		{
+			result = DirectX::LoadFromTGAMemory(data, size, DirectX::TGA_FLAGS_NONE, &metadata, image);
+		}
+		else
+		{
+			return LoadWicTexture({}, data, size);
+		}
+		if (FAILED(result))
+		{
+			return nullptr;
+		}
+
+		DirectX::ScratchImage mipChain;
+		if (TryGenerateMipMaps(metadata, image.GetImages(), image.GetImageCount(), mipChain, {}))
+		{
+			return CreateTextureFromScratchImage(mipChain.GetMetadata(), mipChain);
+		}
+		return CreateTextureFromScratchImage(metadata, image);
 	}
 
 	std::unique_ptr<Texture> TextureLoader::CreateDefaultTexture()

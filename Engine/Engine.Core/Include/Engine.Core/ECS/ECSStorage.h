@@ -1,11 +1,11 @@
 #pragma once
+#include <algorithm>
 #include <tuple>
 #include <vector>
-#include <limits>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
-#include "Engine.Core/ECS/Component.h"
+
 #include "Engine.Core/ECS/Entity.h"
 #include "Engine.Core/ECS/Event.h"
 
@@ -248,13 +248,13 @@ public:
 
     ECSStorage()
     {
-        _aliveList.push_back(false);
+        _entityVersions.push_back(0);
     }
 
     void Clear()
     {
-        _aliveList.clear();
-        _aliveList.push_back(false);
+        _entityVersions.clear();
+        _entityVersions.push_back(0);
         _freeList.clear();
         ClearPools<0>();
     }
@@ -265,12 +265,12 @@ public:
         {
             Entity reused = _freeList.back();
             _freeList.pop_back();
-            _aliveList[reused] = true;
+            _entityVersions[reused] = ++_lastEntityVersion;
             return reused;
         }
 
-        Entity created = static_cast<Entity>(_aliveList.size());
-        _aliveList.push_back(true);
+        Entity created = static_cast<Entity>(_entityVersions.size());
+        _entityVersions.push_back(++_lastEntityVersion);
         return created;
     }
 
@@ -289,23 +289,58 @@ public:
         if (!IsAlive(entity)) { return; }
 
         RemoveAllComponents<0>(entity);
-        _aliveList[entity] = false;
+        _entityVersions[entity] = 0;
         _freeList.push_back(entity);
+    }
+
+    // Restore the identity of previously destroyed entities before reattaching components.
+    bool RestoreEntitySlots(const std::vector<std::pair<Entity, std::uint64_t>>& slots)
+    {
+        for (const auto& [entity, version] : slots)
+        {
+            if (entity == InvalidEntity || entity >= _entityVersions.size() || IsAlive(entity) ||
+                version == 0 || version > _lastEntityVersion)
+            {
+                return false;
+            }
+        }
+
+        for (const auto& [entity, version] : slots)
+        {
+            _entityVersions[entity] = version;
+        }
+        _freeList.erase(std::remove_if(_freeList.begin(), _freeList.end(),
+            [this](Entity entity) { return IsAlive(entity); }), _freeList.end());
+        return true;
     }
 
     bool IsAlive(Entity entity) const
     {
-        return entity != InvalidEntity && entity < _aliveList.size() && _aliveList[entity];
+        return GetEntityVersion(entity) != 0;
+    }
+
+    std::uint64_t GetEntityVersion(Entity entity) const
+    {
+        return entity < _entityVersions.size() ? _entityVersions[entity] : 0;
     }
 
     size_t GetEntityCount() const
     {
         size_t count = 0;
-        for (size_t i = 0; i < _aliveList.size(); ++i)
+        for (size_t i = 1; i < _entityVersions.size(); ++i)
         {
-            if (_aliveList[i]) { ++count; }
+            if (_entityVersions[i]) { ++count; }
         }
         return count;
+    }
+
+    template<typename Func>
+    void ForEachEntity(Func&& func) const
+    {
+        for (size_t i = 1; i < _entityVersions.size(); ++i)
+        {
+            if (_entityVersions[i]) { func(static_cast<Entity>(i)); }
+        }
     }
 
     template<typename T, typename... Args>
@@ -432,6 +467,7 @@ private:
 
 private:
     std::tuple<ComponentPool<Components>...> _pools;
-    std::vector<uint8_t> _aliveList;
+    std::vector<std::uint64_t> _entityVersions;
+    std::uint64_t _lastEntityVersion = 0;
     std::vector<Entity> _freeList;
 };

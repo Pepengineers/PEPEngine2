@@ -17,6 +17,7 @@ public:
 	const ComPtr<ID3D12GraphicsCommandList10>& GetCommandList();
 	const ComPtr<ID3D12CommandAllocator>& GetCommandAllocator();
 	void Reset();
+	void RetainResource(const ComPtr<ID3D12Resource>& resource);
 
 	UINT64 FenceValue;
 
@@ -90,6 +91,8 @@ public:
 
 
 private:
+	friend class GDX12CommandQueue;
+	std::vector<ComPtr<ID3D12Resource>> _retainedResources;
 	ComPtr<ID3D12GraphicsCommandList10> _commandList;
 	ComPtr<ID3D12CommandAllocator> _commandAllocator;
 

@@ -3,7 +3,9 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <DirectXCollision.h>
@@ -11,6 +13,9 @@
 
 namespace Engine::Core
 {
+	class Texture;
+	using EmbeddedMeshTextures = std::unordered_map<std::filesystem::path, std::shared_ptr<const Texture>>;
+
 	struct Vertex
 	{
 		DirectX::SimpleMath::Vector3 Position = {0.0f, 0.0f, 0.0f};
@@ -70,7 +75,8 @@ namespace Engine::Core
 		Mesh(
 			std::vector<SubMesh> subMeshes,
 			const DirectX::BoundingBox& bounds,
-			std::vector<MeshMaterial> materials = {});
+			std::vector<MeshMaterial> materials = {},
+			EmbeddedMeshTextures embeddedTextures = {});
 
 		/// Returns true if the mesh has no subresources.
 		[[nodiscard]] bool IsEmpty() const;
@@ -86,6 +92,8 @@ namespace Engine::Core
 
 		/// Returns imported material metadata in the same order used by SubMesh::MaterialIndex.
 		[[nodiscard]] const std::vector<MeshMaterial>& GetMaterials() const;
+		[[nodiscard]] const Texture* FindEmbeddedTexture(const std::filesystem::path& path) const;
+		[[nodiscard]] bool HasEmbeddedTexture(const std::filesystem::path& path) const;
 
 		/// Returns the submesh at the given index.
 		[[nodiscard]] const SubMesh& GetSubMesh(const size_t subMeshIndex) const;
@@ -96,6 +104,7 @@ namespace Engine::Core
 	private:
 		std::vector<SubMesh> _subMeshes;
 		std::vector<MeshMaterial> _materials;
+		EmbeddedMeshTextures _embeddedTextures;
 		DirectX::BoundingBox _bounds = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
 	};
 }

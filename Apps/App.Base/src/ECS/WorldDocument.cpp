@@ -1,4 +1,4 @@
-#include "App.Base/ECS/WorldDocument.h"
+﻿#include "App.Base/ECS/WorldDocument.h"
 
 #include <stdexcept>
 

@@ -51,24 +51,19 @@ private:
 	friend class RenderModule;
 	friend class GDX12CommandList;
 
-	void ResizeVertexBuffer(UINT newSize);
-	void ResizeIndexBuffer(UINT newSize);
-
 	GDX12Device* _device;
 
 	//MeshHandle -> GPUMesh Map
 	std::unordered_map<std::uint32_t, std::unique_ptr<GPUMesh>> _meshCache;
 
-	std::vector<Vertex> _vertexDataCPU;
-	std::vector<uint32_t> _indexDataCPU;
 
 	ComPtr<ID3D12Resource> _vertexBuffer;
 	ComPtr<ID3D12Resource> _indexBuffer;
-	D3D12_VERTEX_BUFFER_VIEW _vertexBufferView;
-	D3D12_INDEX_BUFFER_VIEW _indexBufferView;
+	D3D12_VERTEX_BUFFER_VIEW _vertexBufferView{};
+	D3D12_INDEX_BUFFER_VIEW _indexBufferView{};
 
-	UINT _totalVertices;
-	UINT _totalIndices;
+	UINT _totalVertices = 0;
+	UINT _totalIndices = 0;
 
 	static constexpr size_t VERTEX_SIZE = sizeof(Vertex);
 	static constexpr size_t INDEX_SIZE = sizeof(std::uint32_t);

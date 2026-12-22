@@ -4,6 +4,7 @@
 
 
 class GDX12CommandList;
+class GDX12Descriptor;
 
 class GDX12CommandQueue
 {
@@ -29,6 +30,9 @@ public:
 
 	//Waits for execution of all active lists
 	void Flush();
+	bool HasPendingCommands() const;
+	void RetireBuffer(ComPtr<ID3D12Resource> resource, std::unique_ptr<GDX12Descriptor> srv,
+		std::unique_ptr<GDX12Descriptor> uav);
 
 	// Do I even need this?
 	UINT64 FenceValue;
@@ -37,6 +41,15 @@ private:
 	// We can probably make it work in a separate thread
 	//Imported PEPEngine::Utils::LockThreadQueue in case it helps
 	void ClearCompletedLists();
+	void ReleaseRetiredBuffers();
+	struct RetiredBuffer
+	{
+		UINT64 Fence;
+		ComPtr<ID3D12Resource> Resource;
+		std::unique_ptr<GDX12Descriptor> Srv;
+		std::unique_ptr<GDX12Descriptor> Uav;
+	};
+	std::vector<RetiredBuffer> _retiredBuffers;
 
 	ComPtr<ID3D12CommandQueue> _commandQueue;
 	ComPtr<ID3D12CommandQueue> _proxyCommandQueue;
