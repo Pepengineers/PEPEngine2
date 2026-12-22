@@ -133,28 +133,10 @@ public:
 	// It requires GPUCullingPass to be executed beforehand
 	void Execute(GDX12CommandList* cmdList) override
 	{
-		auto& currentFrameConstants = _resources->FrameConstants[_resources->CurrFrameConstantsIndex];
-		auto& currentCameraVisBuffers = currentFrameConstants->CameraVisibilityCommands[_commonData->ActiveCameraCBufferIndex];
 		GDX12Texture* depthStencil = OUT_DepthStencil->GetTexture();
 
 		cmdList->BeginPixEvent("Opaque Render Pass", Colors::ForestGreen);
-		cmdList->SetViewport(OUT_Accumulation->GetViewport());
-		cmdList->SetScissorRect(OUT_Accumulation->GetScissorRect());
-		cmdList->SetGraphicsRootSignature(_opaqueRS.get());
-		cmdList->SetPipelineState(_opaquePSO.Get());
-		cmdList->SetGraphicsRootConstantBufferView(1, currentFrameConstants->MainCB->GetElementAddress(0));
-		cmdList->SetGraphicsRootConstantBufferView(2, currentFrameConstants->CameraCB->
-			GetElementAddress(_commonData->ActiveCameraCBufferIndex));
-		cmdList->SetGeometryBuffer(_resources->GeometryBuffer.get());
-		cmdList->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		cmdList->SetDescriptorHeaps({ _resources->SRV_UAV_Heap.get() });
-		cmdList->SetGraphicsSRV(0, currentFrameConstants->MaterialCache->GetSRV()->GPUHandle);
-		cmdList->SetGraphicsSRV(1, currentFrameConstants->TransformCache->GetSRV()->GPUHandle);
-		cmdList->SetGraphicsSRV(2, currentFrameConstants->InstanceCache->GetSRV()->GPUHandle);
-		cmdList->SetGraphicsSRV(3, _resources->SRV_UAV_Heap->GetGPUHandle(Texture2D_StartIndex));
-		cmdList->ResourceBarrier({ 
-			currentCameraVisBuffers.VisibleOpaqueCommandsCache->GetResource().GetIndirectArgsBarrier(),
-			currentCameraVisBuffers.OpaqueDrawCounter->GetResource().GetIndirectArgsBarrier(),
+		cmdList->ResourceBarrier({
 			OUT_Accumulation->GetResource()->GetRenderTargetBarrier(),
 			OUT_VelocityBuffer->GetResource()->GetRenderTargetBarrier(),
 			depthStencil->GetResource()->GetDepthWriteBarrier() });
@@ -162,9 +144,33 @@ public:
 		cmdList->ClearDepthStencilView(depthStencil);
 		cmdList->ClearRenderTargetView(OUT_Accumulation.get());
 		cmdList->ClearRenderTargetView(OUT_VelocityBuffer.get());
-		cmdList->ExecuteIndirect(_opaqueCS.Get(), _resources->IndirectCommandsCache->GetElementCount(),
-			currentCameraVisBuffers.VisibleOpaqueCommandsCache->GetResource().D3DResource.Get(), 0,
-			currentCameraVisBuffers.OpaqueDrawCounter->GetResource().D3DResource.Get(), 0);
+
+		const UINT drawCount = _resources->IndirectCommandsCache->GetElementCount();
+		const UINT cameraIndex = _commonData->ActiveCameraCBufferIndex;
+		if (drawCount && cameraIndex != UINT(-1))
+		{
+			auto& frame = _resources->FrameConstants[_resources->CurrFrameConstantsIndex];
+			auto& visibility = frame->CameraVisibilityCommands[cameraIndex];
+			cmdList->SetViewport(OUT_Accumulation->GetViewport());
+			cmdList->SetScissorRect(OUT_Accumulation->GetScissorRect());
+			cmdList->SetGraphicsRootSignature(_opaqueRS.get());
+			cmdList->SetPipelineState(_opaquePSO.Get());
+			cmdList->SetGraphicsRootConstantBufferView(1, frame->MainCB->GetElementAddress(0));
+			cmdList->SetGraphicsRootConstantBufferView(2, frame->CameraCB->GetElementAddress(cameraIndex));
+			cmdList->SetGeometryBuffer(_resources->GeometryBuffer.get());
+			cmdList->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			cmdList->SetDescriptorHeaps({ _resources->SRV_UAV_Heap.get() });
+			cmdList->SetGraphicsSRV(0, frame->MaterialCache->GetSRV()->GPUHandle);
+			cmdList->SetGraphicsSRV(1, frame->TransformCache->GetSRV()->GPUHandle);
+			cmdList->SetGraphicsSRV(2, frame->InstanceCache->GetSRV()->GPUHandle);
+			cmdList->SetGraphicsSRV(3, _resources->SRV_UAV_Heap->GetGPUHandle(Texture2D_StartIndex));
+			cmdList->ResourceBarrier({
+				visibility.VisibleOpaqueCommandsCache->GetResource().GetIndirectArgsBarrier(),
+				visibility.OpaqueDrawCounter->GetResource().GetIndirectArgsBarrier() });
+			cmdList->ExecuteIndirect(_opaqueCS.Get(), drawCount,
+				visibility.VisibleOpaqueCommandsCache->GetResource().D3DResource.Get(), 0,
+				visibility.OpaqueDrawCounter->GetResource().D3DResource.Get(), 0);
+		}
 		cmdList->EndPixEvent();
 	}
 

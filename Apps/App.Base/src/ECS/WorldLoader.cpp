@@ -2785,6 +2785,7 @@ bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
             }
             node = next;
         }
+        std::unordered_set<std::string> usedMeshes;
         ryml::NodeRef previous;
         ecs.ForEachEntity([&](Entity entity)
         {
@@ -2800,8 +2801,22 @@ bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
                 node.move(previous);
             }
             WriteWorldEntity(document, node, world, entity, entityIds);
+            if (ecs.Has<StaticMeshRenderComponent>(entity))
+            {
+                std::string meshId;
+                node["Components"]["StaticMeshRender"]["Mesh"] >> meshId;
+                usedMeshes.insert(std::move(meshId));
+            }
             previous = node;
         });
+
+        for (const auto& mesh : document.Meshes)
+        {
+            if (usedMeshes.count(mesh.Id) && !std::filesystem::is_regular_file(mesh.SourcePath))
+            {
+                throw std::runtime_error("Missing mesh source for '" + mesh.Id + "': " + mesh.SourcePath.u8string());
+            }
+        }
 
         WriteWorldFile(std::filesystem::absolute(path), ryml::emitrs_yaml<std::string>(document.YamlTree));
         Logger::Info("Saved world: {}", path.string());

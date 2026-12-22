@@ -808,7 +808,7 @@ namespace Engine::UI
                 worldFlags |= ImGuiTreeNodeFlags_Selected;
             }
 
-            const std::string worldName = world->GetPath().stem().string();
+            const std::string worldName = world->GetPath().stem().u8string();
             if (searching)
             {
                 ImGui::SetNextItemOpen(true, ImGuiCond_Always);

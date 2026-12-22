@@ -41,6 +41,7 @@ private:
     float _maxCameraSpeed = 10000.0f;
 
     Engine::UI::HierarchyPanel _hierarchyPanel;
+    bool _escapeCaptured = false;
     std::optional<bool> _saveStatus;
     std::chrono::steady_clock::time_point _saveTime;
 };
@@ -124,7 +125,19 @@ LRESULT EditorApp::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
         return true;
     }
-    
+
+    // Escape can close a text field on key-down and release capture before key-up.
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1L << 30)))
+    {
+        _escapeCaptured = Engine::UI::WantCaptureKeyboard();
+    }
+    if (msg == WM_KEYUP && wParam == VK_ESCAPE)
+    {
+        const bool captured = _escapeCaptured || Engine::UI::WantCaptureKeyboard();
+        _escapeCaptured = false;
+        if (captured) { return 0; }
+    }
+
     return App::MsgProc(hwnd, msg, wParam, lParam);
 }
 

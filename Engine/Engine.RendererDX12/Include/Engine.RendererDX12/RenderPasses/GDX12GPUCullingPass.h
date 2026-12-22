@@ -46,6 +46,12 @@ public:
 	// automatically uses IN_OUT_CameraVisibilityBuffers from cameraCBIndex
 	void Execute(GDX12CommandList* cmdList) override
 	{
+		const UINT drawCount = _resources->IndirectCommandsCache->GetElementCount();
+		if (!drawCount || _commonData->ActiveCameraCBufferIndex == UINT(-1))
+		{
+			return;
+		}
+
 		auto& currentFrameConstants = _resources->FrameConstants[_resources->CurrFrameConstantsIndex];
 		auto& currentCameraVisBuffers = currentFrameConstants->CameraVisibilityCommands[_commonData->ActiveCameraCBufferIndex];
 
@@ -74,7 +80,7 @@ public:
 		cmdList->SetComputeUAV(1, currentCameraVisBuffers.OpaqueDrawCounter->GetUAV()->GPUHandle);
 		cmdList->SetComputeUAV(2, currentCameraVisBuffers.VisibleTransparentCommandsCache->GetUAV()->GPUHandle);
 		cmdList->SetComputeUAV(3, currentCameraVisBuffers.TransparentDrawCounter->GetUAV()->GPUHandle);
-		cmdList->Dispatch((_resources->IndirectCommandsCache->GetElementCount() + 63) / 64, 1, 1);
+		cmdList->Dispatch((drawCount + 63) / 64, 1, 1);
 
 		cmdList->ResourceBarrier({
 			currentCameraVisBuffers.VisibleOpaqueCommandsCache->GetResource().GetUAVBarrier(),
