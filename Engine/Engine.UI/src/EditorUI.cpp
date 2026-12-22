@@ -235,7 +235,7 @@ namespace Engine::UI
 
     bool WantCaptureKeyboard()
     {
-        return ImGui::GetIO().WantCaptureKeyboard;
+        return ImGui::GetCurrentContext() && (ImGui::GetIO().WantCaptureKeyboard || ImGui::GetIO().WantTextInput);
     }
 
     std::uint64_t LoadEditorTexture(RenderModule& renderer, const char* path)

@@ -2819,12 +2819,12 @@ bool WorldLoader::SaveToFile(World& world, const std::filesystem::path& path)
         }
 
         WriteWorldFile(std::filesystem::absolute(path), ryml::emitrs_yaml<std::string>(document.YamlTree));
-        Logger::Info("Saved world: {}", path.string());
+        Logger::Info("Saved world: {}", path.u8string());
         return true;
     }
     catch (const std::exception& exception)
     {
-        Logger::Error("Failed to save world '{}': {}", path.string(), exception.what());
+        Logger::Error("Failed to save world '{}': {}", path.u8string(), exception.what());
         return false;
     }
 }
