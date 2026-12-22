@@ -51,6 +51,7 @@ Debug/
 Release/
 
 Build/
+/Reports/
 Saved/
 
 !External/**/Debug/
@@ -61,7 +62,6 @@ External/**/Debug/**
 External/**/Release/**
 !External/**/Release/**/*.lib
 
-Engine/Engine.RendererDX12/Shaders/PDBs/
 .idea/
 *.DotSettings.user
 

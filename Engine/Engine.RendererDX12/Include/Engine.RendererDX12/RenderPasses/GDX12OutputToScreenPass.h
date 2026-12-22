@@ -1,48 +1,19 @@
 #pragma once
-
 #include "Engine.RendererDX12/RenderPasses/GDX12RenderPass.h"
 
+// Tone maps linear HDR into the SDR backbuffer. Its sRGB RTV handles display encoding.
 class GDX12OutputToScreenPass : public GDX12RenderPass
 {
 public:
-	GDX12OutputToScreenPass() : IN_Texture(nullptr), IN_BackBuffer(nullptr)
-	{  
-		_flags = RENDER_PASS_FLAG_NONE; 
-		_numInputs = 2;
-		_numOutputs = 0;
-	}
+	static constexpr const char* InColorTexture = "InColorTexture";
+	static constexpr const char* InBackBuffer = "InBackBuffer";
+	static constexpr const char* OutPresentedBackBuffer = "OutPresentedBackBuffer";
 
-	// Input 0 - InputTexture
-	// Input 1 - BackBuffer
-	void Initialize() override
-	{
-		IN_Texture = _inputs[0];
-		IN_BackBuffer = _inputs[1];
-	}
-
-	void Execute(GDX12CommandList* cmdList) override
-	{
-		GDX12Texture* inputTexture = IN_Texture->GetTexture();
-		GDX12Texture* backBuffer = IN_BackBuffer->GetTexture();
-
-		cmdList->BeginPixEvent("Copy To Screen Pass", Colors::Aqua);
-		cmdList->ResourceBarrier({ inputTexture->GetResource()->GetCopySourceBarrier() });
-		cmdList->ResourceBarrier({ backBuffer->GetResource()->GetCopyDestBarrier() });
-		cmdList->CopyResource(backBuffer->GetResource()->D3DResource.Get(),
-			inputTexture->GetResource()->D3DResource.Get());
-		cmdList->ResourceBarrier({ backBuffer->GetResource()->GetPresentBarrier() });
-		cmdList->EndPixEvent();
-	}
-
-	void ClearDenendencies() override
-	{
-		GDX12RenderPass::ClearDenendencies();
-
-		IN_Texture = nullptr;
-		IN_BackBuffer = nullptr;
-	}
+	void Describe(PassDescription& s) const override;
+	void Initialize(PassInitContext& context) override;
+	void Execute(PassExecutionContext& context) override;
 
 private:
-	IRenderPassLink* IN_Texture;
-	IRenderPassLink* IN_BackBuffer;
+	std::unique_ptr<GDX12RootSignature> _rootSignature;
+	ComPtr<ID3D12PipelineState> _pipeline;
 };

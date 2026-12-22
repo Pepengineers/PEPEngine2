@@ -3,28 +3,17 @@
 #include "Engine.RendererDX12/D3DHelpers.h"
 
 #include "Engine.RendererDX12/GDX12UploadBuffer.h"
-#include "Engine.RendererDX12/GDX12AppendBuffer.h"
 #include "Engine.RendererDX12/GDX12ConstantStructures.h"
+#include "Engine.RendererDX12/ClusteredLightingGrid.h"
 
 class GDX12Device;
-
-// Used for collecting & using GPU culling results
-// This structured is used by any object that uses culling(cameras, shadowmaps)
-struct GDX12VisibilityBuffers
-{
-    std::unique_ptr<GDX12UploadBuffer<GDX12IndirectDrawArgs>> VisibleOpaqueCommandsCache;
-    std::unique_ptr<GDX12UploadBuffer<UINT>> OpaqueDrawCounter;
-    std::unique_ptr<GDX12UploadBuffer<GDX12IndirectDrawArgs>> VisibleTransparentCommandsCache;
-    std::unique_ptr<GDX12UploadBuffer<UINT>> TransparentDrawCounter;
-};
 
 class GDX12FrameConstants
 {
 public:
     GDX12FrameConstants(GDX12Device* device);
+    void UploadLightingClusters(const ClusteredLightingGrid& grid);
     ~GDX12FrameConstants();
-
-    bool IsInUseByGPU(UINT64 currentFence);
 
     //Always updating
     std::unique_ptr<GDX12UploadBuffer<GDX12MainConstants>> MainCB;
@@ -33,12 +22,12 @@ public:
     std::unique_ptr<GDX12UploadBuffer<GDX12TransformConstants>> TransformCache;
     std::unique_ptr<GDX12UploadBuffer<GDX12MaterialConstants>> MaterialCache;
     std::unique_ptr<GDX12UploadBuffer<GDX12InstanceData>> InstanceCache;
-    std::unique_ptr<GDX12UploadBuffer<GDX12LightConstants>> LightCB;
     std::unique_ptr<GDX12UploadBuffer<GDX12CameraConstants>> CameraCB;
-    std::vector<GDX12VisibilityBuffers> CameraVisibilityCommands;
 
-    UINT64 FenceValue;
-    
-private:
-    GDX12Device* _device;
+    GDX12LightGridConstants ClusteredLightingConstants = {};
+    std::unique_ptr<GDX12UploadBuffer<ShadowView>> ShadowViews;
+    // Per-frame shadow-cache update flags, one UINT per light in LightsCache.
+    std::unique_ptr<GDX12UploadBuffer<UINT>> ShadowCacheUpdateFlags;
+    std::unique_ptr<GDX12UploadBuffer<GDX12LightConstants>> LightsCache;
+    std::unique_ptr<GDX12UploadBuffer<UINT>> ClusterLightMaskBuffer;
 };

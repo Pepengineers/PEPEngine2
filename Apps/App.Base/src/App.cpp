@@ -191,6 +191,7 @@ LRESULT App::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             bAppPaused = true;
             Timer.Stop();
+            if (auto renderModule = Locator.GetModule<RenderModule>()) { renderModule->ResetMetricsInterval(); }
         }
         else
         {
@@ -199,24 +200,29 @@ LRESULT App::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_DPICHANGED:
+        {
+            const auto* rect = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(hwnd, nullptr, rect->left, rect->top,
+                rect->right - rect->left, rect->bottom - rect->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+
     // WM_SIZE is sent when the user resizes the window.
     case WM_SIZE:
         {
-            // Save the new client area dimensions.
             if (_window == nullptr)
             {
                 return 0;
             }
-
-            auto newWindowWidth = LOWORD(lParam);
-            auto newWindowHeight = HIWORD(lParam);
-            _window->SetWindowSize(newWindowWidth, newWindowHeight);
 
             if (wParam == SIZE_MINIMIZED)
             {
                 bAppPaused = true;
                 bMinimized = true;
                 bMaximized = false;
+                if (auto renderModule = Locator.GetModule<RenderModule>()) { renderModule->ResetMetricsInterval(); }
             }
             else if (wParam == SIZE_MAXIMIZED)
             {
@@ -337,6 +343,10 @@ LRESULT App::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == VK_ESCAPE)
         {
             PostQuitMessage(0);
+        }
+        else if (wParam == VK_F8)
+        {
+            if (auto renderModule = Locator.GetModule<RenderModule>()) { renderModule->DumpFrameGraphDebugReport(); }
         }
         return 0;
     }

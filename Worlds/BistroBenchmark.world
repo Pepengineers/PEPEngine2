@@ -24,6 +24,11 @@ World:
         SubmitToRenderer: true
         ImportMaterials: true
 
+      - Id: BistroExteriorMesh
+        Asset: "e663ea84-8e21-4fa5-8be0-68346c23cf7b"
+        SubmitToRenderer: true
+        ImportMaterials: true
+
   Entities:
     - Id: BistroInterior
       Components:
@@ -37,6 +42,19 @@ World:
 
         StaticMeshRender:
           Mesh: BistroInteriorMesh
+
+    - Id: BistroExterior
+      Components:
+        Name:
+          Value: BistroExterior
+
+        Transform:
+          Location: [0.0, 0.0, 0.0]
+          Rotation: [0.0, 0.0, 0.0]
+          Scale: [1.0, 1.0, 1.0]
+
+        StaticMeshRender:
+          Mesh: BistroExteriorMesh
 
     - Id: MarkerSpline
       Components:
@@ -134,7 +152,7 @@ World:
 
         Transform:
           Location: [769.0, 200.0, -914.0]
-          Rotation: [0.0, 180.0, 0.0]
+          Rotation: [0.0, -47.696, 0.0]
           Scale: [1.0, 1.0, 1.0]
 
         Camera:
