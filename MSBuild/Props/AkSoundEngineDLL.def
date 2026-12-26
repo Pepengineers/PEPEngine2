@@ -1,0 +1,30 @@
+LIBRARY AkSoundEngineDLL.dll
+EXPORTS
+	?IsInitialized@MemoryMgr@AK@@YA_NXZ
+	?Term@MemoryMgr@AK@@YAXXZ
+	?Init@MemoryMgr@AK@@YA?AW4AKRESULT@@PEAUAkMemSettings@@@Z
+	?GetDefaultSettings@MemoryMgr@AK@@YAXAEAUAkMemSettings@@@Z
+	?Create@StreamMgr@AK@@YAPEAVIAkStreamMgr@2@AEBUAkStreamMgrSettings@@@Z
+	?GetDefaultSettings@StreamMgr@AK@@YAXAEAUAkStreamMgrSettings@@@Z
+	?IsInitialized@SoundEngine@AK@@YA_NXZ
+	?Init@SoundEngine@AK@@YA?AW4AKRESULT@@PEAUAkInitSettings@@PEAUAkPlatformInitSettings@@@Z
+	?GetDefaultInitSettings@SoundEngine@AK@@YAXAEAUAkInitSettings@@@Z
+	?GetDefaultPlatformInitSettings@SoundEngine@AK@@YAXAEAUAkPlatformInitSettings@@@Z
+	?Term@SoundEngine@AK@@YAXXZ
+	?RenderAudio@SoundEngine@AK@@YA?AW4AKRESULT@@_N@Z
+	?PostEvent@SoundEngine@AK@@YAIPEBD_KIP6AXW4AkCallbackType@@PEAUAkEventCallbackInfo@@PEAX4@Z4IPEAUAkExternalSourceInfo@@I@Z
+	?CancelEventCallbackCookie@SoundEngine@AK@@YAXPEAX@Z
+	?StopAll@SoundEngine@AK@@YAX_K@Z
+	?ExecuteActionOnPlayingID@SoundEngine@AK@@YAXW4AkActionOnEventType@@IHW4AkCurveInterpolation@@@Z
+	?RegisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_K@Z
+	?RegisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEBD@Z
+	?UnregisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_K@Z
+	?UnregisterAllGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@XZ
+	?SetPosition@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEBUAkWorldTransform@@W4AkSetPositionFlags@@@Z
+	?LoadBankMemoryCopy@SoundEngine@AK@@YA?AW4AKRESULT@@PEBXIAEAI@Z
+	?UnloadBank@SoundEngine@AK@@YA?AW4AKRESULT@@IPEBXI@Z
+	?SetGameObjectOutputBusVolume@SoundEngine@AK@@YA?AW4AKRESULT@@_K0M@Z
+	?SetDefaultListeners@SoundEngine@AK@@YA?AW4AKRESULT@@PEB_KI@Z
+	?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDM_KHW4AkCurveInterpolation@@_N@Z
+	?SetSwitch@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0_K@Z
+	?m_pStreamMgr@IAkStreamMgr@AK@@1PEAV12@EA DATA

@@ -59,6 +59,11 @@ AppConfig AppConfigLoader::LoadAppConfig(const std::filesystem::path& path, cons
     }
     config.StartScene = AppYaml::ResolveAssetReference(appNode, "StartSceneAsset", "StartScene", path, catalog);
 
+    if (appNode.has_child("Resources"))
+    {
+        config.Banks = AppYaml::ReadSoundBanks(appNode["Resources"], path, catalog);
+    }
+
     if (AppYaml::HasChild(appNode, "SystemsBanlist"))
     {
         ryml::NodeRef banlistNode = appNode["SystemsBanlist"];

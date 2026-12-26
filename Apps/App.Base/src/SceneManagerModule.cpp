@@ -2,6 +2,7 @@
 
 #include "App.Base/ECS/AppConfigLoader.h"
 
+#include "App.Base/Systems/BillboardSystem.h"
 #include "App.Base/Systems/CircleMovementSystem.h"
 #include "App.Base/Systems/MovementSystem.h"
 #include "App.Base/Systems/GPUDataUpdateSystem.h"
@@ -200,6 +201,12 @@ bool SceneManagerModule::AddSystemByName(
     if (systemConfig.Name == "LookAtTargetSystem")
     {
         AddSystem<LookAtTargetSystem>(world, priority);
+        return true;
+    }
+
+    if (systemConfig.Name == "BillboardSystem")
+    {
+        AddSystem<BillboardSystem>(world, priority);
         return true;
     }
 

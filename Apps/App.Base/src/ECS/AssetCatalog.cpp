@@ -185,6 +185,12 @@ const AssetCatalog& AssetCatalog::Project()
     return catalog;
 }
 
+std::filesystem::path AssetCatalog::DeclaredPath(const std::string& uuid, const std::filesystem::path& owner) const
+{
+    const auto it = _paths.find(NormalizeUuid(uuid, owner));
+    return it == _paths.end() ? std::filesystem::path{} : it->second;
+}
+
 std::filesystem::path AssetCatalog::Find(const std::string& uuid, const std::filesystem::path& owner) const
 {
     const auto it = _paths.find(NormalizeUuid(uuid, owner));

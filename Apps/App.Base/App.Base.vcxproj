@@ -20,9 +20,15 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Include\App.Base\App.h" />
+    <ClInclude Include="Include\App.Base\Modules\AudioModule.h" />
+    <ClInclude Include="Include\App.Base\ECS\Components\AudioComponent.h" />
+    <ClInclude Include="Include\App.Base\ECS\Components\Audio2DComponent.h" />
+    <ClInclude Include="Include\App.Base\ECS\Components\Audio3DComponent.h" />
+    <ClInclude Include="Include\App.Base\ECS\SoundBankResource.h" />
     <ClInclude Include="Include\App.Base\ECS\AppConfig.h" />
     <ClInclude Include="Include\App.Base\ECS\AppConfigLoader.h" />
     <ClInclude Include="Include\App.Base\ECS\AssetCatalog.h" />
+    <ClInclude Include="Include\App.Base\ECS\Components\BillboardComponent.h" />
     <ClInclude Include="Include\App.Base\ECS\Components\CameraComponent.h" />
     <ClInclude Include="Include\App.Base\ECS\Components\CircleMovementComponent.h" />
     <ClInclude Include="Include\App.Base\ECS\Components\LookAtTargetComponent.h" />
@@ -45,6 +51,7 @@
     <ClInclude Include="Include\App.Base\Modules\SceneManagerModule.h" />
     <ClInclude Include="Include\App.Base\SceneTraversal.h" />
     <ClInclude Include="Include\App.Base\Systems\CircleMovementSystem.h" />
+    <ClInclude Include="Include\App.Base\Systems\BillboardSystem.h" />
     <ClInclude Include="Include\App.Base\Systems\GPUDataUpdateSystem.h" />
     <ClInclude Include="Include\App.Base\Systems\LookAtTargetSystem.h" />
     <ClInclude Include="Include\App.Base\Systems\MovementSystem.h" />
@@ -53,9 +60,13 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\App.cpp" />
+    <ClCompile Include="src\AudioModule.cpp">
+      <PreprocessorDefinitions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AKSOUNDENGINE_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="src\ECS\AppConfigLoader.cpp" />
     <ClCompile Include="src\ECS\AssetCatalog.cpp" />
     <ClCompile Include="src\ECS\SceneLoadTask.cpp"/>
+    <ClCompile Include="src\ECS\SoundBankResource.cpp" />
     <ClCompile Include="src\ECS\WorldDocument.cpp"/>
     <ClCompile Include="src\RenderModule.cpp" />
     <ClCompile Include="src\SceneManagerModule.cpp" />

@@ -3,6 +3,7 @@
 #include <ryml.hpp>
 
 #include "AppConfig.h"
+#include "App.Base/ECS/SoundBankResource.h"
 
 class AssetCatalog;
 
@@ -36,6 +37,7 @@ struct WorldDocument
     WorldConfig Config;
     std::vector<WorldMeshResource> Meshes;
     std::vector<WorldTextureResource> Textures;
+    SoundBanks Banks;
     
     [[nodiscard]] ryml::NodeRef GetWorldNode()
     {

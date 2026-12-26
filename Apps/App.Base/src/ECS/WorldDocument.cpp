@@ -89,6 +89,8 @@ WorldDocument ParseWorldDocument(const std::filesystem::path& path, const AssetC
     {
         ryml::NodeRef resourcesNode = worldNode["Resources"];
         
+        document.Banks = AppYaml::ReadSoundBanks(resourcesNode, document.SourcePath, catalog);
+
         if (resourcesNode.has_child("Textures"))
         {
             for (ryml::NodeRef textureNode : resourcesNode["Textures"].children())

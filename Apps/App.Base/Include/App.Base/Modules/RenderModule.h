@@ -53,7 +53,9 @@ public:
     //Uploads Mesh geometry to GPU
     void SubmitMesh(const Mesh* mesh, MeshHandle handle);
 
-    void SetActiveCamera(CameraComponent* camera);
+    void SetActiveCamera(World& world, Entity entity);
+    World* GetCameraWorld() const { return _cameraWorld; }
+    Entity GetCameraEntity() const { return _cameraEntity; }
     
     //show screen while loading. does not access scene or ECS state
     void RenderLoadingScreen(float progress);
@@ -117,6 +119,8 @@ protected:
     bool ShouldRender() override;
 
 private:
+    World* _cameraWorld = nullptr;
+    Entity _cameraEntity = InvalidEntity;
     void BuildBackBuffer();
     void ShareFences();
     void ConfigureRenderPipeline();

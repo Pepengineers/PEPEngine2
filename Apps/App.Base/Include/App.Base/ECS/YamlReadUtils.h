@@ -6,8 +6,14 @@
 #include <filesystem>
 #include <string>
 
+#include "App.Base/ECS/SoundBankResource.h"
+
+class AssetCatalog;
+
 namespace AppYaml
 {
+    SoundBanks ReadSoundBanks(ryml::NodeRef resources, const std::filesystem::path& owner, const AssetCatalog* catalog);
+
     ryml::Tree LoadFile(const std::filesystem::path& path);
 
     inline bool HasChild(const ryml::NodeRef& node, const char* name)

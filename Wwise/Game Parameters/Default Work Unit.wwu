@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WwiseDocument Type="WorkUnit" ID="{497006CA-BA2B-4885-B604-C28C90863B26}" SchemaVersion="133">
+	<GameParameters>
+		<WorkUnit Name="Default Work Unit" ID="{497006CA-BA2B-4885-B604-C28C90863B26}" PersistMode="Standalone">
+			<ChildrenList>
+				<GameParameter Name="PEPE_Distance" ID="{2154B0F5-7AFA-4F72-AD9D-703B10769F04}">
+					<PropertyList>
+						<Property Name="InitialValue" Type="Real64" Value="0"/>
+						<Property Name="Max" Type="Real64" Value="1"/>
+					</PropertyList>
+				</GameParameter>
+				<GameParameter Name="PEPE_PitchCents" ID="{0F7B24ED-B493-4B79-84D0-C9C2BDE885D0}">
+					<PropertyList>
+						<Property Name="InitialValue" Type="Real64" Value="0"/>
+						<Property Name="Max" Type="Real64" Value="1200"/>
+						<Property Name="Min" Type="Real64" Value="-1200"/>
+					</PropertyList>
+				</GameParameter>
+			</ChildrenList>
+		</WorkUnit>
+	</GameParameters>
+</WwiseDocument>

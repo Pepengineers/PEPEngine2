@@ -1,6 +1,7 @@
 // AppBase.cpp
 
 #include <App.Base/App.h>
+#include "App.Base/Modules/AudioModule.h"
 #include <WindowsX.h>
 #include "App.Base/ECS/AppConfigLoader.h"
 #include "Common/Logger.h"
@@ -72,6 +73,7 @@ App::~App()
 {
     // Stop the loader before destroying the modules it uses.
     _sceneLoadTask.reset();
+    Locator.UnregisterModule<AudioModule>();
     Locator.UnregisterModule<SceneManagerModule>();
     Locator.UnregisterModule<RenderModule>();
     // Streamline must outlive all module resources.
@@ -104,6 +106,7 @@ int App::Run()
         }
         else if (!TickSceneLoad())
         {
+            Locator.GetModule<AudioModule>()->Update();
             const float progress = _sceneLoadTask->GetProgress();
             const std::string status = _sceneLoadTask->GetStatus();
 
@@ -170,6 +173,11 @@ bool App::Initialize()
         return false;
     }
 
+    return StartScene();
+}
+
+bool App::StartScene()
+{
     Logger::Info("Starting asynchronous start-scene loading");
     SetWindowText(_window->GetWindowHandle(), (_window->GetWindowTitle() + L" - Loading...").c_str());
 
@@ -334,6 +342,10 @@ LRESULT App::MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_KEYUP:
+        if (!_sceneLoadTask)
+        {
+            OnKeyUp(wParam);
+        }
         if (wParam == VK_ESCAPE)
         {
             PostQuitMessage(0);
@@ -403,6 +415,7 @@ bool App::AddModules()
 {
     Locator.RegisterModule(std::make_shared<RenderModule>(_window.get(), &Timer));
     Locator.RegisterModule(std::make_shared<SceneManagerModule>(&Timer));
+    Locator.RegisterModule(std::make_shared<AudioModule>(_AppConfig.Banks));
     return BenchmarkEngine::AddModules();
 }
 
@@ -413,6 +426,7 @@ void App::Update(const GameTimer& gameTimer)
     // as the initialization order (that is used by the locator)
     Locator.GetModule<RenderModule>()->Update();
     Locator.GetModule<SceneManagerModule>()->Update();
+    Locator.GetModule<AudioModule>()->Update();
 }
 
 bool App::TickSceneLoad()

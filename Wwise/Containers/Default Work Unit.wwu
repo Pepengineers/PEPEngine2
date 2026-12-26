@@ -1,0 +1,731 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WwiseDocument Type="WorkUnit" ID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}" SchemaVersion="133">
+	<Containers>
+		<WorkUnit Name="Default Work Unit" ID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}" PersistMode="Standalone">
+			<ChildrenList>
+				<Sound Name="Global" ID="{A3FCE623-B7BC-4248-B91C-D1CB3F1DBA28}" ShortID="720366998">
+					<PropertyList>
+						<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+					</PropertyList>
+					<ReferenceList>
+						<Reference Name="Conversion">
+							<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+						</Reference>
+						<Reference Name="OutputBus">
+							<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+						</Reference>
+					</ReferenceList>
+					<ChildrenList>
+						<AudioFileSource Name="Global" ID="{33DDA4C4-0680-456F-AC4D-748F8F47D5F8}">
+							<Language>SFX</Language>
+							<AudioFile>Global.wav</AudioFile>
+							<MediaIDList>
+								<MediaID ID="510521386"/>
+							</MediaIDList>
+						</AudioFileSource>
+					</ChildrenList>
+					<ActiveSourceList>
+						<ActiveSource Name="Global" ID="{33DDA4C4-0680-456F-AC4D-748F8F47D5F8}" Platform="Linked"/>
+					</ActiveSourceList>
+				</Sound>
+				<SwitchContainer Name="Waves" ID="{2D25D54A-0477-4B40-9038-EDD59F2A8CD9}" ShortID="75564282">
+					<ReferenceList>
+						<Reference Name="Conversion">
+							<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+						</Reference>
+						<Reference Name="DefaultSwitchOrState">
+							<ObjectRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+						<Reference Name="OutputBus">
+							<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+						</Reference>
+						<Reference Name="SwitchGroupOrStateGroup">
+							<ObjectRef Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+					</ReferenceList>
+					<ChildrenList>
+						<Sound Name="Once" ID="{69DD2C90-1A37-46CB-84E9-D3B0774FFEB9}" ShortID="567965894">
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<AudioFileSource Name="Waves" ID="{02338867-944F-4385-BBCE-3B4E8928FB85}">
+									<Language>SFX</Language>
+									<AudioFile>Waves.wav</AudioFile>
+									<MediaIDList>
+										<MediaID ID="85557539"/>
+									</MediaIDList>
+								</AudioFileSource>
+							</ChildrenList>
+							<ActiveSourceList>
+								<ActiveSource Name="Waves" ID="{02338867-944F-4385-BBCE-3B4E8928FB85}" Platform="Linked"/>
+							</ActiveSourceList>
+						</Sound>
+						<Sound Name="Repeated" ID="{F1C96E41-12A1-407A-B970-2CE7E1148153}" ShortID="218337211">
+							<PropertyList>
+								<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+							</PropertyList>
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<AudioFileSource Name="Waves" ID="{A141A8C7-E2B5-4E93-B1D8-4655EC700307}">
+									<Language>SFX</Language>
+									<AudioFile>Waves.wav</AudioFile>
+									<MediaIDList>
+										<MediaID ID="134904785"/>
+									</MediaIDList>
+								</AudioFileSource>
+							</ChildrenList>
+							<ActiveSourceList>
+								<ActiveSource Name="Waves" ID="{A141A8C7-E2B5-4E93-B1D8-4655EC700307}" Platform="Linked"/>
+							</ActiveSourceList>
+						</Sound>
+					</ChildrenList>
+					<GroupingInfo>
+						<GroupingBehaviorList>
+							<GroupingBehavior>
+								<ItemRef Name="Repeated" ID="{F1C96E41-12A1-407A-B970-2CE7E1148153}"/>
+							</GroupingBehavior>
+							<GroupingBehavior>
+								<ItemRef Name="Once" ID="{69DD2C90-1A37-46CB-84E9-D3B0774FFEB9}"/>
+							</GroupingBehavior>
+						</GroupingBehaviorList>
+						<GroupingList>
+							<Grouping>
+								<SwitchRef Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+								<ItemList>
+									<ItemRef Name="Repeated" ID="{F1C96E41-12A1-407A-B970-2CE7E1148153}"/>
+								</ItemList>
+							</Grouping>
+							<Grouping>
+								<SwitchRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+								<ItemList>
+									<ItemRef Name="Once" ID="{69DD2C90-1A37-46CB-84E9-D3B0774FFEB9}"/>
+								</ItemList>
+							</Grouping>
+						</GroupingList>
+					</GroupingInfo>
+				</SwitchContainer>
+				<SwitchContainer Name="Stream" ID="{9A067917-51C0-43D3-A915-B1181053123F}" ShortID="764573013">
+					<ReferenceList>
+						<Reference Name="Conversion">
+							<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+						</Reference>
+						<Reference Name="DefaultSwitchOrState">
+							<ObjectRef Name="Spatial" ID="{A0EA4334-B0CF-493F-8660-5CE492F8C378}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+						<Reference Name="OutputBus">
+							<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+						</Reference>
+						<Reference Name="SwitchGroupOrStateGroup">
+							<ObjectRef Name="PEPE_Position" ID="{FF230BE3-7EED-4C3B-9BBC-55F309AA2BFC}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+					</ReferenceList>
+					<ChildrenList>
+						<SwitchContainer Name="Directional" ID="{D8365DA0-5A5A-4FA5-B19F-2830F4E8EC28}" ShortID="481776337">
+							<PropertyList>
+								<Property Name="3DSpatialization" Type="int16" Value="1"/>
+								<Property Name="OverridePositioning" Type="bool" Value="True"/>
+							</PropertyList>
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="DefaultSwitchOrState">
+									<ObjectRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+								<Reference Name="SwitchGroupOrStateGroup">
+									<ObjectRef Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<Sound Name="Once" ID="{81705352-E337-417C-8C42-D5DD3634EAD7}" ShortID="381577596">
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Stream" ID="{9BF977F4-13A6-464C-A7EF-688E74C2305D}">
+											<Language>SFX</Language>
+											<AudioFile>Stream.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="353880382"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Stream" ID="{9BF977F4-13A6-464C-A7EF-688E74C2305D}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+								<Sound Name="Repeated" ID="{B8A03A47-6D5E-4C1A-9C1D-44E70FD97A3B}" ShortID="400119318">
+									<PropertyList>
+										<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+									</PropertyList>
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Stream" ID="{E2C559D2-79A1-4298-AF2A-01A6DED05995}">
+											<Language>SFX</Language>
+											<AudioFile>Stream.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="801642602"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Stream" ID="{E2C559D2-79A1-4298-AF2A-01A6DED05995}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+							</ChildrenList>
+							<GroupingInfo>
+								<GroupingBehaviorList>
+									<GroupingBehavior>
+										<ItemRef Name="Repeated" ID="{B8A03A47-6D5E-4C1A-9C1D-44E70FD97A3B}"/>
+									</GroupingBehavior>
+									<GroupingBehavior>
+										<ItemRef Name="Once" ID="{81705352-E337-417C-8C42-D5DD3634EAD7}"/>
+									</GroupingBehavior>
+								</GroupingBehaviorList>
+								<GroupingList>
+									<Grouping>
+										<SwitchRef Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+										<ItemList>
+											<ItemRef Name="Repeated" ID="{B8A03A47-6D5E-4C1A-9C1D-44E70FD97A3B}"/>
+										</ItemList>
+									</Grouping>
+									<Grouping>
+										<SwitchRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+										<ItemList>
+											<ItemRef Name="Once" ID="{81705352-E337-417C-8C42-D5DD3634EAD7}"/>
+										</ItemList>
+									</Grouping>
+								</GroupingList>
+							</GroupingInfo>
+						</SwitchContainer>
+						<SwitchContainer Name="Centered" ID="{84EBA50D-7E5E-4228-9843-261D3FF1DBE5}" ShortID="939108718">
+							<PropertyList>
+								<Property Name="ListenerRelativeRouting" Type="bool" Value="True"/>
+								<Property Name="OverridePositioning" Type="bool" Value="True"/>
+							</PropertyList>
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="DefaultSwitchOrState">
+									<ObjectRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+								<Reference Name="SwitchGroupOrStateGroup">
+									<ObjectRef Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<Sound Name="Once" ID="{44AAF3FF-95C5-474B-993F-98CFA33BD618}" ShortID="833147385">
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Stream" ID="{BF7E1654-BCBD-4F2F-8944-EF4442663B44}">
+											<Language>SFX</Language>
+											<AudioFile>Stream.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="353880382"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Stream" ID="{BF7E1654-BCBD-4F2F-8944-EF4442663B44}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+								<Sound Name="Repeated" ID="{1E434911-4036-45D0-A826-5500AD27A1F9}" ShortID="26852467">
+									<PropertyList>
+										<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+									</PropertyList>
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Stream" ID="{D4176608-6804-4A9C-A090-FFBCCC055F8E}">
+											<Language>SFX</Language>
+											<AudioFile>Stream.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="801642602"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Stream" ID="{D4176608-6804-4A9C-A090-FFBCCC055F8E}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+							</ChildrenList>
+							<GroupingInfo>
+								<GroupingBehaviorList>
+									<GroupingBehavior>
+										<ItemRef Name="Repeated" ID="{1E434911-4036-45D0-A826-5500AD27A1F9}"/>
+									</GroupingBehavior>
+									<GroupingBehavior>
+										<ItemRef Name="Once" ID="{44AAF3FF-95C5-474B-993F-98CFA33BD618}"/>
+									</GroupingBehavior>
+								</GroupingBehaviorList>
+								<GroupingList>
+									<Grouping>
+										<SwitchRef Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+										<ItemList>
+											<ItemRef Name="Repeated" ID="{1E434911-4036-45D0-A826-5500AD27A1F9}"/>
+										</ItemList>
+									</Grouping>
+									<Grouping>
+										<SwitchRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+										<ItemList>
+											<ItemRef Name="Once" ID="{44AAF3FF-95C5-474B-993F-98CFA33BD618}"/>
+										</ItemList>
+									</Grouping>
+								</GroupingList>
+							</GroupingInfo>
+						</SwitchContainer>
+					</ChildrenList>
+					<ObjectLists>
+						<ObjectList Name="RTPC">
+							<RTPC Name="" ID="{771B4B6E-0B21-4AF5-8062-E0DFB5CFB800}" ShortID="378389120">
+								<PropertyList>
+									<Property Name="PropertyName" Type="string" Value="Volume"/>
+								</PropertyList>
+								<ReferenceList>
+									<Reference Name="ControlInput">
+										<ObjectRef Name="PEPE_Distance" ID="{2154B0F5-7AFA-4F72-AD9D-703B10769F04}" WorkUnitID="{497006CA-BA2B-4885-B604-C28C90863B26}"/>
+									</Reference>
+									<Reference Name="Curve">
+										<Custom>
+											<Curve Name="" ID="{E204AAAD-4E30-412D-A41B-A6BB0578F74A}">
+												<PropertyList>
+													<Property Name="Flags" Type="int32" Value="3"/>
+												</PropertyList>
+												<PointList>
+													<Point>
+														<XPos>0</XPos>
+														<YPos>0</YPos>
+														<Flags>5</Flags>
+													</Point>
+													<Point>
+														<XPos>0.5</XPos>
+														<YPos>-12</YPos>
+														<Flags>0</Flags>
+													</Point>
+													<Point>
+														<XPos>1</XPos>
+														<YPos>-96</YPos>
+														<Flags>37</Flags>
+													</Point>
+												</PointList>
+											</Curve>
+										</Custom>
+									</Reference>
+								</ReferenceList>
+							</RTPC>
+							<RTPC Name="" ID="{72177629-BFCF-4848-95FE-C35AFAD65DE2}" ShortID="380512390">
+								<PropertyList>
+									<Property Name="PropertyName" Type="string" Value="Pitch"/>
+								</PropertyList>
+								<ReferenceList>
+									<Reference Name="ControlInput">
+										<ObjectRef Name="PEPE_PitchCents" ID="{0F7B24ED-B493-4B79-84D0-C9C2BDE885D0}" WorkUnitID="{497006CA-BA2B-4885-B604-C28C90863B26}"/>
+									</Reference>
+									<Reference Name="Curve">
+										<Custom>
+											<Curve Name="" ID="{3B1A1B66-4011-420D-BE8D-8C7D596F167F}">
+												<PropertyList>
+													<Property Name="Flags" Type="int32" Value="3"/>
+												</PropertyList>
+												<PointList>
+													<Point>
+														<XPos>-1200</XPos>
+														<YPos>-1200</YPos>
+														<Flags>5</Flags>
+													</Point>
+													<Point>
+														<XPos>0</XPos>
+														<YPos>0</YPos>
+														<Flags>0</Flags>
+													</Point>
+													<Point>
+														<XPos>1200</XPos>
+														<YPos>1200</YPos>
+														<Flags>37</Flags>
+													</Point>
+												</PointList>
+											</Curve>
+										</Custom>
+									</Reference>
+								</ReferenceList>
+							</RTPC>
+						</ObjectList>
+					</ObjectLists>
+					<GroupingInfo>
+						<GroupingBehaviorList>
+							<GroupingBehavior>
+								<ItemRef Name="Centered" ID="{84EBA50D-7E5E-4228-9843-261D3FF1DBE5}"/>
+							</GroupingBehavior>
+							<GroupingBehavior>
+								<ItemRef Name="Directional" ID="{D8365DA0-5A5A-4FA5-B19F-2830F4E8EC28}"/>
+							</GroupingBehavior>
+						</GroupingBehaviorList>
+						<GroupingList>
+							<Grouping>
+								<SwitchRef Name="Spatial" ID="{A0EA4334-B0CF-493F-8660-5CE492F8C378}"/>
+								<ItemList>
+									<ItemRef Name="Directional" ID="{D8365DA0-5A5A-4FA5-B19F-2830F4E8EC28}"/>
+								</ItemList>
+							</Grouping>
+							<Grouping>
+								<SwitchRef Name="DistanceOnly" ID="{EFE8BCEC-9680-4161-B422-6F6E78735682}"/>
+								<ItemList>
+									<ItemRef Name="Centered" ID="{84EBA50D-7E5E-4228-9843-261D3FF1DBE5}"/>
+								</ItemList>
+							</Grouping>
+						</GroupingList>
+					</GroupingInfo>
+				</SwitchContainer>
+				<SwitchContainer Name="Fire" ID="{AAD1828D-0117-4359-883E-7DC8C4E90100}" ShortID="856746740">
+					<ReferenceList>
+						<Reference Name="Conversion">
+							<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+						</Reference>
+						<Reference Name="DefaultSwitchOrState">
+							<ObjectRef Name="Spatial" ID="{A0EA4334-B0CF-493F-8660-5CE492F8C378}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+						<Reference Name="OutputBus">
+							<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+						</Reference>
+						<Reference Name="SwitchGroupOrStateGroup">
+							<ObjectRef Name="PEPE_Position" ID="{FF230BE3-7EED-4C3B-9BBC-55F309AA2BFC}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+						</Reference>
+					</ReferenceList>
+					<ChildrenList>
+						<SwitchContainer Name="Directional" ID="{1E5E8C8E-D248-4775-9A6A-0738BE962303}" ShortID="368891601">
+							<PropertyList>
+								<Property Name="3DSpatialization" Type="int16" Value="1"/>
+								<Property Name="OverridePositioning" Type="bool" Value="True"/>
+							</PropertyList>
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="DefaultSwitchOrState">
+									<ObjectRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+								<Reference Name="SwitchGroupOrStateGroup">
+									<ObjectRef Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<Sound Name="Once" ID="{4F63827B-D45D-47A3-9205-25196EB59D93}" ShortID="600547058">
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Fire" ID="{DD1AEC54-5431-4E91-BA19-D1403CC6E937}">
+											<Language>SFX</Language>
+											<AudioFile>Fire.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="844967549"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Fire" ID="{DD1AEC54-5431-4E91-BA19-D1403CC6E937}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+								<Sound Name="Repeated" ID="{D5D52FB8-3960-4404-8639-3E2B0F1375FB}" ShortID="645583169">
+									<PropertyList>
+										<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+									</PropertyList>
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Fire" ID="{39617BA3-7F30-49EE-B1AA-6592BD091CD5}">
+											<Language>SFX</Language>
+											<AudioFile>Fire.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="216234064"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Fire" ID="{39617BA3-7F30-49EE-B1AA-6592BD091CD5}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+							</ChildrenList>
+							<GroupingInfo>
+								<GroupingBehaviorList>
+									<GroupingBehavior>
+										<ItemRef Name="Once" ID="{4F63827B-D45D-47A3-9205-25196EB59D93}"/>
+									</GroupingBehavior>
+									<GroupingBehavior>
+										<ItemRef Name="Repeated" ID="{D5D52FB8-3960-4404-8639-3E2B0F1375FB}"/>
+									</GroupingBehavior>
+								</GroupingBehaviorList>
+								<GroupingList>
+									<Grouping>
+										<SwitchRef Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+										<ItemList>
+											<ItemRef Name="Repeated" ID="{D5D52FB8-3960-4404-8639-3E2B0F1375FB}"/>
+										</ItemList>
+									</Grouping>
+									<Grouping>
+										<SwitchRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+										<ItemList>
+											<ItemRef Name="Once" ID="{4F63827B-D45D-47A3-9205-25196EB59D93}"/>
+										</ItemList>
+									</Grouping>
+								</GroupingList>
+							</GroupingInfo>
+						</SwitchContainer>
+						<SwitchContainer Name="Centered" ID="{BD90951F-1A40-4497-B8D5-0BAB61D9AB58}" ShortID="30142826">
+							<PropertyList>
+								<Property Name="ListenerRelativeRouting" Type="bool" Value="True"/>
+								<Property Name="OverridePositioning" Type="bool" Value="True"/>
+							</PropertyList>
+							<ReferenceList>
+								<Reference Name="Conversion">
+									<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+								</Reference>
+								<Reference Name="DefaultSwitchOrState">
+									<ObjectRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+								<Reference Name="OutputBus">
+									<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+								</Reference>
+								<Reference Name="SwitchGroupOrStateGroup">
+									<ObjectRef Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}" WorkUnitID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}"/>
+								</Reference>
+							</ReferenceList>
+							<ChildrenList>
+								<Sound Name="Once" ID="{0C7A208D-5D15-4D88-89E8-61ED572FE2DA}" ShortID="607172975">
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Fire" ID="{4D93792A-4EB2-4193-B9B1-8DC3AC51F181}">
+											<Language>SFX</Language>
+											<AudioFile>Fire.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="844967549"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Fire" ID="{4D93792A-4EB2-4193-B9B1-8DC3AC51F181}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+								<Sound Name="Repeated" ID="{BA0E8016-8EF3-4DCD-8E11-B9E8B934ED2C}" ShortID="819226724">
+									<PropertyList>
+										<Property Name="IsLoopingEnabled" Type="bool" Value="True"/>
+									</PropertyList>
+									<ReferenceList>
+										<Reference Name="Conversion">
+											<ObjectRef Name="Default Conversion Settings" ID="{6D1B890C-9826-4384-BF07-C15223E9FB56}" WorkUnitID="{882F77CA-30F6-4B1D-B7E3-295DCB718E69}"/>
+										</Reference>
+										<Reference Name="OutputBus">
+											<ObjectRef Name="Main Audio Bus" ID="{1514A4D8-1DA6-412A-A17E-75CA0C2149F3}" WorkUnitID="{22AAFF88-E8DD-49EA-A2D7-B301D4D05BA7}"/>
+										</Reference>
+									</ReferenceList>
+									<ChildrenList>
+										<AudioFileSource Name="Fire" ID="{1BB07E1E-2F65-4710-B249-1103D009C44F}">
+											<Language>SFX</Language>
+											<AudioFile>Fire.wav</AudioFile>
+											<MediaIDList>
+												<MediaID ID="216234064"/>
+											</MediaIDList>
+										</AudioFileSource>
+									</ChildrenList>
+									<ActiveSourceList>
+										<ActiveSource Name="Fire" ID="{1BB07E1E-2F65-4710-B249-1103D009C44F}" Platform="Linked"/>
+									</ActiveSourceList>
+								</Sound>
+							</ChildrenList>
+							<GroupingInfo>
+								<GroupingBehaviorList>
+									<GroupingBehavior>
+										<ItemRef Name="Repeated" ID="{BA0E8016-8EF3-4DCD-8E11-B9E8B934ED2C}"/>
+									</GroupingBehavior>
+									<GroupingBehavior>
+										<ItemRef Name="Once" ID="{0C7A208D-5D15-4D88-89E8-61ED572FE2DA}"/>
+									</GroupingBehavior>
+								</GroupingBehaviorList>
+								<GroupingList>
+									<Grouping>
+										<SwitchRef Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+										<ItemList>
+											<ItemRef Name="Repeated" ID="{BA0E8016-8EF3-4DCD-8E11-B9E8B934ED2C}"/>
+										</ItemList>
+									</Grouping>
+									<Grouping>
+										<SwitchRef Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+										<ItemList>
+											<ItemRef Name="Once" ID="{0C7A208D-5D15-4D88-89E8-61ED572FE2DA}"/>
+										</ItemList>
+									</Grouping>
+								</GroupingList>
+							</GroupingInfo>
+						</SwitchContainer>
+					</ChildrenList>
+					<ObjectLists>
+						<ObjectList Name="RTPC">
+							<RTPC Name="" ID="{683AE6F1-F279-480B-9149-D07A70FBA070}" ShortID="378389121">
+								<PropertyList>
+									<Property Name="PropertyName" Type="string" Value="Volume"/>
+								</PropertyList>
+								<ReferenceList>
+									<Reference Name="ControlInput">
+										<ObjectRef Name="PEPE_Distance" ID="{2154B0F5-7AFA-4F72-AD9D-703B10769F04}" WorkUnitID="{497006CA-BA2B-4885-B604-C28C90863B26}"/>
+									</Reference>
+									<Reference Name="Curve">
+										<Custom>
+											<Curve Name="" ID="{5C5703EA-FB3C-4F9E-91D8-77E6722315D8}">
+												<PropertyList>
+													<Property Name="Flags" Type="int32" Value="3"/>
+												</PropertyList>
+												<PointList>
+													<Point>
+														<XPos>0</XPos>
+														<YPos>0</YPos>
+														<Flags>5</Flags>
+													</Point>
+													<Point>
+														<XPos>0.5</XPos>
+														<YPos>-12</YPos>
+														<Flags>0</Flags>
+													</Point>
+													<Point>
+														<XPos>1</XPos>
+														<YPos>-96</YPos>
+														<Flags>37</Flags>
+													</Point>
+												</PointList>
+											</Curve>
+										</Custom>
+									</Reference>
+								</ReferenceList>
+							</RTPC>
+							<RTPC Name="" ID="{6A83EE18-4B22-483B-ACA3-F534C65CA9D5}" ShortID="380512391">
+								<PropertyList>
+									<Property Name="PropertyName" Type="string" Value="Pitch"/>
+								</PropertyList>
+								<ReferenceList>
+									<Reference Name="ControlInput">
+										<ObjectRef Name="PEPE_PitchCents" ID="{0F7B24ED-B493-4B79-84D0-C9C2BDE885D0}" WorkUnitID="{497006CA-BA2B-4885-B604-C28C90863B26}"/>
+									</Reference>
+									<Reference Name="Curve">
+										<Custom>
+											<Curve Name="" ID="{E47B592B-8C3D-467F-AB36-8D19D8CE4ABC}">
+												<PropertyList>
+													<Property Name="Flags" Type="int32" Value="3"/>
+												</PropertyList>
+												<PointList>
+													<Point>
+														<XPos>-1200</XPos>
+														<YPos>-1200</YPos>
+														<Flags>5</Flags>
+													</Point>
+													<Point>
+														<XPos>0</XPos>
+														<YPos>0</YPos>
+														<Flags>0</Flags>
+													</Point>
+													<Point>
+														<XPos>1200</XPos>
+														<YPos>1200</YPos>
+														<Flags>37</Flags>
+													</Point>
+												</PointList>
+											</Curve>
+										</Custom>
+									</Reference>
+								</ReferenceList>
+							</RTPC>
+						</ObjectList>
+					</ObjectLists>
+					<GroupingInfo>
+						<GroupingBehaviorList>
+							<GroupingBehavior>
+								<ItemRef Name="Centered" ID="{BD90951F-1A40-4497-B8D5-0BAB61D9AB58}"/>
+							</GroupingBehavior>
+							<GroupingBehavior>
+								<ItemRef Name="Directional" ID="{1E5E8C8E-D248-4775-9A6A-0738BE962303}"/>
+							</GroupingBehavior>
+						</GroupingBehaviorList>
+						<GroupingList>
+							<Grouping>
+								<SwitchRef Name="Spatial" ID="{A0EA4334-B0CF-493F-8660-5CE492F8C378}"/>
+								<ItemList>
+									<ItemRef Name="Directional" ID="{1E5E8C8E-D248-4775-9A6A-0738BE962303}"/>
+								</ItemList>
+							</Grouping>
+							<Grouping>
+								<SwitchRef Name="DistanceOnly" ID="{EFE8BCEC-9680-4161-B422-6F6E78735682}"/>
+								<ItemList>
+									<ItemRef Name="Centered" ID="{BD90951F-1A40-4497-B8D5-0BAB61D9AB58}"/>
+								</ItemList>
+							</Grouping>
+						</GroupingList>
+					</GroupingInfo>
+				</SwitchContainer>
+			</ChildrenList>
+		</WorkUnit>
+	</Containers>
+</WwiseDocument>

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WwiseDocument Type="WorkUnit" ID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}" SchemaVersion="133">
+	<Switches>
+		<WorkUnit Name="Default Work Unit" ID="{86416994-C5CF-4D27-AE53-262FB3F4AC99}" PersistMode="Standalone">
+			<ChildrenList>
+				<SwitchGroup Name="PEPE_Position" ID="{FF230BE3-7EED-4C3B-9BBC-55F309AA2BFC}">
+					<ChildrenList>
+						<Switch Name="Spatial" ID="{A0EA4334-B0CF-493F-8660-5CE492F8C378}"/>
+						<Switch Name="DistanceOnly" ID="{EFE8BCEC-9680-4161-B422-6F6E78735682}"/>
+					</ChildrenList>
+				</SwitchGroup>
+				<SwitchGroup Name="PEPE_Playback" ID="{3E2F17EF-C60D-4997-A9AC-E4D78787FE4D}">
+					<ChildrenList>
+						<Switch Name="OneShot" ID="{576BA3ED-DBF9-495E-A16C-BBA50CAD9918}"/>
+						<Switch Name="Loop" ID="{2A471776-751E-4E87-9D89-03F8FE67F878}"/>
+					</ChildrenList>
+				</SwitchGroup>
+			</ChildrenList>
+		</WorkUnit>
+	</Switches>
+</WwiseDocument>
