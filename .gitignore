@@ -66,3 +66,14 @@ Engine/Engine.RendererDX12/Shaders/PDBs/
 *.DotSettings.user
 
 *.pdb
+
+# Wwise
+/Wwise/**/.backup*
+/Wwise/**/.cache*
+/Wwise/**/*.akd
+/Wwise/**/*.prof
+/Wwise/**/*.validationcache
+/Wwise/**/*.wsettings
+/Wwise/**/AkWwiseProjectData.asset
+/Wwise/**/IncrementalSoundBankData.xml
+/Wwise/GeneratedSoundBanks/

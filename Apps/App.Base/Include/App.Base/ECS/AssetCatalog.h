@@ -14,6 +14,7 @@ public:
 
     // returns an empty path for a valid uuid whose asset is missing.
     std::filesystem::path Find(const std::string& uuid, const std::filesystem::path& owner) const;
+    std::filesystem::path DeclaredPath(const std::string& uuid, const std::filesystem::path& owner) const;
 
 private:
     std::unordered_map<std::string, std::filesystem::path> _paths;

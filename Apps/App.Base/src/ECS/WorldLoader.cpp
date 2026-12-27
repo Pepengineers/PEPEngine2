@@ -6,6 +6,7 @@
 
 #include "App.Base/ECS/World.h"
 #include "App.Base/ECS/WorldLoadContext.h"
+#include "App.Base/ECS/YamlReadUtils.h"
 #include "App.Base/Modules/RenderModule.h"
 #include "Common/Logger.h"
 #include "Engine.Core/AssetManager.h"
@@ -13,6 +14,8 @@
 #include "Engine.Core/Types/TextureTypes.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -803,7 +806,7 @@ namespace
         
         world.ActiveCamera = camera;
         auto renderModule = BenchmarkEngine::GetLocator().GetModule<RenderModule>();
-        renderModule->SetActiveCamera(&cameraComponent);
+        renderModule->SetActiveCamera(world, world.ActiveCamera);
     }
 
     /// Loads a set of obj files as one scene.
@@ -893,6 +896,7 @@ static bool LoadYamlWorld(World& world, const std::filesystem::path& path)
         ryml::NodeRef worldNode = document.GetWorldNode();
         
         WorldLoadContext context;
+        world.Banks = std::move(document.Banks);
         context.World = &world;
         context.Render = renderModule.get();
         context.AssetManager = &assetManager;
@@ -940,7 +944,7 @@ static bool LoadYamlWorld(World& world, const std::filesystem::path& path)
                 return false;
             }
 
-            renderModule->SetActiveCamera(&ecs.Get<CameraComponent>(world.ActiveCamera));
+            renderModule->SetActiveCamera(world, world.ActiveCamera);
         }
         else
         {
@@ -1114,6 +1118,7 @@ bool WorldLoader::Committer::Tick(std::chrono::milliseconds budget)
                 _impl->CurrentWorld->SetName(desc.Name);
                 
                 _impl->CurrentContext = std::make_unique<WorldLoadContext>();
+                _impl->CurrentWorld->Banks = std::move(preparedWorld.Document.Banks);
                 _impl->CurrentContext->World = _impl->CurrentWorld.get();
                 _impl->CurrentContext->Render = _impl->RenderModule;
                 _impl->CurrentContext->AssetManager = &assets;
@@ -1446,6 +1451,16 @@ std::unique_ptr<PreparedScene> WorldLoader::PrepareScene(const std::filesystem::
         PreparedWorld preparedWorld;
         preparedWorld.Config = worldConfig;
         preparedWorld.Document = ParseWorldDocument(worldConfig.Path);
+        // Only disk I/O runs on the worker. Wwise activation stays on the main thread.
+        for (auto& [id, bank] : preparedWorld.Document.Banks)
+        {
+            throwIfCancelled();
+            if (!bank.Path.empty() && std::filesystem::is_regular_file(bank.Path))
+            {
+                reportWorldProgress(0.05f, "Reading sound bank " + id);
+                bank.PreparedData = ReadSoundBank(bank.Path);
+            }
+        }
         
         std::vector<WorldTextureResource> texturesToPrepare = preparedWorld.Document.Textures;
         
@@ -2040,6 +2055,138 @@ static bool ParseStaticMeshRender(
 }
 
 
+#pragma region AudioComponents
+
+// operator>> can abort on conversion errors with the bundled rapidyaml build.
+// Validate the entire scalar before committing any component to the pool.
+static bool ReadAudioFlag(ryml::NodeRef node, const std::string& id, const char* field, bool& bValue)
+{
+    if (!AppYaml::HasChild(node, field))
+    {
+        return true;
+    }
+
+    const auto value = AppYaml::ReadString(node, field);
+    if (value == "true" || value == "True" || value == "TRUE" || value == "1")
+    {
+        bValue = true;
+        return true;
+    }
+    if (value == "false" || value == "False" || value == "FALSE" || value == "0")
+    {
+        bValue = false;
+        return true;
+    }
+
+    Logger::Error("Entity '{}' requires a boolean {} (got '{}')", id, field, value);
+    return false;
+}
+
+static bool ParseAudioComponents(World& world, WorldECS::EntityHandle& entity,
+    ryml::NodeRef components, const std::string& id)
+{
+    const bool bAudio2D = components.has_child("Audio2D");
+    const bool bAudio3D = components.has_child("Audio3D");
+    if (!bAudio2D && !bAudio3D)
+    {
+        return true;
+    }
+    if (bAudio2D && bAudio3D)
+    {
+        Logger::Error("Entity '{}' must have only one audio component", id);
+        return false;
+    }
+    if (bAudio3D && !entity.HasComponent<TransformComponent>())
+    {
+        Logger::Error("Entity '{}' Audio3D requires TransformComponent", id);
+        return false;
+    }
+
+    auto node = bAudio3D ? components["Audio3D"] : components["Audio2D"];
+    AudioComponent audio = {};
+    audio.Bank = AppYaml::ReadString(node, "Bank");
+    audio.Event = AppYaml::ReadString(node, "Event");
+    if (!world.Banks.count(audio.Bank) || audio.Event.empty())
+    {
+        Logger::Error("Entity '{}' requires a declared SoundBank '{}' and nonempty Event '{}'", id, audio.Bank, audio.Event);
+        return false;
+    }
+    if (!ReadAudioFlag(node, id, "AutoPlay", audio.bAutoPlay) || !ReadAudioFlag(node, id, "Loop", audio.bLoop))
+    {
+        return false;
+    }
+
+    auto readFloat = [&](const char* field, float& valueOut)
+    {
+        if (!AppYaml::HasChild(node, field))
+        {
+            return true;
+        }
+        const auto value = AppYaml::ReadString(node, field);
+        const auto* end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, valueOut);
+        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(valueOut))
+        {
+            Logger::Error("Entity '{}' requires a finite {} (got '{}')", id, field, value);
+            return false;
+        }
+        return true;
+    };
+    if (!readFloat("Volume", audio.Volume))
+    {
+        return false;
+    }
+    if (audio.Volume < 0.0f || audio.Volume > 1.0f)
+    {
+        Logger::Error("Entity '{}' requires Volume between 0 and 1 (got {})", id, audio.Volume);
+        return false;
+    }
+
+    if (bAudio2D)
+    {
+        entity.AddComponent<Audio2DComponent>(Audio2DComponent{std::move(audio)});
+        return true;
+    }
+
+    Audio3DComponent spatial = {std::move(audio)};
+    if (node.has_child("PitchCents"))
+    {
+        const auto value = AppYaml::ReadString(node, "PitchCents");
+        const auto* end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, spatial.PitchCents);
+        if (result.ec != std::errc{} || result.ptr != end || spatial.PitchCents < -1200 || spatial.PitchCents > 1200)
+        {
+            Logger::Error("Entity '{}' requires integer PitchCents from -1200 to 1200 (got '{}')", id, value);
+            return false;
+        }
+    }
+    if (!ReadAudioFlag(node, id, "Spatialized", spatial.bSpatialized) ||
+        !ReadAudioFlag(node, id, "FollowRotation", spatial.bFollowRotation))
+    {
+        return false;
+    }
+    if (!readFloat("AttenuationStartDistance", spatial.AttenuationStartDistance) ||
+        !readFloat("MaxDistance", spatial.MaxDistance))
+    {
+        return false;
+    }
+    if (!node.has_child("MaxDistance"))
+    {
+        // Legacy distance-only sources used a ten-unit fade beyond the threshold.
+        spatial.MaxDistance = (std::max)(spatial.MaxDistance, spatial.AttenuationStartDistance + 10.0f);
+    }
+    if (spatial.AttenuationStartDistance < 0.0f || spatial.AttenuationStartDistance >= spatial.MaxDistance)
+    {
+        Logger::Error("Entity '{}' requires 0 <= AttenuationStartDistance ({}) < MaxDistance ({})",
+            id, spatial.AttenuationStartDistance, spatial.MaxDistance);
+        return false;
+    }
+    entity.AddComponent<Audio3DComponent>(std::move(spatial));
+    return true;
+}
+
+#pragma endregion
+
 static bool LoadEntityComponentWithoutRefs(
     WorldLoadContext& context,
     ryml::NodeRef entityNode)
@@ -2089,6 +2236,21 @@ static bool LoadEntityComponentWithoutRefs(
         {
             return false;
         }
+    }
+
+    if (components.has_child("Billboard"))
+    {
+        if (!components["Billboard"].is_map() || !entity.HasComponent<TransformComponent>())
+        {
+            Logger::Error("Entity '{}' requires a Billboard map and TransformComponent", id);
+            return false;
+        }
+        entity.AddComponent<BillboardComponent>();
+    }
+
+    if (!ParseAudioComponents(*context.World, entity, components, id))
+    {
+        return false;
     }
 
     if (components.has_child("Camera"))

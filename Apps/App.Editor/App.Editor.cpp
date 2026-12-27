@@ -1,9 +1,13 @@
 #include <App.Base/App.h>
+#include <chrono>
+#include "Engine.RendererDX12/GDX12Material.h"
+#include "App.Base/Modules/AudioModule.h"
+#include "Common/Logger.h"
 
 class EditorApp : public App
 {
 public:
-    EditorApp(HINSTANCE hInstance);
+    EditorApp(HINSTANCE hInstance, const std::string& args);
     EditorApp(const EditorApp& rhs) = delete;
     EditorApp& operator =(const EditorApp& rhs) = delete;
     ~EditorApp() override;
@@ -11,6 +15,9 @@ public:
     bool Initialize() override;
 
 protected:
+    bool StartScene() override;
+    bool TickSceneLoad() override;
+    void OnKeyUp(WPARAM key) override;
     void OnResize() override;
     void Update(const GameTimer& gameTimer) override;
     void Render(const GameTimer& gameTimer) override;
@@ -23,10 +30,19 @@ protected:
     
     std::string GetAppConfigPath() const override
     {
-        return "Configs/App.Editor/App.yaml";
+        return _bAudioTest ? "Configs/App.Editor/AudioTest.yaml" : "Configs/App.Editor/App.yaml";
     }
 
 private:
+    void BindAudioTestTextures();
+    void SetRustleEnabled(bool bEnabled);
+
+    bool _bAudioTest = false;
+    bool _bSynchronousLoad = false;
+    bool _bTexturesBound = false;
+    uint32_t _globalPlayingId = 0;
+    std::chrono::steady_clock::time_point _commitAfter = {};
+
     POINT _lastMousePos = {};
     float _cameraSpeed = 10.0f;
     float _minCameraSpeed = 0.1f;
@@ -41,15 +57,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prevInstance, PSTR cmdLine, in
 #endif
 
     UNREFERENCED_PARAMETER(prevInstance);
-    UNREFERENCED_PARAMETER(cmdLine);
     UNREFERENCED_PARAMETER(showCmd);
 
     try
     {
-        EditorApp TheApp(hInstance);
+        EditorApp TheApp(hInstance, cmdLine);
         if (!TheApp.Initialize())
         {
-            return 0;
+            return std::string(cmdLine) == "--audio-test-sync" ? EXIT_FAILURE : 0;
         }
 
         return TheApp.Run();
@@ -61,8 +76,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prevInstance, PSTR cmdLine, in
     }
 }
 
-EditorApp::EditorApp(HINSTANCE hInstance)
-    : App(hInstance)
+EditorApp::EditorApp(HINSTANCE hInstance, const std::string& args)
+    : App(hInstance), _bAudioTest(args == "--audio-test" || args == "--audio-test-sync"),
+      _bSynchronousLoad(args == "--audio-test-sync")
 {
 }
 
@@ -80,6 +96,106 @@ bool EditorApp::Initialize()
     return true;
 }
 
+bool EditorApp::StartScene()
+{
+    if (_bAudioTest)
+    {
+        SetRustleEnabled(true);
+        if (_bSynchronousLoad)
+        {
+            return LoadStartScene();
+        }
+        // Let the first phrase play alone on the loading screen even with a tiny mesh.
+        _commitAfter = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    }
+    return App::StartScene();
+}
+
+bool EditorApp::TickSceneLoad()
+{
+    if (_commitAfter != std::chrono::steady_clock::time_point{})
+    {
+        if (std::chrono::steady_clock::now() < _commitAfter)
+        {
+            return false;
+        }
+        _commitAfter = {};
+    }
+    return App::TickSceneLoad();
+}
+
+void EditorApp::SetRustleEnabled(bool bEnabled)
+{
+    if (bEnabled == (_globalPlayingId != 0))
+    {
+        return;
+    }
+
+    auto audio = GetLocator().GetModule<AudioModule>();
+    if (bEnabled)
+    {
+        _globalPlayingId = audio->PlayGlobal("AudioTest", "Play_Global");
+        Logger::Info("AudioTest global playing ID: {}", _globalPlayingId);
+    }
+    else
+    {
+        audio->StopGlobal(_globalPlayingId);
+        _globalPlayingId = 0;
+        Logger::Info("AudioTest rustle stopped");
+    }
+}
+
+void EditorApp::OnKeyUp(WPARAM key)
+{
+    if (!_bAudioTest || ((key < '0' || key > '5') && key != 'P' && key != 'M' && key != 'R'))
+    {
+        return;
+    }
+    if (key == '5')
+    {
+        SetRustleEnabled(_globalPlayingId == 0);
+        return;
+    }
+
+    auto* world = GetLocator().GetModule<SceneManagerModule>()->GetWorld();
+    if (!world)
+    {
+        return;
+    }
+    if (key == 'P')
+    {
+        world->SetPaused(!world->IsPaused());
+        Logger::Info("AudioTest paused: {}", world->IsPaused());
+        return;
+    }
+
+    auto audio = GetLocator().GetModule<AudioModule>();
+    if (key >= '0' && key <= '4')
+    {
+        SetRustleEnabled(false);
+    }
+    world->GetECS().ForEach<NameComponent>([&](Entity entity, NameComponent& name)
+    {
+        if (key == 'M')
+        {
+            audio->Pause(*world, entity);
+        }
+        else if (key == 'R')
+        {
+            audio->Resume(*world, entity);
+        }
+        else if (key == '4' || (key == '1' && name.value == "Campfire") ||
+            (key == '2' && name.value == "Stream") || (key == '3' && name.value == "Surf"))
+        {
+            audio->Play(*world, entity);
+        }
+        else
+        {
+            audio->Stop(*world, entity);
+        }
+    });
+}
+
 void EditorApp::OnResize()
 {
     App::OnResize();
@@ -87,6 +203,11 @@ void EditorApp::OnResize()
 
 void EditorApp::Update(const GameTimer& gameTimer)
 {
+    if (_bAudioTest && !_bTexturesBound)
+    {
+        BindAudioTestTextures();
+        _bTexturesBound = true;
+    }
     App::Update(gameTimer);
 }
 
@@ -196,4 +317,25 @@ void EditorApp::OnKeyboardInput(const GameTimer& gameTimer)
     {
         camera.DirtyFlag = true;
     }
+}
+
+void EditorApp::BindAudioTestTextures()
+{
+    auto renderer = GetLocator().GetModule<RenderModule>();
+    auto* world = GetLocator().GetModule<SceneManagerModule>()->GetWorld();
+    world->GetECS().ForEach<StaticMeshRenderComponent>([&](Entity, StaticMeshRenderComponent& mesh)
+    {
+        // Optional images replace the fallback only when available.
+        for (auto* material : mesh.Materials)
+        {
+            if (auto* texture = renderer->FindTextureByName(material->Name))
+            {
+                if (material->Diffuse != texture)
+                {
+                    material->Diffuse = texture;
+                    material->DirtyFlag = true;
+                }
+            }
+        }
+    });
 }

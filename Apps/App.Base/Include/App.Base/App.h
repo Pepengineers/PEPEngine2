@@ -88,8 +88,11 @@ protected:
     bool AddModules() override;
     void Update(const GameTimer& gameTimer) override;
 
+    virtual bool StartScene();
+    virtual bool TickSceneLoad();
+    virtual void OnKeyUp(WPARAM key) {}
+
 private:
-    bool TickSceneLoad();
     
     std::unique_ptr<Window> _window;
     

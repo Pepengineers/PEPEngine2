@@ -347,8 +347,11 @@ void RenderModule::SubmitMesh(const Mesh* mesh, MeshHandle handle)
     { _secondaryResources.GeometryBuffer->AddMesh(mesh, handle); }
 }
 
-void RenderModule::SetActiveCamera(CameraComponent* camera)
+void RenderModule::SetActiveCamera(World& world, Entity entity)
 {
+    _cameraWorld = &world;
+    _cameraEntity = entity;
+    auto* camera = &world.GetECS().Get<CameraComponent>(entity);
     _RPcommonData.ActiveCameraCBufferIndex = camera->_CBufferIndex;
     _RPcommonData.ActiveCameraFOV = camera->FOV;
     _RPcommonData.ActiveCameraNearPlane = camera->NearPlane;
@@ -505,7 +508,7 @@ void RenderModule::SubscribeToWorld(World& world)
 
     if (ecs.Has<CameraComponent>(world.ActiveCamera))
     {
-        SetActiveCamera(&ecs.Get<CameraComponent>(world.ActiveCamera));
+        SetActiveCamera(world, world.ActiveCamera);
     }
 }
 
@@ -538,6 +541,11 @@ void RenderModule::UnsubscribeFromWorld(World& world)
     renderCompPool.OnComponentUpdated.RemoveListener(subscriptions.RenderCompUpdated);
 
     _worldSubscriptions.erase(it);
+    if (_cameraWorld == &world)
+    {
+        _cameraWorld = nullptr;
+        _cameraEntity = InvalidEntity;
+    }
 }
 
 GDX12FrameConstants* RenderModule::GetCurrentPrimaryFrameConstants()
@@ -684,6 +692,11 @@ void RenderModule::OnCameraComponentCreated(World& world, Entity entity, CameraC
 
 void RenderModule::OnCameraComponentDestroyed(World& world, Entity entity, CameraComponent& component)
 {
+    if (_cameraWorld == &world && _cameraEntity == entity)
+    {
+        _cameraWorld = nullptr;
+        _cameraEntity = InvalidEntity;
+    }
 }
 
 void RenderModule::OnCameraComponentUpdated(World& world, Entity entity, CameraComponent& component)

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WwiseDocument Type="WorkUnit" ID="{02532ADA-89FB-485C-ADF2-DF7DA965E3CA}" SchemaVersion="133">
+	<SoundBanks>
+		<WorkUnit Name="Default Work Unit" ID="{02532ADA-89FB-485C-ADF2-DF7DA965E3CA}" PersistMode="Standalone">
+			<ChildrenList>
+				<SoundBank Name="AudioTest" ID="{32445296-AC2C-4989-93C0-EB326DFF828F}">
+					<ObjectInclusionList>
+						<ObjectRef Name="Play_Stream" ID="{FE8D1645-7F50-406E-8BE3-0ED0DF4BA29D}" WorkUnitID="{907F0574-BF95-444F-9B58-2D094755B390}" Origin="Manual" Filter="7"/>
+						<ObjectRef Name="Play_Fire" ID="{D1425332-FB11-473F-AE66-EC1088FE7202}" WorkUnitID="{907F0574-BF95-444F-9B58-2D094755B390}" Origin="Manual" Filter="7"/>
+						<ObjectRef Name="Play_Waves" ID="{2D933E51-E27C-486F-B0A1-4D5EC4DAC005}" WorkUnitID="{907F0574-BF95-444F-9B58-2D094755B390}" Origin="Manual" Filter="7"/>
+						<ObjectRef Name="Play_Global" ID="{63EF1F2F-49CB-48FD-BB6F-D1D76DAF659F}" WorkUnitID="{907F0574-BF95-444F-9B58-2D094755B390}" Origin="Manual" Filter="7"/>
+					</ObjectInclusionList>
+					<ObjectExclusionList/>
+					<GameSyncExclusionList/>
+				</SoundBank>
+			</ChildrenList>
+		</WorkUnit>
+	</SoundBanks>
+</WwiseDocument>

@@ -1,0 +1,82 @@
+World:
+  Name: AudioTest
+  Systems:
+    - Name: BillboardSystem
+      Priority: 100
+    - Name: GPUDataUpdateSystem
+      Priority: 101
+  Resources:
+    SoundBanks:
+      - Id: Test
+        Asset: "da1014ee-60da-4cc7-8da9-c1bc0a871dd8"
+    Meshes:
+      - Id: BillboardQuad
+        Asset: "fe85d899-c9e7-404d-aa5d-9d299af3be95"
+        SubmitToRenderer: true
+        ImportMaterials: false
+    Textures:
+      - Id: AudioFallback
+        Asset: "9cbc4d39-4d09-49b3-a21e-55e43a93e556"
+      - Id: Campfire
+        Asset: "d66aef6d-03ed-4465-8f24-0327c2827e79"
+        Required: false
+      - Id: Stream
+        Asset: "39368ba0-2eb9-46d0-894a-ee7c8e74d7ac"
+        Required: false
+      - Id: Surf
+        Asset: "42e9b4e9-f73d-46e1-a8f8-6b189d380d45"
+        Required: false
+    Materials:
+      - {Id: Campfire, Diffuse: AudioFallback, Roughness: 1}
+      - {Id: Stream, Diffuse: AudioFallback, Roughness: 1}
+      - {Id: Surf, Diffuse: AudioFallback, Roughness: 1}
+  Entities:
+    - Id: Listener
+      Components:
+        Transform: {Location: [0, 1.6, -5], Rotation: [0, 0, 0]}
+        Camera: {FOV: 60, NearPlane: 0.1, FarPlane: 10000}
+    - Id: Campfire
+      Components:
+        Name: {Value: Campfire}
+        Transform: {Location: [5, 1.6, 5], Scale: [2, 2, 2]}
+        Billboard: {}
+        StaticMeshRender: {Mesh: BillboardQuad, Materials: [Campfire]}
+        Audio3D:
+          Bank: Test
+          Event: Play_Fire
+          AutoPlay: true
+          Loop: true
+          Volume: 1.0
+          Spatialized: true
+          FollowRotation: false
+          AttenuationStartDistance: 1
+          MaxDistance: 10
+    - Id: Stream
+      Components:
+        Name: {Value: Stream}
+        Transform: {Location: [0, 1.6, 5], Scale: [2, 2, 2]}
+        Billboard: {}
+        StaticMeshRender: {Mesh: BillboardQuad, Materials: [Stream]}
+        Audio3D:
+          Bank: Test
+          Event: Play_Stream
+          AutoPlay: true
+          Loop: true
+          Volume: 1.0
+          Spatialized: false
+          FollowRotation: false
+          AttenuationStartDistance: 1
+          MaxDistance: 10
+    - Id: Surf
+      Components:
+        Name: {Value: Surf}
+        Transform: {Location: [-5, 1.6, 5], Scale: [2, 2, 2]}
+        Billboard: {}
+        StaticMeshRender: {Mesh: BillboardQuad, Materials: [Surf]}
+        Audio2D:
+          Bank: Test
+          Event: Play_Waves
+          AutoPlay: true
+          Loop: true
+          Volume: 1.0
+  ActiveCamera: Listener

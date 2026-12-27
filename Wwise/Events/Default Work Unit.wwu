@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WwiseDocument Type="WorkUnit" ID="{907F0574-BF95-444F-9B58-2D094755B390}" SchemaVersion="133">
+	<Events>
+		<WorkUnit Name="Default Work Unit" ID="{907F0574-BF95-444F-9B58-2D094755B390}" PersistMode="Standalone">
+			<ChildrenList>
+				<Event Name="Play_Global" ID="{63EF1F2F-49CB-48FD-BB6F-D1D76DAF659F}">
+					<ChildrenList>
+						<Action Name="" ID="{00A26732-9111-4491-9FED-04919F2511BA}" ShortID="424770596">
+							<ReferenceList>
+								<Reference Name="Target">
+									<ObjectRef Name="Global" ID="{A3FCE623-B7BC-4248-B91C-D1CB3F1DBA28}" WorkUnitID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}"/>
+								</Reference>
+							</ReferenceList>
+						</Action>
+					</ChildrenList>
+				</Event>
+				<Event Name="Play_Fire" ID="{D1425332-FB11-473F-AE66-EC1088FE7202}">
+					<ChildrenList>
+						<Action Name="" ID="{32F4E95E-1347-4495-8371-2AC230C1A4BB}" ShortID="528499171">
+							<ReferenceList>
+								<Reference Name="Target">
+									<ObjectRef Name="Fire" ID="{AAD1828D-0117-4359-883E-7DC8C4E90100}" WorkUnitID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}"/>
+								</Reference>
+							</ReferenceList>
+						</Action>
+					</ChildrenList>
+				</Event>
+				<Event Name="Play_Stream" ID="{FE8D1645-7F50-406E-8BE3-0ED0DF4BA29D}">
+					<ChildrenList>
+						<Action Name="" ID="{FA01FA58-6727-42EB-AB10-9EC98E261653}" ShortID="594360642">
+							<ReferenceList>
+								<Reference Name="Target">
+									<ObjectRef Name="Stream" ID="{9A067917-51C0-43D3-A915-B1181053123F}" WorkUnitID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}"/>
+								</Reference>
+							</ReferenceList>
+						</Action>
+					</ChildrenList>
+				</Event>
+				<Event Name="Play_Waves" ID="{2D933E51-E27C-486F-B0A1-4D5EC4DAC005}">
+					<ChildrenList>
+						<Action Name="" ID="{80D18ECC-F52B-4733-83F1-C39A28011B7E}" ShortID="448823754">
+							<ReferenceList>
+								<Reference Name="Target">
+									<ObjectRef Name="Waves" ID="{2D25D54A-0477-4B40-9038-EDD59F2A8CD9}" WorkUnitID="{F5DD6218-E15C-434A-80C3-3ED1D93F7DCD}"/>
+								</Reference>
+							</ReferenceList>
+						</Action>
+					</ChildrenList>
+				</Event>
+			</ChildrenList>
+		</WorkUnit>
+	</Events>
+</WwiseDocument>

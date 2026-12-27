@@ -6,4 +6,15 @@
       <AdditionalIncludeDirectories>$(PEPRepoRoot)Apps\App.Base\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
   </ItemDefinitionGroup>
+  <!-- The bundled static Wwise libraries require /MDd. Release uses the matching
+       runtime DLL. Its import library is generated for each executable separately. -->
+  <PropertyGroup>
+    <PEPWwiseDefinition>$(MSBuildThisFileDirectory)AkSoundEngineDLL.def</PEPWwiseDefinition>
+  </PropertyGroup>
+  <Target Name="BuildWwiseImportLibrary" BeforeTargets="Link"
+          Condition="'$(Configuration)|$(Platform)|$(ConfigurationType)'=='Release|x64|Application'"
+          Inputs="$(PEPWwiseDefinition);$(PEPRepoRoot)External\Runtime\AkSoundEngineDLL.dll"
+          Outputs="$(IntDir)AkSoundEngineDLL.lib">
+    <Exec Command="&quot;$(VCToolsInstallDir)bin\Hostx64\x64\lib.exe&quot; /nologo /machine:x64 /def:&quot;$(PEPWwiseDefinition)&quot; /out:&quot;$(IntDir)AkSoundEngineDLL.lib&quot;" />
+  </Target>
 </Project>

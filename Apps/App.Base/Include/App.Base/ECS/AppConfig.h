@@ -5,12 +5,15 @@
 #include <string>
 #include <vector>
 
+#include "App.Base/ECS/SoundBankResource.h"
+
 struct AppConfig
 {
     std::string Name;
     std::string Type;
     std::filesystem::path StartScene;
     std::vector<std::string> SystemsBanlist;
+    SoundBanks Banks;
 
     bool IsSystemBanned(const std::string& systemName) const
     {

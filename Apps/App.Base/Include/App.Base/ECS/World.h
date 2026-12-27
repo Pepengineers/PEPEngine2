@@ -4,6 +4,10 @@
 #include <cstdint>
 
 #include "Engine.Core/ECS/ECSStorage.h"
+#include "App.Base/ECS/SoundBankResource.h"
+#include "App.Base/ECS/Components/Audio2DComponent.h"
+#include "App.Base/ECS/Components/Audio3DComponent.h"
+#include "App.Base/ECS/Components/BillboardComponent.h"
 #include "App.Base/ECS/Components/CameraComponent.h"
 #include "App.Base/ECS/Components/CircleMovementComponent.h"
 #include "App.Base/ECS/Components/LookAtTargetComponent.h"
@@ -29,7 +33,10 @@ using WorldECS = ECSStorage<
     CircleMovementComponent,
     SplineCurveComponent,
     SplineFollowComponent,
-    LookAtTargetComponent
+    LookAtTargetComponent,
+    Audio2DComponent,
+    Audio3DComponent,
+    BillboardComponent
 >;
 
 class World {
@@ -58,6 +65,7 @@ public:
 
     const std::filesystem::path& GetPath() const;
 
+    SoundBanks Banks;
     Entity ActiveCamera = InvalidEntity;
 
 private:
